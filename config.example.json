@@ -27,6 +27,9 @@
     "provider": "brave",
     "apiKey": "$BRAVE_API_KEY"
   },
+  "deferredTools": true,
+  "disabledTools": [],
+  "eagerTools": [],
   "hooks": {
     "PostToolUse": [
       {

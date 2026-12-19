@@ -272,4 +272,24 @@ Enable or customize the `websearch` tool by configuring a provider (`brave`,
 
 - For `searxng`, set `"baseUrl": "https://your-searxng.example"` (no API key required).
 - For `exa`, `apiKey` (or `EXA_API_KEY`) is optional; by default it calls the keyless Exa Hosted MCP endpoint (`https://mcp.exa.ai/mcp`) on demand.
-- If no provider or API key is configured, `websearch` automatically falls back to keyless Exa MCP and then DuckDuckGo HTML. Set `"disableFallback": true` to disable automatic fallback.
+- If no provider or API key is configured, `websearch` automatically falls back to keyless Exa MCP and then DuckDuckGo HTML. Set `"disableFallback": true` to disable automatic fallback. Note: if neither `webSearch` nor `BRAVE_API_KEY` / `TAVILY_API_KEY` / `SEARXNG_URL` is configured, `websearch` is omitted from the tool list at startup to save context tokens.
+
+## Tool Loading & Context Optimization
+
+To reduce initial prompt token overhead—especially when many MCP servers or built-in tools are present—`nookcode` supports tool filtering and a **static deferred tool proxy** that keeps the wire `tools` array immutable across turns (preserving Prompt KV Cache across all providers):
+
+```json
+{
+  "disabledTools": ["memory"],
+  "disableSkillListing": false,
+  "deferredTools": true,
+  "coreTools": ["read", "write", "edit", "bash", "grep", "glob", "load_skill"],
+  "eagerTools": ["mcp__host__*"]
+}
+```
+
+- **`disabledTools`**: Array of tool names or `*`-suffixed prefixes (e.g. `"memory"`, `"mcp__foo__*"`) to completely omit from registration and execution. When `"memory"` is disabled, `nookcode` also skips injecting the built-in `~/.nook/memory/` `PromptIndex` into the system prompt.
+- **`deferredTools`**: When `true`, non-core built-in tools (`lsp`, `delegate`, `apply_patch`, `webfetch`, `websearch`, `todo_write`, `ask_user`, `read_guidance`, etc.) and external MCP tools are moved into a deferred registry. The system prompt receives a compact one-line-per-tool directory, and the wire registers two fixed proxy tools: `tool_search(query, limit)` (returns full JSON schemas on demand) and `tool_call(name, arguments)` (unwraps and executes the target tool through the full `ToolMode`, plugin hook, `PreToolUse` hook, and approval pipeline).
+- **`coreTools`**: Optional override for the default 7 eager built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `load_skill`) when `deferredTools` is enabled. For minimal chat/assistant roles, set e.g. `["read", "bash", "load_skill"]`.
+- **`eagerTools`**: Additional tool names or `*`-suffixed prefixes kept directly on the wire even when `deferredTools` is enabled (e.g. high-frequency host MCP tools).
+- **`disableSkillListing`**: When `true`, omits the auto-injected `.agents/skills/` listing from the system prompt (useful when an embedding host app injects its own skill list).

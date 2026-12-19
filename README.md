@@ -63,7 +63,7 @@ Paths are jailed to the workspace root, bash has a timeout and output cap, and `
 
 | Doc | What it covers |
 | --- | --- |
-| [configuration](docs/configuration.md) | Providers, models, APIs, effort, MCP, LSP, hooks, webSearch |
+| [configuration](docs/configuration.md) | Providers, models, APIs, effort, MCP, LSP, hooks, webSearch, deferredTools |
 | [usage](docs/usage.md) | Modes, skills, sessions, compaction, `/undo`, commands |
 | [safety](docs/safety.md) | Approval modes, sandboxing, and tool restrictions |
 | [background-bash](docs/background-bash.md) | Long bash calls as in-process background jobs |

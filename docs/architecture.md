@@ -9,6 +9,7 @@ internal/llm/anthropic.go    // Anthropic Messages API streaming & replay blocks
 internal/llm/gemini.go       // Native Google Gemini API (streamGenerateContent?alt=sse)
 internal/llm/image.go        // Image type + wire parts for chat/responses/anthropic/gemini
 internal/agent/loop.go       // single loop: LLM -> tool -> observe -> repeat
+internal/agent/deferred.go   // deferred tool registry, tool_search & tool_call static proxy
 internal/agent/prompts/system.md // lightweight system prompt, embedded
 internal/app/app.go          // startup, config/trust wiring, REPL runner & session lifecycle
 internal/tools/tools.go      // read/write/edit/bash, workspace-root jail, timeout
