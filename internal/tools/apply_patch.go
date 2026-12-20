@@ -444,23 +444,16 @@ func (e *Executor) ApplyPatch(ctx context.Context, a ApplyPatchArgs) (ToolResult
 		}
 	}
 
-	// Phase 2: commit all validated operations to disk.
-	if e.Undo != nil {
-		for _, st := range staged {
-			if abs, rerr := e.resolve(st.op.path); rerr == nil {
-				e.Undo.RecordBeforeModify(abs)
-			}
-			if st.op.moveTo != "" {
-				if abs, rerr := e.resolve(st.op.moveTo); rerr == nil {
-					e.Undo.RecordBeforeModify(abs)
-				}
-			}
-		}
-	}
+	// Phase 2: commit all validated operations to disk, staging undo per file so
+	// failed mutations never poison the undo stack or re-resolve symlinks.
 	var summary []string
 	for _, st := range staged {
 		switch st.op.kind {
 		case patchOpAdd:
+			var commitUndo func()
+			if e.Undo != nil {
+				commitUndo = e.Undo.stageBeforeModify(e.targetAbsPath(st.src))
+			}
 			if err := st.src.CreateParents(); err != nil {
 				return ToolResult{}, fmt.Errorf("apply_patch add %s: %w", st.op.path, err)
 			}
@@ -471,23 +464,40 @@ func (e *Executor) ApplyPatch(ctx context.Context, a ApplyPatchArgs) (ToolResult
 			_, werr := f.Write(st.newBytes)
 			cerr := f.Close()
 			if werr != nil {
+				_ = st.src.Parent.Remove(st.src.Name)
 				return ToolResult{}, fmt.Errorf("apply_patch add %s: %w", st.op.path, werr)
 			}
 			if cerr != nil {
+				_ = st.src.Parent.Remove(st.src.Name)
 				return ToolResult{}, fmt.Errorf("apply_patch add %s: %w", st.op.path, cerr)
+			}
+			if commitUndo != nil {
+				commitUndo()
 			}
 			e.rememberSnapshot(st.op.path, sha256.Sum256(st.newBytes))
 			summary = append(summary, "A "+st.op.path)
 
 		case patchOpDelete:
+			var commitUndo func()
+			if e.Undo != nil {
+				commitUndo = e.Undo.stageBeforeModify(e.targetAbsPath(st.src))
+			}
 			if err := st.src.Parent.Remove(st.src.Name); err != nil {
 				return ToolResult{}, fmt.Errorf("apply_patch delete %s: %w", st.op.path, err)
+			}
+			if commitUndo != nil {
+				commitUndo()
 			}
 			e.invalidateSnapshot(st.op.path)
 			summary = append(summary, "D "+st.op.path)
 
 		case patchOpUpdate:
 			if st.dst != nil {
+				var commitSrcUndo, commitDstUndo func()
+				if e.Undo != nil {
+					commitSrcUndo = e.Undo.stageBeforeModify(e.targetAbsPath(st.src))
+					commitDstUndo = e.Undo.stageBeforeModify(e.targetAbsPath(st.dst))
+				}
 				if err := st.dst.CreateParents(); err != nil {
 					return ToolResult{}, fmt.Errorf("apply_patch move %s -> %s: %w", st.op.path, st.op.moveTo, err)
 				}
@@ -498,23 +508,29 @@ func (e *Executor) ApplyPatch(ctx context.Context, a ApplyPatchArgs) (ToolResult
 				_, werr := f.Write(st.newBytes)
 				cerr := f.Close()
 				if werr != nil {
+					_ = st.dst.Parent.Remove(st.dst.Name)
 					return ToolResult{}, fmt.Errorf("apply_patch move %s -> %s: %w", st.op.path, st.op.moveTo, werr)
 				}
 				if cerr != nil {
+					_ = st.dst.Parent.Remove(st.dst.Name)
 					return ToolResult{}, fmt.Errorf("apply_patch move %s -> %s: %w", st.op.path, st.op.moveTo, cerr)
+				}
+				if commitDstUndo != nil {
+					commitDstUndo()
 				}
 				if err := st.src.Parent.Remove(st.src.Name); err != nil {
 					return ToolResult{}, fmt.Errorf("apply_patch remove old %s: %w", st.op.path, err)
+				}
+				if commitSrcUndo != nil {
+					commitSrcUndo()
 				}
 				e.invalidateSnapshot(st.op.path)
 				e.rememberSnapshot(st.op.moveTo, sha256.Sum256(st.newBytes))
 				summary = append(summary, "R "+st.op.path+" -> "+st.op.moveTo)
 			} else {
-				if err := atomicWriteTarget(st.src, st.newBytes); err != nil {
-					e.invalidateSnapshot(st.op.path)
+				if err := e.writeExisting(st.src, st.op.path, st.newBytes, true); err != nil {
 					return ToolResult{}, fmt.Errorf("apply_patch update %s: %w", st.op.path, err)
 				}
-				e.rememberSnapshot(st.op.path, sha256.Sum256(st.newBytes))
 				summary = append(summary, "M "+st.op.path)
 			}
 		}

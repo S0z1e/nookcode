@@ -1,6 +1,12 @@
 package tools
 
-import "nook/internal/llm"
+import (
+	"encoding/json"
+	"slices"
+
+	"nook/internal/llm"
+	"nook/internal/toolargs"
+)
 
 const (
 	DelegateTool              = "delegate"
@@ -11,22 +17,24 @@ const (
 	bashShellCompletionPolicy = "Output capture stops shortly after the shell exits and remaining child processes in the command's process group are stopped."
 )
 
-// ProxyDefs returns the two static proxy tools used when deferred tool loading is enabled.
-func ProxyDefs() []llm.ToolDef {
-	return []llm.ToolDef{
+var (
+	proxyDefs   []llm.ToolDef
+	builtinDefs []llm.ToolDef
+	defsByName  map[string]json.RawMessage
+)
+
+func init() {
+	proxyDefs = []llm.ToolDef{
 		llm.Tool(ToolSearchTool, "Search deferred tools by name or keyword to retrieve their full JSON parameter schemas before calling them via tool_call.", `{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}`),
 		llm.Tool(ToolCallTool, "Invoke a deferred tool by exact name with its JSON arguments object. Use tool_search first if you do not know its schema.", `{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","minLength":1},"arguments":{"type":"object"}},"required":["name","arguments"]}`),
 	}
-}
-
-func Defs() []llm.ToolDef {
-	return []llm.ToolDef{
+	builtinDefs = []llm.ToolDef{
 		llm.Tool(DelegateTool, "Delegate a bounded workspace subtask with its own transcript. Read-only by default; pass writable=true to run in an isolated temp git worktree (keep_worktree=true preserves it), or background=true to run async (max 2 outstanding).", `{"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","pattern":"\\S","maxLength":2048},"context":{"type":"string","maxLength":8192},"background":{"type":"boolean"},"writable":{"type":"boolean"},"keep_worktree":{"type":"boolean"}},"required":["task","context"]}`),
 		llm.Tool("read", "Read a file (1-based offset/limit) or list a directory (default 100, max 500). Images (png/jpg/gif/webp) are returned visually. Partial reads >8 MiB do not establish line-edit version.", `{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0}},"required":["path"]}`),
 		llm.Tool(GuidanceTool, "Read next bytes from a harness-listed project guidance source using its target, path, sha256, and offset (default limit 8192).", `{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":8192}},"required":["target","path","sha256","offset"]}`),
 		llm.Tool(GitStatusTool, "Read current branch and short working tree status for this trusted workspace.", `{"type":"object","additionalProperties":false,"properties":{}}`),
 		llm.Tool("write", "Create a file (fails if exists unless overwrite:true; prefer edit for small changes).", `{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path","content"]}`),
-		llm.Tool("edit", "Replace text in an existing file via exact oldText (unique match) or 1-based inclusive startLine/endLine (requires known read/write version).", `{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}},"required":["path","newText"],"anyOf":[{"required":["oldText"]},{"required":["startLine"]}]}`),
+		llm.Tool("edit", "Replace text in an existing file via exact oldText (unique match) or 1-based inclusive startLine/endLine (requires known read/write version).", `{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"oldText":{"type":"string","minLength":1},"newText":{"type":"string"},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}},"required":["path","newText"],"oneOf":[{"required":["oldText"],"not":{"anyOf":[{"required":["startLine"]},{"required":["endLine"]}]}},{"required":["startLine"],"not":{"required":["oldText"]}}]}`),
 		llm.Tool(ApplyPatchTool, "Atomically apply a multi-file patch ('*** Begin Patch' ... '*** Add/Update/Delete File: <path>' ... '*** End Patch'). Zero files change on any hunk failure.", `{"type":"object","additionalProperties":false,"properties":{"patch":{"type":"string","minLength":1}},"required":["patch"]}`),
 		llm.Tool("bash", "Run a shell command in workspace root (fresh shell; pass cwd for subdirs), or killJobId to stop a background job. Timeout: default 120s, max 600s. Pass background:true for long-running servers/watchers. "+bashShellCompletionPolicy, `{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string"},"timeout":{"type":"integer","minimum":0},"background":{"type":"boolean"},"cwd":{"type":"string"},"killJobId":{"type":"string","minLength":1}},"oneOf":[{"required":["command"],"not":{"required":["killJobId"]}},{"required":["killJobId"],"not":{"required":["command"]}}]}`),
 		llm.Tool("grep", "Search file contents with regex. Prefer over bash grep/rg.", `{"type":"object","additionalProperties":false,"properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"exclude":{"type":"string"},"context":{"type":"integer","minimum":0},"maxMatches":{"type":"integer","minimum":0}},"required":["pattern"]}`),
@@ -39,4 +47,22 @@ func Defs() []llm.ToolDef {
 		llm.Tool(WebSearchTool, "Search the web (Brave/Tavily/SearXNG) and return top titles, URLs, and snippets.", `{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1},"maxResults":{"type":"integer","minimum":1,"maximum":10}},"required":["query"]}`),
 		llm.Tool("ask_user", "Ask the user 1-4 structured questions (2-4 options each, plus Other) when a decision needs their input.", `{"type":"object","additionalProperties":false,"properties":{"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"question":{"type":"string"},"header":{"type":"string"},"multiSelect":{"type":"boolean"},"options":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"}},"required":["label"]}}},"required":["question","options"]}}},"required":["questions"]}`),
 	}
+	defsByName = make(map[string]json.RawMessage, len(builtinDefs))
+	for _, def := range builtinDefs {
+		defsByName[def.Function.Name] = def.Function.Parameters
+		_ = toolargs.Schema(def.Function.Parameters)
+	}
+	for _, def := range proxyDefs {
+		_ = toolargs.Schema(def.Function.Parameters)
+	}
+}
+
+// ProxyDefs returns the two static proxy tools used when deferred tool loading is enabled.
+func ProxyDefs() []llm.ToolDef {
+	return slices.Clone(proxyDefs)
+}
+
+// Defs returns the built-in tool definitions.
+func Defs() []llm.ToolDef {
+	return slices.Clone(builtinDefs)
 }

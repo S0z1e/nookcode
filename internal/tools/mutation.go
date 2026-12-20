@@ -3,6 +3,9 @@ package tools
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"runtime"
+	"strings"
 
 	"nook/internal/fileguard"
 )
@@ -51,4 +54,81 @@ func (e *Executor) mutationTarget(ctx context.Context, path string) (*fileguard.
 		return nil, fmt.Errorf("mutation does not match approved target")
 	}
 	return m.target, nil
+}
+
+// IsProtectedWorkspacePath reports whether path points to harness config,
+// plugins, or git internals that should always require explicit approval.
+func IsProtectedWorkspacePath(root, path string) bool {
+	if protectedSpelling(root, path) {
+		return true
+	}
+	target, err := fileguard.Prepare(root, path)
+	if err != nil {
+		return false
+	}
+	defer target.Close()
+	return protectedTarget(root, target)
+}
+
+func protectedSpelling(root, path string) bool {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	full := filepath.Clean(path)
+	if !filepath.IsAbs(full) {
+		full = filepath.Join(abs, full)
+	}
+	if rel, err := filepath.Rel(abs, full); err == nil && isProtectedRel(rel) {
+		return true
+	}
+	// Resolve symlinks on existing prefixes (for example macOS /var -> /private/var)
+	// so symlinked root/path spellings cannot bypass protected path checks.
+	absCanon := evalExistingPrefix(abs)
+	fullCanon := evalExistingPrefix(full)
+	if absCanon != abs || fullCanon != full {
+		if rel, err := filepath.Rel(absCanon, fullCanon); err == nil && isProtectedRel(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedRel(rel string) bool {
+	rel = strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
+	if runtime.GOOS == "windows" {
+		parts := strings.Split(rel, "/")
+		for i, part := range parts {
+			part, _, _ = strings.Cut(part, ":") // Alternate data streams share the file.
+			parts[i] = strings.TrimRight(part, ". ")
+		}
+		rel = strings.Join(parts, "/")
+	}
+	return rel == ".nook.json" ||
+		rel == ".git" || strings.HasPrefix(rel, ".git/") ||
+		rel == ".agents/plugins" || strings.HasPrefix(rel, ".agents/plugins/")
+}
+
+func evalExistingPrefix(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
 }

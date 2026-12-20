@@ -52,17 +52,17 @@ func TestEditLineRangeSingleLineDefaultsEnd(t *testing.T) {
 	}
 }
 
-func TestEditLineRangeIgnoresOldText(t *testing.T) {
+func TestEditLineRangeRejectsOldText(t *testing.T) {
 	root := t.TempDir()
 	ex := &Executor{Root: root}
 	writeEditFile(t, root, "x.txt", "alpha\nbeta\n")
 	ex.Read(ReadArgs{Path: "x.txt"})
-	// OldText does not occur at all; the line form ignores it.
-	if _, err := ex.Edit(EditArgs{Path: "x.txt", OldText: "zzz", StartLine: 1, EndLine: 1, NewText: "ALPHA"}); err != nil {
-		t.Fatal(err)
+	// Simultaneous OldText and StartLine is ambiguous and must be rejected.
+	if _, err := ex.Edit(EditArgs{Path: "x.txt", OldText: "zzz", StartLine: 1, EndLine: 1, NewText: "ALPHA"}); err == nil {
+		t.Fatal("expected error when both OldText and StartLine are set")
 	}
-	if got := readEditFile(t, root, "x.txt"); got != "ALPHA\nbeta\n" {
-		t.Fatalf("file = %q", got)
+	if got := readEditFile(t, root, "x.txt"); got != "alpha\nbeta\n" {
+		t.Fatalf("file = %q, want unchanged", got)
 	}
 }
 
@@ -226,7 +226,7 @@ func TestLineEditAfterOwnWrite(t *testing.T) {
 	if _, err := e.Write(WriteArgs{Path: "f", Content: "alpha\nbeta\n", Overwrite: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Edit(EditArgs{Path: "f", StartLine: 2, OldText: "beta", NewText: "BETA"}); err != nil {
+	if _, err := e.Edit(EditArgs{Path: "f", StartLine: 2, NewText: "BETA"}); err != nil {
 		t.Fatalf("line edit rejected the content just written by this executor: %v", err)
 	}
 	if got := readEditFile(t, root, "f"); got != "alpha\nBETA\n" {
@@ -241,7 +241,7 @@ func TestLineEditAfterOwnWriteStillRejectsExternalChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(root, "f"), []byte("inserted\nalpha\nbeta\n"), 0600)
-	if _, err := e.Edit(EditArgs{Path: "f", StartLine: 2, OldText: "beta", NewText: "BETA"}); err == nil || !strings.Contains(err.Error(), "file changed") {
+	if _, err := e.Edit(EditArgs{Path: "f", StartLine: 2, NewText: "BETA"}); err == nil || !strings.Contains(err.Error(), "file changed") {
 		t.Fatalf("external change was accepted after own write: %v", err)
 	}
 	if got := readEditFile(t, root, "f"); got != "inserted\nalpha\nbeta\n" {
@@ -260,7 +260,7 @@ func TestLineEditAfterOwnEdit(t *testing.T) {
 			}
 			first := EditArgs{Path: "f", OldText: "alpha", NewText: "ALPHA"}
 			if lineForm {
-				first.StartLine = 1
+				first = EditArgs{Path: "f", StartLine: 1, NewText: "ALPHA"}
 			}
 			if _, err := e.Edit(first); err != nil {
 				t.Fatal(err)
@@ -310,7 +310,7 @@ func TestTextEditAfterExternalChangeDoesNotTrustLineNumbers(t *testing.T) {
 			if _, err := e.Edit(EditArgs{Path: "f", OldText: "gamma", NewText: "GAMMA"}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := e.Edit(EditArgs{Path: "f", StartLine: 2, OldText: "beta", NewText: "BETA"}); err == nil {
+			if _, err := e.Edit(EditArgs{Path: "f", StartLine: 2, NewText: "BETA"}); err == nil {
 				t.Fatal("text edit made stale line numbers trusted")
 			}
 			if got := readEditFile(t, root, "f"); got != "inserted\nalpha\nbeta\nGAMMA\n" {
@@ -404,7 +404,7 @@ func TestEditPreservesMixedLineEndings(t *testing.T) {
 			}
 			args := EditArgs{Path: "mixed.txt", OldText: "b", NewText: "B\nB2"}
 			if lineForm {
-				args.StartLine = 2
+				args = EditArgs{Path: "mixed.txt", StartLine: 2, NewText: "B\nB2"}
 			}
 			if _, err := e.Edit(args); err != nil {
 				t.Fatal(err)

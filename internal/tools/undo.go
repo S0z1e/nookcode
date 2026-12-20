@@ -77,44 +77,69 @@ func (u *UndoStack) evictLocked() {
 // not yet been recorded in the active turn. Symlinks and files exceeding
 // maxUndoFileBytes are skipped to keep snapshots safe and memory-bounded.
 func (u *UndoStack) RecordBeforeModify(absPath string) {
+	if commit := u.stageBeforeModify(absPath); commit != nil {
+		commit()
+	}
+}
+
+// stageBeforeModify captures the pre-modification snapshot of absPath without
+// mutating the active turn yet. Callers invoke the returned commit function
+// only after the underlying file mutation succeeds, preventing failed writes
+// from poisoning the undo stack.
+func (u *UndoStack) stageBeforeModify(absPath string) func() {
 	if u == nil || absPath == "" {
-		return
+		return nil
 	}
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.current == nil {
-		u.current = &turnSnapshot{files: make(map[string]fileSnapshot)}
+	if u.current != nil {
+		if _, seen := u.current.files[absPath]; seen {
+			u.mu.Unlock()
+			return nil
+		}
 	}
-	if _, seen := u.current.files[absPath]; seen {
-		return
-	}
+	u.mu.Unlock()
+
+	var snap fileSnapshot
 	info, err := os.Lstat(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			u.current.files[absPath] = fileSnapshot{existed: false}
+		if !os.IsNotExist(err) {
+			return nil
 		}
-		return
+		snap = fileSnapshot{existed: false}
+	} else {
+		if !info.Mode().IsRegular() || info.Size() > maxUndoFileBytes {
+			return nil
+		}
+		f, err := os.Open(absPath)
+		if err != nil {
+			return nil
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxUndoFileBytes+1))
+		_ = f.Close()
+		if err != nil || int64(len(data)) > maxUndoFileBytes {
+			return nil
+		}
+		snap = fileSnapshot{
+			existed: true,
+			mode:    info.Mode().Perm(),
+			data:    data,
+		}
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxUndoFileBytes {
-		return
+
+	return func() {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if u.current == nil {
+			u.current = &turnSnapshot{files: make(map[string]fileSnapshot)}
+		}
+		if _, seen := u.current.files[absPath]; seen {
+			return
+		}
+		u.current.files[absPath] = snap
+		u.current.bytes += int64(len(snap.data))
+		u.totalBytes += int64(len(snap.data))
+		u.evictLocked()
 	}
-	f, err := os.Open(absPath)
-	if err != nil {
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxUndoFileBytes+1))
-	_ = f.Close()
-	if err != nil || int64(len(data)) > maxUndoFileBytes {
-		return
-	}
-	u.current.files[absPath] = fileSnapshot{
-		existed: true,
-		mode:    info.Mode().Perm(),
-		data:    data,
-	}
-	u.current.bytes += int64(len(data))
-	u.totalBytes += int64(len(data))
-	u.evictLocked()
 }
 
 // Clear drops all recorded turn snapshots (for example, when switching sessions).
