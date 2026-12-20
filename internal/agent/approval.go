@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 
+	"nook/internal/approvalmode"
 	"nook/internal/input"
 	"nook/internal/tools"
 )
@@ -58,4 +60,53 @@ func (c *Config) ask(ctx context.Context, req ApprovalRequest) (bool, error) {
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes", nil
+}
+
+// ApprovalRequired applies the tool policy to an invocation under the given mode.
+func (c *Config) ApprovalRequired(mode string, req ApprovalRequest) bool {
+	if mode == approvalmode.FullAccess {
+		return false
+	}
+	if req.Protected {
+		return true
+	}
+	name := req.ToolName
+	if name == tools.GitStatusTool && c.Exec != nil && c.Exec.Sandbox {
+		return true // linked metadata may be outside the shell sandbox
+	}
+	if name == "write" || name == "edit" {
+		var target struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal([]byte(req.Arguments), &target) == nil && c.Exec != nil && tools.IsProtectedWorkspacePath(c.Exec.Root, target.Path) {
+			return true
+		}
+	}
+	if name == tools.ApplyPatchTool && c.Exec != nil {
+		var args tools.ApplyPatchArgs
+		if json.Unmarshal([]byte(req.Arguments), &args) == nil {
+			for _, p := range tools.PatchTargetPaths(args.Patch) {
+				if tools.IsProtectedWorkspacePath(c.Exec.Root, p) {
+					return true
+				}
+			}
+		}
+	}
+	if mode == approvalmode.Auto {
+		return false
+	}
+	// Network and plugin tools can send data or cause side effects.
+	switch name {
+	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool, tools.LSPTool, tools.MemoryTool, tools.ToolSearchTool:
+		return false
+	case tools.DelegateTool:
+		var args struct {
+			Writable bool `json:"writable"`
+		}
+		if json.Unmarshal([]byte(req.Arguments), &args) == nil && args.Writable {
+			return true
+		}
+		return false
+	}
+	return true
 }

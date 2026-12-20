@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 	"nook/internal/failureguard"
 	"nook/internal/hooks"
 	"nook/internal/llm"
-	"nook/internal/session"
+	"nook/internal/toolargs"
 	"nook/internal/tools"
 )
 
@@ -25,6 +24,11 @@ type taskRun struct {
 	reviewIntent   approvalIntent
 	guidance       *guidanceTurn
 	msgs           []llm.Message
+	viewCache      promptViewCache
+	eagerSchemas   map[string]json.RawMessage
+	deferredSchemas map[string]json.RawMessage
+	eagerCount     int
+	deferredCount  int
 	pending        []pendingJob
 	total          llm.Usage
 	lastText       string
@@ -78,6 +82,28 @@ func (t *taskRun) recordInvalidArgs(tc llm.ToolCall, keyArgs string, kind failur
 	t.msgs = t.c.invalidArgs(t.msgs, tc, err)
 	t.c.progressFailure(CanonicalToolKey(tc.Function.Name, keyArgs), kind)
 	recordLastError(&t.c.progress.lastErrors, err.Error())
+}
+
+// denyPolicyTool records a pre-invocation policy/plugin denial uniformly:
+// updates progress failure & lastErrors, emits EventToolStart, audits, emits
+// EventToolEnd, persists, and appends the not-executed tool message.
+func (t *taskRun) denyPolicyTool(tc llm.ToolCall, keyName, keyArgs, source, auditErr, lastErr, obs string, toolErr error) {
+	t.c.progressFailure(CanonicalToolKey(keyName, keyArgs), failureguard.PolicyDenied)
+	recordLastError(&t.c.progress.lastErrors, lastErr)
+	t.c.emit(Event{Kind: EventToolStart, ToolName: tc.Function.Name, ToolArgs: tc.Function.Arguments, ToolCallID: tc.ID})
+	t.msgs = t.c.recordDeniedTool(t.msgs, tc, "", source, auditErr, obs, toolErr)
+}
+
+func (t *taskRun) denyWritableDelegateInPlan(tc llm.ToolCall, argsJSON string) bool {
+	if tc.Function.Name != tools.DelegateTool || t.c.ActiveToolMode() != ToolModePlan || !isWritableDelegateArgs(argsJSON) {
+		return false
+	}
+	t.denyPolicyTool(tc, tc.Function.Name, argsJSON, tools.AuditSourcePolicy,
+		"writable delegation not allowed in plan mode",
+		"plan mode denied: writable delegate",
+		"Writable delegation is not available in plan mode (read-only). Do not retry with writable=true; use read-only delegation or ask the user to switch to default mode.",
+		errors.New("writable delegation is not available in read-only mode"))
+	return true
 }
 
 func (t *taskRun) receiveSteering(finishing bool, remainingCalls []llm.ToolCall, startedInvocation ...string) bool {
@@ -163,8 +189,54 @@ func (t *taskRun) drainIfBlocked(recollect bool) (bool, error) {
 	return false, nil
 }
 
+func (t *taskRun) ensureToolIndex() {
+	if t.eagerSchemas != nil && t.eagerCount == len(t.c.Tools) && t.deferredCount == len(t.c.DeferredTools) {
+		return
+	}
+	t.eagerSchemas = make(map[string]json.RawMessage, len(t.c.Tools))
+	for _, d := range t.c.Tools {
+		t.eagerSchemas[d.Function.Name] = d.Function.Parameters
+	}
+	t.deferredSchemas = make(map[string]json.RawMessage, len(t.c.DeferredTools))
+	for _, d := range t.c.DeferredTools {
+		t.deferredSchemas[d.Function.Name] = d.Function.Parameters
+	}
+	t.eagerCount = len(t.c.Tools)
+	t.deferredCount = len(t.c.DeferredTools)
+}
+
+func (t *taskRun) isEagerTool(name string) bool {
+	t.ensureToolIndex()
+	_, ok := t.eagerSchemas[name]
+	return ok
+}
+
+func (t *taskRun) isDeferredOrEagerTool(name string) bool {
+	t.ensureToolIndex()
+	if _, ok := t.deferredSchemas[name]; ok {
+		return true
+	}
+	_, ok := t.eagerSchemas[name]
+	return ok
+}
+
+func (t *taskRun) validateToolArgs(name, args string) error {
+	t.ensureToolIndex()
+	if schema, ok := t.eagerSchemas[name]; ok {
+		return toolargs.Validate(schema, args)
+	}
+	if schema, ok := t.deferredSchemas[name]; ok {
+		return toolargs.Validate(schema, args)
+	}
+	return fmt.Errorf("tool %s not offered in this turn", name)
+}
+
+func (t *taskRun) promptView() []llm.Message {
+	return t.viewCache.render(t.c, t.msgs)
+}
+
 func (t *taskRun) maybeCompact() error {
-	if t.c.ContextLimit <= 0 || !t.c.needsCompact(t.msgs) {
+	if t.c.ContextLimit <= 0 || t.c.contextTokens(t.promptView(), t.c.Tools) < t.c.contextBudget() {
 		return nil
 	}
 	var prepare *checkpointPreparation
@@ -185,7 +257,8 @@ func (t *taskRun) maybeCompact() error {
 		return err
 	}
 	t.msgs = compacted
-	if t.c.needsCompact(t.msgs) {
+	t.viewCache.invalidate()
+	if t.c.contextTokens(t.promptView(), t.c.Tools) >= t.c.contextBudget() {
 		err := fmt.Errorf("context still exceeds the budget after compaction; reduce the task, system prompt or tool definitions, or select a larger context window")
 		_, _, _ = t.fail(TerminalError, err)
 		return err
@@ -280,6 +353,9 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 	if canContinue && t.receiveSteering(true, nil) {
 		return false, false, nil
 	}
+	if !canContinue && t.c.ReceiveSteering != nil && t.ctx.Err() == nil {
+		t.c.ReceiveSteering(true, func(string) bool { return false })
+	}
 	if t.c.persistErr != nil {
 		return true, false, t.c.persistErr
 	}
@@ -321,9 +397,7 @@ func (t *taskRun) checkStopHooks() (bool, error) {
 	t.c.emit(Event{Kind: EventStopBlocked, Text: reason})
 	blockMsg := llm.Message{Role: "user", Kind: "hook", Content: "A stop hook blocked the turn from ending: " + reason + " Address it before finishing, then answer again."}
 	t.msgs = append(t.msgs, blockMsg)
-	if t.c.Session != nil {
-		t.c.persist(blockMsg)
-	}
+	t.c.persist(blockMsg)
 	return true, nil
 }
 
@@ -382,7 +456,8 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	if canContinue && t.receiveSteering(false, assistant.ToolCalls[i:]) {
 		return toolBreakBatch, nil
 	}
-	tc := &assistant.ToolCalls[i]
+	call := assistant.ToolCalls[i]
+	tc := &call
 	if t.c.persistErr != nil {
 		return toolAbortTurn, t.c.persistErr
 	}
@@ -390,15 +465,33 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		return toolAbortTurn, err
 	}
 
-	inv := llm.ToolInvocation{ID: rand.Text(), CallIndex: i, ToolCallID: tc.ID, ToolName: tc.Function.Name, OriginalArguments: tc.Function.Arguments}
+	isProxy := tc.Function.Name == tools.ToolCallTool
+	wireOrigArgs := tc.Function.Arguments
+	origTargetArgs := ""
+	wireArgsFor := func(curArgs string) (string, error) {
+		if !isProxy {
+			return curArgs, nil
+		}
+		if curArgs == origTargetArgs {
+			return wireOrigArgs, nil
+		}
+		return wrapToolCallProxy(tc.Function.Name, curArgs)
+	}
+
+	inv := llm.ToolInvocation{ID: rand.Text(), CallIndex: i, ToolCallID: tc.ID, ToolName: tc.Function.Name, OriginalArguments: wireOrigArgs}
 	recordInvocation := func(args string) error {
-		inv.Arguments = args
+		wireArgs, err := wireArgsFor(args)
+		if err != nil {
+			return err
+		}
+		inv.Arguments = wireArgs
 		if t.c.Session != nil {
 			if err := t.c.Session.RecordInvocation(inv); err != nil {
 				t.c.persistErr = fmt.Errorf("save tool invocation: %w", err)
 				return t.c.persistErr
 			}
 		}
+		t.msgs[assistantIdx].ToolCalls[i].Function.Arguments = wireArgs
 		t.msgs[assistantIdx].ToolInvocations = append(t.msgs[assistantIdx].ToolInvocations, inv)
 		return nil
 	}
@@ -407,17 +500,16 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	}
 
 	argsJSON := tc.Function.Arguments
-	if !toolOffered(t.c.Tools, tc.Function.Name) {
-		inv.ID = ""
-		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-		recordLastError(&t.c.progress.lastErrors, "tool not offered: "+tc.Function.Name)
-		obs := fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name)
-		startTool(argsJSON)
-		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not offered in this turn", obs, fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
+	if !t.isEagerTool(tc.Function.Name) {
+		t.denyPolicyTool(*tc, tc.Function.Name, argsJSON, tools.AuditSourcePolicy,
+			"tool not offered in this turn",
+			"tool not offered: "+tc.Function.Name,
+			fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name),
+			fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
 		return toolSkipNext, nil
 	}
-	if tc.Function.Name == tools.ToolCallTool {
-		if err := t.c.validateArgs(tools.ToolCallTool, argsJSON); err != nil {
+	if isProxy {
+		if err := t.validateToolArgs(tools.ToolCallTool, argsJSON); err != nil {
 			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 			return toolSkipNext, nil
 		}
@@ -426,13 +518,12 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 			return toolSkipNext, nil
 		}
-		if !toolOffered(t.c.DeferredTools, targetName) && !toolOffered(t.c.Tools, targetName) {
-			inv.ID = ""
-			t.c.progressFailure(CanonicalToolKey(targetName, targetArgs), failureguard.PolicyDenied)
-			recordLastError(&t.c.progress.lastErrors, "tool not offered: "+targetName)
-			obs := fmt.Sprintf("Deferred tool %s is not available in this turn. Use tool_search to find available tools.", targetName)
-			startTool(argsJSON)
-			t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "deferred tool not offered in this turn", obs, fmt.Errorf("deferred tool %s not offered in this turn", targetName))
+		if !t.isDeferredOrEagerTool(targetName) {
+			t.denyPolicyTool(*tc, targetName, targetArgs, tools.AuditSourcePolicy,
+				"deferred tool not offered in this turn",
+				"tool not offered: "+targetName,
+				fmt.Sprintf("Deferred tool %s is not available in this turn. Use tool_search to find available tools.", targetName),
+				fmt.Errorf("deferred tool %s not offered in this turn", targetName))
 			return toolSkipNext, nil
 		}
 		unwrapped := *tc
@@ -440,77 +531,75 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		unwrapped.Function.Arguments = targetArgs
 		tc = &unwrapped
 		argsJSON = targetArgs
-		inv.ToolName = targetName
-		inv.OriginalArguments = targetArgs
+		origTargetArgs = targetArgs
+	}
+	remainingForReject := func() []llm.ToolCall {
+		if !isProxy && tc.Function.Arguments == wireOrigArgs {
+			return assistant.ToolCalls[i:]
+		}
+		rem := make([]llm.ToolCall, len(assistant.ToolCalls)-i)
+		rem[0] = *tc
+		copy(rem[1:], assistant.ToolCalls[i+1:])
+		return rem
 	}
 	if !ToolAllowedInMode(t.c.ActiveToolMode(), tc.Function.Name) {
-		inv.ID = ""
-		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-		recordLastError(&t.c.progress.lastErrors, "plan mode denied: "+tc.Function.Name)
-		obs := fmt.Sprintf("Tool %s is not available in plan mode (read-only). Do not retry this tool call; stay read-only or ask the user to switch to default mode.", tc.Function.Name)
-		startTool(argsJSON)
-		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not allowed in plan mode", obs, fmt.Errorf("tool %s not allowed in plan mode", tc.Function.Name))
+		t.denyPolicyTool(*tc, tc.Function.Name, argsJSON, tools.AuditSourcePolicy,
+			"tool not allowed in plan mode",
+			"plan mode denied: "+tc.Function.Name,
+			fmt.Sprintf("Tool %s is not available in plan mode (read-only). Do not retry this tool call; stay read-only or ask the user to switch to default mode.", tc.Function.Name),
+			fmt.Errorf("tool %s not allowed in plan mode", tc.Function.Name))
 		return toolSkipNext, nil
 	}
-	if tc.Function.Name == tools.DelegateTool && t.c.ActiveToolMode() == ToolModePlan && isWritableDelegateArgs(argsJSON) {
-		inv.ID = ""
-		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-		recordLastError(&t.c.progress.lastErrors, "plan mode denied: writable delegate")
-		obs := "Writable delegation is not available in plan mode (read-only). Do not retry with writable=true; use read-only delegation or ask the user to switch to default mode."
-		startTool(argsJSON)
-		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "writable delegation not allowed in plan mode", obs, errors.New("writable delegation is not available in read-only mode"))
+	if t.denyWritableDelegateInPlan(*tc, argsJSON) {
 		return toolSkipNext, nil
 	}
-	if err := t.c.validateArgs(tc.Function.Name, argsJSON); err != nil {
+	if err := t.validateToolArgs(tc.Function.Name, argsJSON); err != nil {
 		t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 		return toolSkipNext, nil
 	}
 
 	t.c.verificationTouch(t.ctx)
+	pluginRewrote := false
 	if t.c.Exec != nil && t.c.Exec.Plugins != nil {
 		newArgs, deny := t.c.Exec.Plugins.RunToolCallHooks(t.ctx, tc.Function.Name, argsJSON)
 		if deny != "" {
-			inv.ID = ""
-			t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-			recordLastError(&t.c.progress.lastErrors, "plugin denied tool call")
-			obs := "Denied by plugin " + deny + ". Do not retry this tool call; explain and propose an alternative."
-			startTool(argsJSON)
-			t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePlugin, deny, obs, fmt.Errorf("denied by plugin %s", deny))
+			t.denyPolicyTool(*tc, tc.Function.Name, argsJSON, tools.AuditSourcePlugin,
+				deny, "plugin denied tool call",
+				"Denied by plugin "+deny+". Do not retry this tool call; explain and propose an alternative.",
+				fmt.Errorf("denied by plugin %s", deny))
 			return toolSkipNext, nil
 		}
 		if newArgs != argsJSON {
+			pluginRewrote = true
 			inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "plugin_hook", Arguments: newArgs})
+			argsJSON = newArgs
+			tc.Function.Arguments = argsJSON
 		}
-		argsJSON = newArgs
-		tc.Function.Arguments = argsJSON
-		t.msgs[assistantIdx].ToolCalls[i].Function.Arguments = argsJSON
 	}
-	if err := t.c.validateArgs(tc.Function.Name, argsJSON); err != nil {
-		t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
-		return toolSkipNext, nil
+	if pluginRewrote {
+		if err := t.validateToolArgs(tc.Function.Name, argsJSON); err != nil {
+			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
+			return toolSkipNext, nil
+		}
 	}
 	if bound := t.c.verificationArguments(tc.Function.Name, argsJSON); bound != argsJSON {
 		inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "verification_cwd", Arguments: bound})
 		argsJSON = bound
 		tc.Function.Arguments = bound
-		t.msgs[assistantIdx].ToolCalls[i].Function.Arguments = bound
 	}
 
-	argsJSON, action, err := t.handleContinuation(tc, argsJSON, &inv, assistant.ToolCalls[i:], recordInvocation, startTool)
+	prevContArgs := argsJSON
+	argsJSON, action, err := t.handleContinuation(tc, argsJSON, &inv, remainingForReject(), recordInvocation, startTool)
 	if action != toolProceed {
 		return action, err
 	}
-	if err := t.c.validateArgs(tc.Function.Name, argsJSON); err != nil {
-		t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
-		return toolSkipNext, nil
+	if argsJSON != prevContArgs {
+		if err := t.validateToolArgs(tc.Function.Name, argsJSON); err != nil {
+			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
+			return toolSkipNext, nil
+		}
 	}
-	if tc.Function.Name == tools.DelegateTool && t.c.ActiveToolMode() == ToolModePlan && isWritableDelegateArgs(argsJSON) {
-		inv.ID = ""
-		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-		recordLastError(&t.c.progress.lastErrors, "plan mode denied: writable delegate")
-		obs := "Writable delegation is not available in plan mode (read-only). Do not retry with writable=true; use read-only delegation or ask the user to switch to default mode."
-		startTool(argsJSON)
-		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "writable delegation not allowed in plan mode", obs, errors.New("writable delegation is not available in read-only mode"))
+	if t.denyWritableDelegateInPlan(*tc, argsJSON) {
 		return toolSkipNext, nil
 	}
 
@@ -528,35 +617,31 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		}
 	}
 	tc.Function.Arguments = argsJSON
-	t.msgs[assistantIdx].ToolCalls[i].Function.Arguments = argsJSON
 
-	var mutation *tools.Mutation
-	if tc.Function.Name == "write" || tc.Function.Name == "edit" {
-		var target struct {
-			Path string `json:"path"`
-		}
-		_ = json.Unmarshal([]byte(argsJSON), &target)
-		mutation, err = t.c.Exec.PrepareMutation(target.Path)
-		if err != nil {
-			t.recordInvalidArgs(*tc, argsJSON, failureguard.Environment, err)
-			return toolSkipNext, nil
-		}
-		inv.TargetPath = mutation.TargetPath
+	pm, err := t.prepareToolMutations(tc.Function.Name, argsJSON)
+	if err != nil {
+		t.recordInvalidArgs(*tc, argsJSON, failureguard.Environment, err)
+		return toolSkipNext, nil
 	}
-	closeMutation := func() {
-		if mutation != nil {
-			_ = mutation.Close()
-			mutation = nil
-		}
-	}
-	defer closeMutation()
+	defer pm.close()
+	inv.TargetPath = pm.target
 
-	if mutation != nil && t.guidance != nil {
-		if update, gerr := t.guidance.forMutation(t.ctx, mutation); update != nil || gerr != nil {
-			closeMutation()
-			t.msgs = t.c.deferForGuidance(t.msgs, assistant.ToolCalls[i:], "", update, gerr)
-			return toolBreakBatch, nil
+	checkGuidanceForMutations := func(startedInv string) bool {
+		if t.guidance == nil || len(pm.all) == 0 {
+			return false
 		}
+		for _, m := range pm.all {
+			if update, gerr := t.guidance.forMutation(t.ctx, m); update != nil || gerr != nil {
+				pm.close()
+				t.msgs = t.c.deferForGuidance(t.msgs, remainingForReject(), startedInv, update, gerr)
+				return true
+			}
+		}
+		return false
+	}
+
+	if checkGuidanceForMutations("") {
+		return toolBreakBatch, nil
 	}
 	if err := recordInvocation(argsJSON); err != nil {
 		return toolAbortTurn, err
@@ -565,7 +650,7 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 
 	callKey := CanonicalToolKey(tc.Function.Name, argsJSON)
 	decision := t.c.progressAdmit(callKey)
-	if err := t.abortIfCancelled(assistant.ToolCalls[i:], inv.ID); err != nil {
+	if err := t.abortIfCancelled(remainingForReject(), inv.ID); err != nil {
 		return toolAbortTurn, err
 	}
 	if decision.Denied {
@@ -576,26 +661,26 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		return toolSkipNext, nil
 	}
 
-	if action, err := t.handleApproval(mode, tc, inv, mutation, callKey, assistant.ToolCalls[i:]); action != toolProceed {
+	if action, err := t.handleApproval(mode, tc, inv, pm.protected, callKey, remainingForReject()); action != toolProceed {
 		return action, err
 	}
-	if err := t.abortIfCancelled(assistant.ToolCalls[i:], inv.ID); err != nil {
+	if err := t.abortIfCancelled(remainingForReject(), inv.ID); err != nil {
 		return toolAbortTurn, err
 	}
-	if mutation != nil && t.guidance != nil {
-		if update, gerr := t.guidance.forMutation(t.ctx, mutation); update != nil || gerr != nil {
-			closeMutation()
-			t.msgs = t.c.deferForGuidance(t.msgs, assistant.ToolCalls[i:], inv.ID, update, gerr)
-			return toolBreakBatch, nil
-		}
+	if checkGuidanceForMutations(inv.ID) {
+		return toolBreakBatch, nil
+	}
+	// apply_patch opens its own per-file targets; release prepared inspection handles before dispatch.
+	if pm.single == nil && len(pm.all) > 0 {
+		pm.close()
 	}
 
 	toolCtx := tools.WithFailureKey(tools.WithInvocation(t.ctx, inv.ID, tc.ID), callKey)
 	if tc.Function.Name == tools.GuidanceTool {
 		toolCtx = tools.WithGuidanceOffers(toolCtx, func(cursor llm.GuidanceCursor) bool { return offeredGuidance[cursor] })
 	}
-	if mutation != nil {
-		toolCtx = tools.WithMutation(toolCtx, mutation)
+	if pm.single != nil {
+		toolCtx = tools.WithMutation(toolCtx, pm.single)
 	}
 	if bashDir != nil {
 		toolCtx = tools.WithBashDirectory(toolCtx, bashDir)
@@ -604,10 +689,10 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	if attempt != nil {
 		attempt.invocationID, attempt.toolCallID = inv.ID, tc.ID
 	}
-	if err := t.abortIfCancelled(assistant.ToolCalls[i:], inv.ID); err != nil {
+	if err := t.abortIfCancelled(remainingForReject(), inv.ID); err != nil {
 		return toolAbortTurn, err
 	}
-	steered := canContinue && t.receiveSteering(false, assistant.ToolCalls[i:], inv.ID)
+	steered := canContinue && t.receiveSteering(false, remainingForReject(), inv.ID)
 	if t.c.persistErr != nil {
 		return toolAbortTurn, t.c.persistErr
 	}
@@ -615,8 +700,8 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		return toolBreakBatch, nil
 	}
 
-	outcome, aborted, abortErr := t.dispatchTool(toolCtx, tc, argsJSON, inv, attempt)
-	closeMutation()
+	outcome, aborted, abortErr := t.dispatchTool(toolCtx, tc, argsJSON, inv, attempt, remainingForReject())
+	pm.close()
 	if aborted {
 		return toolAbortTurn, abortErr
 	}
@@ -663,11 +748,7 @@ func (t *taskRun) handleContinuation(tc *llm.ToolCall, argsJSON string, inv *llm
 			_ = t.c.Session.Audit(auditEntry)
 		}
 		startTool(argsJSON)
-		t.c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: toolErr})
-		t.msgs = append(t.msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-		if t.c.Session != nil {
-			t.c.persist(t.msgs[len(t.msgs)-1])
-		}
+		t.msgs = t.c.appendToolError(t.msgs, *tc, inv.ID, obs, toolErr, false)
 		if !timedOut && t.warnOnDoomLoop && t.ctx.Err() == nil {
 			t.warnOnDoomLoop = false
 			t.c.DoomLoop().clearStreak()
@@ -699,11 +780,11 @@ func (t *taskRun) handleContinuation(tc *llm.ToolCall, argsJSON string, inv *llm
 	return useArgs, toolProceed, nil
 }
 
-func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvocation, mutation *tools.Mutation, callKey string, remaining []llm.ToolCall) (toolCallAction, error) {
+func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvocation, protected bool, callKey string, remaining []llm.ToolCall) (toolCallAction, error) {
 	req := ApprovalRequest{
 		ToolName: tc.Function.Name, Arguments: tc.Function.Arguments,
 		ToolCallID: tc.ID, InvocationID: inv.ID, StepID: t.c.stepID,
-		TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected,
+		TargetPath: inv.TargetPath, Protected: protected,
 	}
 	if !t.c.ApprovalRequired(mode, req) {
 		return toolProceed, nil
@@ -752,213 +833,8 @@ func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvo
 		if timedOut {
 			toolErr = err
 		}
-		t.c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: toolErr})
-		t.msgs = append(t.msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-		if t.c.Session != nil {
-			t.c.persist(t.msgs[len(t.msgs)-1])
-		}
+		t.msgs = t.c.appendToolError(t.msgs, *tc, inv.ID, obs, toolErr, false)
 		return toolSkipNext, nil
-	}
-	return toolProceed, nil
-}
-
-func (t *taskRun) dispatchTool(toolCtx context.Context, tc *llm.ToolCall, argsJSON string, inv llm.ToolInvocation, attempt *verificationAttempt) (toolExecOutcome, bool, error) {
-	var o toolExecOutcome
-	switch tc.Function.Name {
-	case tools.ToolSearchTool:
-		o.res, o.err = t.c.searchDeferredTools(argsJSON)
-	case tools.DelegateTool:
-		o.res, o.background, o.subtaskPersistErr, o.err = t.c.delegate(toolCtx, inv, t.reviewIntent, &t.total)
-	case "ask_user":
-		o.res.Text, o.humanAnswer, o.err = t.c.askUser(t.ctx, argsJSON)
-		if errors.Is(o.err, ErrApprovalDetached) || t.ctx.Err() != nil {
-			err := o.err
-			if err == nil {
-				err = t.ctx.Err()
-			}
-			_, _, _ = t.fail(TerminalAbort, err)
-			return o, true, err
-		}
-		if o.humanAnswer != nil {
-			t.reviewIntent.Answers = append(t.reviewIntent.Answers, json.RawMessage(*o.humanAnswer))
-		}
-	case "bash":
-		if attempt != nil && attempt.foreground {
-			o.res, o.err = t.c.Exec.Dispatch(toolCtx, "bash", argsJSON)
-		} else {
-			o.res, o.job, o.err = t.c.execBash(toolCtx, *tc)
-		}
-		if o.job != nil {
-			t.pending = append(t.pending, pendingJob{callID: tc.ID, job: o.job})
-		}
-	default:
-		o.res, o.err = t.c.Exec.Dispatch(toolCtx, tc.Function.Name, argsJSON)
-	}
-	return o, false, nil
-}
-
-func (t *taskRun) deliverStoppedJobs(deliveries []jobDelivery, beforeInvID string) {
-	for _, d := range deliveries {
-		delivery := pendingStopCompletion(t.msgs, d.job, d.result, d.output)
-		if delivery.Observation.BeforeInvocationID == "" {
-			delivery.Observation.BeforeInvocationID = beforeInvID
-		}
-		t.msgs = append(t.msgs, delivery)
-		t.c.persist(delivery)
-		if t.c.persistErr != nil {
-			return
-		}
-		d.job.MarkDelivered()
-		t.pending = slices.DeleteFunc(t.pending, func(p pendingJob) bool { return p.job == d.job })
-		t.c.emit(backgroundDoneEvent(d.job, d.result, d.output, d.result.Err))
-	}
-}
-
-func (t *taskRun) recordToolOutcome(tc *llm.ToolCall, argsJSON, guardArgs, callKey string, inv llm.ToolInvocation, attempt *verificationAttempt, o toolExecOutcome, tailCalls []llm.ToolCall) (toolCallAction, error) {
-	res, err := o.res, o.err
-	var bashArgs tools.BashArgs
-	isStop := tc.Function.Name == "bash" && json.Unmarshal([]byte(argsJSON), &bashArgs) == nil && bashArgs.KillJobID != ""
-	var stopped *tools.Job
-	if target := res.StoppedJob; target != nil && !target.Delivered() {
-		stopped = target
-		if outcome, done := target.Result(); done {
-			res.Text = fmt.Sprintf("Stopped background job %s (exit %d).", target.ID, outcome.ExitCode)
-			res.ExitCode = &outcome.ExitCode
-		} else if target.Status() == tools.JobRunning {
-			if !slices.ContainsFunc(t.pending, func(p pendingJob) bool { return p.job == target }) {
-				t.pending = append(t.pending, pendingJob{callID: target.ToolCallID, job: target})
-			}
-			err = fmt.Errorf("stop requested for %s; completion is not confirmed yet", target.ID)
-			res.Status = tools.ResultDeferred
-		}
-	}
-	notExecuted := res.Status == tools.ResultNotExecuted
-	var obs string
-	if err != nil {
-		if res.Status != tools.ResultDeferred && !notExecuted {
-			res.Status = tools.ResultError
-		}
-		obs = fmt.Sprintf("Error: %v\nOutput:\n%s", err, res.Text)
-	} else {
-		obs = res.Text
-		if res.Status == "" {
-			res.Status = tools.ResultSuccess
-		}
-	}
-	childReceipt := tc.Function.Name == tools.DelegateTool && res.OutputFile != ""
-	if !childReceipt && tc.Function.Name != tools.GuidanceTool && t.c.Exec != nil && t.c.Exec.Plugins != nil {
-		obs = t.c.Exec.Plugins.RunToolResultHooks(t.ctx, tc.Function.Name, argsJSON, obs, err)
-	}
-	if isStop {
-		obs = capText(obs, 1024)
-	}
-
-	if o.job == nil {
-		guardKey := callKey
-		if guardArgs != argsJSON {
-			guardKey = CanonicalToolKey(tc.Function.Name, guardArgs)
-		}
-		t.c.DoomLoop().Observe(guardKey, obs)
-		if t.ctx.Err() == nil {
-			if err != nil && res.Status != tools.ResultDeferred {
-				failures := t.c.progressFailure(callKey, failureKind(err, attempt != nil))
-				if failures >= FailureWarnAfter {
-					obs += "\n" + FailureNote(tc.Function.Name, failures)
-				}
-				recordLastError(&t.c.progress.lastErrors, obs)
-			} else if err == nil {
-				t.c.progressSuccess(callKey, tc.Function.Name)
-			}
-		}
-	}
-
-	observation := executionObservation(tc.Function.Name, argsJSON, callKey, res.Text, res.OutputFile, err, o.job)
-	observation.Answer = o.humanAnswer
-	endEvent := Event{
-		Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID,
-		ToolOutput: obs, ToolErr: err, ToolDetail: res.Detail, ToolCount: res.Count,
-		ToolTruncated: res.Truncated, ToolCountLowerBound: res.CountLowerBound,
-		ToolStatus: res.Status, ToolExitCode: res.ExitCode, ToolOutputFile: res.OutputFile,
-	}
-	if !isStop && !childReceipt {
-		t.c.emit(endEvent)
-	}
-	var deliveries []jobDelivery
-	if stopped != nil {
-		deliveries = t.c.stoppedJobDeliveries()
-	}
-	result := llm.Message{Role: "tool", Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: err != nil, Observation: observation}
-	if o.background != nil {
-		result.Kind = session.SubtaskStartedKind
-	} else if childReceipt {
-		result.Kind = session.SubtaskResultKind
-	}
-	if notExecuted {
-		result.Kind = notExecutedKind
-		observation.Failure = nil
-	}
-	if isStop && res.Status == tools.ResultDeferred {
-		result.Kind = stopPendingKind
-		observation.Failure = nil
-		observation.PendingStop = &llm.JobIdentity{ID: stopped.ID, Started: stopped.Started}
-	}
-	if res.Guidance != nil && err == nil {
-		attachGuidanceDelivery(&result, *res.Guidance)
-		if t.guidance != nil {
-			t.guidance.unread = res.Guidance
-		}
-	}
-	t.msgs = append(t.msgs, result)
-	t.deliverStoppedJobs(deliveries, inv.ID)
-	t.c.persist(result)
-	if t.c.persistErr != nil {
-		if o.background != nil {
-			if o.background.wt != nil {
-				o.background.wt.keep = false
-				o.background.wt.cleanup()
-			}
-			t.c.noteStorageErr(o.background.store.Close())
-		}
-		return toolAbortTurn, t.c.persistErr
-	}
-	if o.background != nil {
-		t.c.startBackground(o.background)
-	}
-	if isStop || childReceipt {
-		t.c.emit(endEvent)
-	}
-	if o.subtaskPersistErr != nil {
-		t.c.notePersistErr(o.subtaskPersistErr)
-		return toolAbortTurn, o.subtaskPersistErr
-	}
-	if abort := t.ctx.Err(); childReceipt && abort != nil {
-		t.c.rejectSkippedTools(tailCalls, abort)
-		_, _, _ = t.fail(TerminalAbort, abort)
-		return toolAbortTurn, abort
-	}
-	if isStop {
-		t.deliverStoppedJobs(t.c.stoppedJobDeliveries(), inv.ID)
-		if t.c.persistErr != nil {
-			return toolAbortTurn, t.c.persistErr
-		}
-	}
-	for _, evidence := range t.c.verificationFinish(t.ctx, attempt, res, err) {
-		t.msgs = append(t.msgs, evidence)
-		t.c.persist(evidence)
-	}
-	if err == nil && len(res.Images) > 0 {
-		imgMsg := llm.Message{Role: "user", Kind: "image", Content: llm.ImageText(res.Images), Images: res.Images}
-		t.msgs = append(t.msgs, imgMsg)
-		if t.c.Session != nil {
-			t.c.persist(imgMsg)
-		}
-	}
-	if stopped != nil && !stopped.Delivered() {
-		t.msgs = append(t.msgs, t.c.rejectSkippedTools(tailCalls, fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", stopped.ID))...)
-		if t.c.persistErr != nil {
-			return toolAbortTurn, t.c.persistErr
-		}
-		return toolBreakBatch, nil
 	}
 	return toolProceed, nil
 }

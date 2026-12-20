@@ -249,3 +249,15 @@ func unwrapToolCallProxy(argsJSON string) (string, string, error) {
 	}
 	return name, inner, nil
 }
+
+func wrapToolCallProxy(name, argsJSON string) (string, error) {
+	raw := json.RawMessage(strings.TrimSpace(argsJSON))
+	if len(raw) == 0 || !json.Valid(raw) {
+		return "", fmt.Errorf("invalid rewritten arguments for %s", name)
+	}
+	data, err := json.Marshal(toolCallProxyArgs{Name: name, Arguments: raw})
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}

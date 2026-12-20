@@ -3,8 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+
+	"nook/internal/tools"
 )
 
 // AskUserQuestion — the structured question channel, after Claude
@@ -135,4 +138,44 @@ func FormatAnswers(req QuestionRequest, ans QuestionAnswers) string {
 		}
 	}
 	return b.String()
+}
+
+// askUser runs one ask_user tool call: validate the questions,
+// ask them through the AskQuestion seam, and render the answers
+// as the observation. Invalid arguments and a cancelled question
+// are observations, not turn errors, so the model can recover.
+func (c *Config) askUser(ctx context.Context, argsJSON string) (string, *string, error) {
+	req, err := ParseAskUserArgs(argsJSON)
+	if err != nil {
+		return "", nil, &tools.InputError{Err: err}
+	}
+	if c.AskQuestion == nil || ctx.Err() != nil {
+		return "No one is available to answer questions right now. Proceed with your best judgement and state the assumptions you made.", nil, nil
+	}
+	req.Context = ctx
+	ans, err := c.AskQuestion(req)
+	if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
+		if err == nil {
+			err = ctx.Err()
+		}
+		return "", nil, err
+	}
+	if err != nil {
+		return "The questions were cancelled. Proceed with your best judgement and state the assumptions you made.", nil, nil
+	}
+	for _, a := range ans.Answers {
+		if a.Question >= 0 && a.Question < len(req.Questions) && (len(a.Selected) > 0 || strings.TrimSpace(a.Custom) != "") {
+			text := FormatAnswers(req, ans)
+			data, err := json.Marshal(struct {
+				Questions []Question       `json:"questions"`
+				Answers   []QuestionAnswer `json:"answers"`
+			}{req.Questions, ans.Answers})
+			if err != nil {
+				return "", nil, err
+			}
+			source := string(data)
+			return text, &source, nil
+		}
+	}
+	return "No answers were provided. Proceed with your best judgement and state the assumptions you made.", nil, nil
 }

@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -208,7 +207,7 @@ func (c *Config) progressSuccess(key, tool string) {
 		return
 	}
 	switch tool {
-	case "read", "glob", "grep", "load_skill", "webfetch", "ask_user", tools.GuidanceTool, tools.GitStatusTool:
+	case "read", "glob", "grep", "load_skill", "webfetch", "ask_user", tools.GuidanceTool, tools.GitStatusTool, tools.ToolSearchTool:
 		return
 	}
 	observed := p.observed
@@ -291,14 +290,9 @@ func (c *Config) progressReadyJobs() {
 			}
 		}
 	}
-	sort.SliceStable(ready, func(i, j int) bool {
-		iTime, _ := ready[i].FinishedAt()
-		jTime, _ := ready[j].FinishedAt()
-		return iTime.Before(jTime)
-	})
+	sortJobsByFinished(ready)
 	for _, job := range ready {
 		res, _ := job.Result()
-		obs, _ := jobResultMessage(job, res)
-		c.progressJob(job, res, obs)
+		_, _ = c.renderJobDelivery(job, res)
 	}
 }

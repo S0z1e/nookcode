@@ -135,11 +135,11 @@ func TestExecBashBackgroundFlag(t *testing.T) {
 		t.Fatalf("background observation = %q, want it to name job %s", res.Text, job.ID)
 	}
 	// Nothing to collect while it runs.
-	if msgs, _ := cfg.collectFinishedJobs(nil, []pendingJob{{callID: "call_1", job: job}}); len(msgs) != 0 {
+	if msgs, _ := cfg.collectFinishedJobs(nil, []pendingJob{{job: job}}); len(msgs) != 0 {
 		t.Fatalf("collectFinishedJobs returned %d messages for a running job", len(msgs))
 	}
 	<-job.Done()
-	msgs, pending := cfg.collectFinishedJobs(nil, []pendingJob{{callID: "call_1", job: job}})
+	msgs, pending := cfg.collectFinishedJobs(nil, []pendingJob{{job: job}})
 	if len(pending) != 0 {
 		t.Fatalf("pending after delivery = %d, want 0", len(pending))
 	}
@@ -166,8 +166,8 @@ func TestDrainPendingDeliversInCompletionOrder(t *testing.T) {
 
 	cfg := &Config{Exec: e}
 	msgs, err := cfg.drainPending(ctx, nil, []pendingJob{
-		{callID: "c1", job: slow},
-		{callID: "c2", job: fast},
+		{job: slow},
+		{job: fast},
 	})
 	if err != nil {
 		t.Fatalf("drainPending error = %v", err)

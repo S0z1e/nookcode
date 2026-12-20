@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
-	"strings"
+
+	"nook/internal/tools"
 )
 
 // Doom-loop guard, after Qwen Code 1.0 Preview
@@ -145,49 +145,11 @@ func CanonicalToolKey(toolName, argsJSON string) string {
 	if err := json.Unmarshal([]byte(argsJSON), &v); err != nil {
 		return toolName + ":" + argsJSON
 	}
-	return toolName + ":" + canonicalJSON(v)
-}
-
-// canonicalJSON renders v with object keys sorted, so two argument
-// objects that differ only in key order get the same key.
-// encoding/json already sorts map keys; the recursion only exists
-// to keep the shape explicit and to normalise numbers.
-func canonicalJSON(v any) string {
-	switch t := v.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(t))
-		for k := range t {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var b strings.Builder
-		b.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			kb, _ := json.Marshal(k)
-			b.Write(kb)
-			b.WriteByte(':')
-			b.WriteString(canonicalJSON(t[k]))
-		}
-		b.WriteByte('}')
-		return b.String()
-	case []any:
-		var b strings.Builder
-		b.WriteByte('[')
-		for i, e := range t {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(canonicalJSON(e))
-		}
-		b.WriteByte(']')
-		return b.String()
-	default:
-		b, _ := json.Marshal(v)
-		return string(b)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return toolName + ":" + argsJSON
 	}
+	return toolName + ":" + string(b)
 }
 
 // Check records one requested call. It returns detected=true with a
@@ -293,4 +255,57 @@ func RepeatedToolCallMessage(toolName string, repeatCount int) string {
 // continuation prompt times out.
 func ContinuationTimedOutMessage(toolName string, repeatCount int) string {
 	return fmt.Sprintf("Repeated tool call detected: %s was requested %d times with identical input and the continuation prompt timed out before a response arrived.", toolName, repeatCount)
+}
+
+// checkRepeatedCall runs the doom-loop guard for one requested
+// call. It returns the arguments to execute (possibly the user's
+// edited version), whether the call may run, the outcome source when
+// not allowed, and any prompt error. A denied call must end the turn:
+// the caller reports it with TerminalRepeatedToolCallDenied.
+func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON string) (string, bool, string, error) {
+	guard := c.DoomLoop()
+	detected, det := guard.Check(toolName, argsJSON)
+	if !detected {
+		return argsJSON, true, "", nil
+	}
+	if ctx.Err() != nil {
+		return argsJSON, false, tools.AuditSourceCancelled, ctx.Err()
+	}
+	if c.ConfirmContinuation == nil || c.DenyInsteadOfPrompt {
+		return argsJSON, false, tools.AuditSourcePolicy, nil
+	}
+	dec, err := c.ConfirmContinuation(ContinuationRequest{
+		Context:  ctx,
+		StepID:   c.stepID,
+		ToolName: det.ToolName, RepeatCount: det.RepeatCount,
+		Threshold: det.Threshold, InputPreview: det.InputPreview,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrApprovalTimedOut):
+			return argsJSON, false, tools.AuditSourceTimeout, err
+		case errors.Is(err, ErrApprovalDetached):
+			return argsJSON, false, tools.AuditSourceDetached, err
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return argsJSON, false, tools.AuditSourceCancelled, err
+		default:
+			return argsJSON, false, tools.AuditSourceUser, err
+		}
+	}
+	key := det.InputKey
+	useArgs := argsJSON
+	if dec.UpdatedArgs != "" {
+		useArgs = c.verificationArguments(toolName, dec.UpdatedArgs)
+		key = CanonicalToolKey(toolName, useArgs)
+	}
+	switch dec.Outcome {
+	case ContinuationSession:
+		guard.AllowSession(key)
+		return useArgs, true, "", nil
+	case ContinuationOnce:
+		guard.AllowOnce(key)
+		return useArgs, true, "", nil
+	default:
+		return argsJSON, false, tools.AuditSourceUser, nil
+	}
 }

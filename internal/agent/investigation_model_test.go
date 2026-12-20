@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"nook/internal/approvalmode"
 	"nook/internal/config"
@@ -22,7 +21,8 @@ import (
 	"nook/internal/tools"
 )
 
-const anthropicFinding = `data: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+const (
+	anthropicFinding = `data: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
 
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"finding"}}
 
@@ -33,6 +33,13 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
 data: {"type":"message_stop"}
 
 `
+	invParentModelJSON     = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}}`
+	invChildModelJSON      = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
+	invModelsPairJSON      = invParentModelJSON + "," + invChildModelJSON
+	invParentZeroCacheJSON = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":0,"cacheWrite":0}}`
+	invChildZeroCacheJSON  = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":0,"cacheWrite":0}}`
+	invZeroCachePairJSON   = invParentZeroCacheJSON + "," + invChildZeroCacheJSON
+)
 
 func clearPriceEnv(t *testing.T) {
 	t.Helper()
@@ -82,6 +89,7 @@ func globalConfig(active, other string) string {
 }
 
 type scriptedRequest struct {
+	ctx                    context.Context
 	path, body, model, auth string
 }
 
@@ -99,7 +107,7 @@ func scriptedServer(t *testing.T, reply func(i int, req scriptedRequest) (int, s
 			Model string `json:"model"`
 		}
 		_ = json.Unmarshal(data, &payload)
-		req := scriptedRequest{path: r.URL.Path, body: string(data), model: payload.Model, auth: r.Header.Get("Authorization")}
+		req := scriptedRequest{ctx: r.Context(), path: r.URL.Path, body: string(data), model: payload.Model, auth: r.Header.Get("Authorization")}
 		mu.Lock()
 		i := len(calls)
 		calls = append(calls, req)
@@ -124,6 +132,66 @@ func prepareParent(t *testing.T, base string) *Config {
 	c.Exec.ImageInput = true
 	c.Client = &llm.Client{API: "chat", APIKey: "parent-key", Provider: "active", Model: "reasoner", BaseURL: base, MaxTokens: 100}
 	return c
+}
+
+func prepareGitApproveForMeParent(t *testing.T, base, branch string) *Config {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	c := &Config{Exec: &tools.Executor{Root: t.TempDir()}, Tools: ToolDefs(), Mode: approvalmode.ApproveForMe}
+	if out, err := exec.Command("git", "-C", c.Exec.Root, "init", "-b", branch).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, out)
+	}
+	openSubtaskTestSession(t, c)
+	clearPriceEnv(t)
+	c.ProviderName = "active"
+	c.Exec.ImageInput = true
+	c.Client = &llm.Client{API: "chat", APIKey: "parent-key", Provider: "active", Model: "reasoner", BaseURL: base, MaxTokens: 100}
+	return c
+}
+
+func savedBackgroundSubtask(t *testing.T, c *Config) session.SubtaskResult {
+	t.Helper()
+	history, err := c.Session.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt session.SubtaskResult
+	var n int
+	for _, m := range history {
+		if m.Kind != session.SubtaskResultKind {
+			continue
+		}
+		if err := json.Unmarshal([]byte(m.Content), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if n != 1 {
+		t.Fatalf("receipts=%d %+v", n, receipt)
+	}
+	return receipt
+}
+
+func assertReceiptSurvivesReopen(t *testing.T, c *Config, want session.SubtaskResult, calls *[]scriptedRequest) {
+	t.Helper()
+	before := len(*calls)
+	if err := c.Session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := session.Open(c.Session.ID, session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	history, err := reopened.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored := subtaskReceipt(t, history); restored.Text() != want.Text() || len(*calls) != before {
+		t.Fatalf("reopen dispatched or changed the receipt: %+v calls=%d", restored, len(*calls))
+	}
 }
 
 func TestDelegateSchemaHasNoModelArgument(t *testing.T) {
@@ -182,8 +250,7 @@ func TestInvestigationModelRoutesSelectedChild(t *testing.T) {
 	if c.Client != parentClient || c.Exec.ImageInput != true {
 		t.Fatal("parent client or image support changed")
 	}
-	r := savedSubtask(t, c)
-	if r.Status != "completed" || !strings.Contains(r.Result, "finding") {
+	if r := savedSubtask(t, c); r.Status != "completed" || !strings.Contains(r.Result, "finding") {
 		t.Fatalf("receipt %+v", r)
 	}
 }
@@ -193,7 +260,7 @@ func TestInvestigationModelInheritsParentAndOriginalSchema(t *testing.T) {
 	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		switch i {
 		case 0:
-			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
+			return 200, delegateSSE()
 		case 1:
 			if req.model != "reasoner" || !strings.Contains(req.body, "read-only investigation") || strings.Contains(req.body, `"name":"delegate"`) || !strings.Contains(req.body, `"name":"read"`) {
 				t.Errorf("inherited child model=%s", req.model)
@@ -216,306 +283,7 @@ func TestInvestigationModelInheritsParentAndOriginalSchema(t *testing.T) {
 	}
 }
 
-func TestInvestigationModelLocalFailuresMakeNoChildRequest(t *testing.T) {
-	const parentModel = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":0,"cacheWrite":0}}`
-	const pricedChild = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":0,"cacheWrite":0}}`
-	const unpricedChild = `{"id":"reader-small","maxTokens":40,"input":["text"]}`
-	const otherBase = `{"id":"reader-small","baseUrl":"https://other.example/v1","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":0,"cacheWrite":0}}`
-	for _, tc := range []struct {
-		name, models, investigation, project, reason string
-		untrusted, flat                              bool
-		childRuns                                    bool
-	}{
-		{name: "unknown id on another provider", models: parentModel, investigation: "reader-small", reason: reasonModelUnavailable},
-		{name: "unknown id without a models list", flat: true, investigation: "reader-small", reason: reasonModelUnavailable},
-		{name: "different base URL", models: parentModel + "," + otherBase, investigation: "reader-small", reason: reasonModelUnavailable},
-		{name: "untrusted project override", models: parentModel + "," + pricedChild, project: `{"providers":{"active":{"investigationModel":"reader-small"}}}`, untrusted: true, childRuns: true},
-		{name: "unpriced model", models: parentModel + "," + unpricedChild, investigation: "reader-small", childRuns: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-				if strings.Contains(req.body, "read-only investigation") {
-					return 200, textSSE("finding")
-				}
-				if i == 0 {
-					return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
-				}
-				return 200, textSSE("parent done")
-			})
-			c := prepareParent(t, srv.URL)
-			c.Exec.UntrustedWorkspace = tc.untrusted
-			active := providerJSON(srv.URL, tc.investigation, tc.models)
-			if tc.flat {
-				active = fmt.Sprintf(`{"baseUrl":%q,"api":"chat","apiKey":"test-key","model":"reasoner","investigationModel":%q}`, srv.URL, tc.investigation)
-			}
-			installInvestigationConfig(t, c.Exec.Root, globalConfig(active, ""), tc.project)
-			text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-			if err != nil || text != "parent done" {
-				t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-			}
-			want := 2
-			if tc.childRuns {
-				want = 3
-			}
-			if len(*calls) != want {
-				t.Fatalf("requests=%d, want %d", len(*calls), want)
-			}
-			for _, call := range *calls {
-				if !tc.childRuns && call.model == "reader-small" {
-					t.Fatalf("child model was contacted: %s", call.body)
-				}
-			}
-			r := savedSubtask(t, c)
-			if tc.reason != "" {
-				if r.Status != "failed" || r.Reason != tc.reason || r.Provider != "active" || r.Model != "reader-small" || r.Transcript == "" {
-					t.Fatalf("receipt %+v", r)
-				}
-				if !strings.Contains((*calls)[len(*calls)-1].body, tc.reason) {
-					t.Fatal("parent did not receive the failure")
-				}
-			} else if tc.untrusted {
-				if (*calls)[1].model != "reasoner" || strings.Contains((*calls)[1].body, `"model":"reader-small"`) {
-					t.Fatalf("untrusted project selected %+v", (*calls)[1])
-				}
-			} else if (*calls)[1].model != "reader-small" {
-				t.Fatalf("unpriced child model = %s", (*calls)[1].model)
-			}
-			before := len(*calls)
-			if err := c.Session.Close(); err != nil {
-				t.Fatal(err)
-			}
-			reopened, err := session.Open(c.Session.ID, session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopened.Close()
-			history, err := reopened.Load()
-			if err != nil {
-				t.Fatal(err)
-			}
-			restored := subtaskReceipt(t, history)
-			if restored.Text() != r.Text() || len(*calls) != before {
-				t.Fatalf("reopen dispatched or changed the receipt: %+v calls=%d", restored, len(*calls))
-			}
-		})
-	}
-}
-
-func TestInvestigationModelRemoteRejectionKeepsAttempt(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":0,"cacheWrite":0}},{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":0,"cacheWrite":0}}`
-	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		switch i {
-		case 0:
-			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
-		case 1:
-			if req.model != "reader-small" {
-				t.Errorf("rejected model = %s", req.model)
-			}
-			return http.StatusNotFound, `{"error":{"message":"no such model","type":"invalid_request_error","code":"model_not_found"}}`
-		default:
-			if !strings.Contains(req.body, reasonModelUnavailable) {
-				t.Errorf("parent follow-up lost the rejection")
-			}
-			return 200, textSSE("parent done")
-		}
-	})
-	c := prepareParent(t, srv.URL)
-	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-	if err != nil || text != "parent done" || len(*calls) != 3 {
-		t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-	}
-	r := savedSubtask(t, c)
-	if r.Status != "failed" || r.Reason != reasonModelUnavailable || r.Provider != "active" || r.Model != "reader-small" {
-		t.Fatalf("receipt %+v", r)
-	}
-	if err := c.Session.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := session.Open(c.Session.ID, session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	history, err := reopened.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restored := subtaskReceipt(t, history); restored.Text() != r.Text() || len(*calls) != 3 {
-		t.Fatalf("reopen changed the receipt or dispatched: %+v", restored)
-	}
-}
-
-func TestInvestigationModelApprovalUsesParentModel(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not on PATH")
-	}
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}},{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
-	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		switch i {
-		case 0:
-			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"inspect Git status","context":""}`)
-		case 1:
-			if req.model != "reader-small" {
-				t.Errorf("child model = %s", req.model)
-			}
-			return 200, toolCallSSE("status", tools.GitStatusTool, "{}")
-		case 2:
-			if req.model != "reasoner" || !strings.Contains(req.body, "arguments_json") {
-				t.Errorf("approval model=%s", req.model)
-			}
-			return 200, textSSE("APPROVE")
-		case 3:
-			if req.model != "reader-small" {
-				t.Errorf("child follow-up model = %s", req.model)
-			}
-			return 200, textSSE("finding")
-		default:
-			if req.model != "reasoner" {
-				t.Errorf("parent model = %s", req.model)
-			}
-			return 200, textSSE("parent done")
-		}
-	})
-	c := &Config{Exec: &tools.Executor{Root: t.TempDir()}, Tools: ToolDefs(), Mode: "auto"}
-	if out, err := exec.Command("git", "-C", c.Exec.Root, "init", "-b", "child-status").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v (%s)", err, out)
-	}
-	openSubtaskTestSession(t, c)
-	clearPriceEnv(t)
-	c.ProviderName = "active"
-	c.Exec.ImageInput = true
-	c.Client = &llm.Client{API: "chat", APIKey: "parent-key", Provider: "active", Model: "reasoner", BaseURL: srv.URL, MaxTokens: 100}
-	c.SetApprovalMode(approvalmode.ApproveForMe)
-	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "inspect the repository"}})
-	if err != nil || text != "parent done" || len(*calls) != 5 {
-		var modelsSeen []string
-		for _, call := range *calls {
-			modelsSeen = append(modelsSeen, call.model)
-		}
-		t.Fatalf("text=%q calls=%v err=%v", text, modelsSeen, err)
-	}
-}
-
-func TestInvestigationModelCancellationCoversSelectedModel(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":0,"cacheWrite":0}},{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":0,"cacheWrite":0}}`
-	for _, scoped := range []bool{false, true} {
-		name := "parent cancellation"
-		if scoped {
-			name = "invocation cancellation"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			var mu sync.Mutex
-			var calls []string
-			var id string
-			var c *Config
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				data, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				var payload struct {
-					Model string `json:"model"`
-				}
-				_ = json.Unmarshal(data, &payload)
-				mu.Lock()
-				i := len(calls)
-				calls = append(calls, payload.Model)
-				mu.Unlock()
-				w.Header().Set("Content-Type", "text/event-stream")
-				switch i {
-				case 0:
-					fmt.Fprint(w, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`))
-				case 1:
-					if payload.Model != "reader-small" {
-						t.Errorf("in-flight model = %s", payload.Model)
-					}
-					mu.Lock()
-					invocation := id
-					mu.Unlock()
-					if scoped {
-						if invocation == "" || !c.CancelSubtask(invocation) {
-							t.Errorf("invocation %q was not cancelled", invocation)
-						}
-					} else {
-						cancel()
-					}
-					select {
-					case <-r.Context().Done():
-					case <-time.After(5 * time.Second):
-						t.Error("selected model request was not cancelled")
-					}
-				default:
-					if !strings.Contains(string(data), "abort") && !strings.Contains(string(data), "cancelled") {
-						t.Errorf("parent did not observe cancellation: %s", data)
-					}
-					fmt.Fprint(w, textSSE("parent done"))
-				}
-			}))
-			defer srv.Close()
-			c = prepareParent(t, srv.URL)
-			c.OnEvent = func(e Event) {
-				if e.Kind == EventSubtaskStarted {
-					mu.Lock()
-					id = e.InvocationID
-					mu.Unlock()
-				}
-			}
-			installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-			text, _, err := c.Run(ctx, []llm.Message{{Role: "user", Content: "investigate"}})
-			mu.Lock()
-			seen := append([]string(nil), calls...)
-			mu.Unlock()
-			if scoped {
-				if err != nil || text != "parent done" || len(seen) != 3 || seen[1] != "reader-small" {
-					t.Fatalf("text=%q calls=%v err=%v", text, seen, err)
-				}
-				if r := savedSubtask(t, c); r.Status != "cancelled" {
-					t.Fatalf("receipt %+v", r)
-				}
-			} else if err == nil || len(seen) < 2 || seen[1] != "reader-small" {
-				t.Fatalf("parent cancel calls=%v err=%v", seen, err)
-			}
-		})
-	}
-}
-
-func TestModelRejectionUsesStructuredCodes(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "unsupported model", err: &llm.APIError{StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"model is not supported","type":"invalid_request_error","code":"unsupported_model"}}`}, want: true},
-		{name: "forbidden model", err: &llm.APIError{StatusCode: http.StatusForbidden, Body: `{"error":{"message":"model is not allowed","type":"invalid_request_error","code":"model_not_available"}}`}, want: true},
-		{name: "stream model", err: &llm.StreamError{Type: "not_found_error", Code: "model_not_found", Message: "missing"}, want: true},
-		{name: "route 404", err: &llm.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found", Body: "404 page not found"}, want: false},
-		{name: "structured route", err: &llm.APIError{StatusCode: http.StatusNotFound, Body: `{"error":{"message":"unknown route","type":"invalid_request_error","code":"unknown_route"}}`}, want: false},
-		{name: "generic not_found_error", err: &llm.APIError{StatusCode: http.StatusNotFound, Body: `{"error":{"message":"missing route","type":"not_found_error"}}`}, want: false},
-		{name: "numeric code alone", err: &llm.APIError{StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"bad request","type":"invalid_request_error","code":400}}`}, want: false},
-		{name: "param and unknown model", err: &llm.APIError{StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"unknown model","type":"invalid_request_error","param":"model","code":400}}`}, want: true},
-		{name: "param model", err: &llm.APIError{StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"bad request","type":"invalid_request_error","param":"model","code":400}}`}, want: true},
-		{name: "anthropic model message", err: &llm.APIError{StatusCode: http.StatusNotFound, Body: `{"type":"error","error":{"type":"not_found_error","message":"model: reader-small"}}`}, want: true},
-		{name: "tool schema mentions model", err: &llm.APIError{StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"Invalid tool schema for model: reader-small","type":"invalid_request_error","param":"tools","code":400}}`}, want: false},
-		{name: "model code wins over tool param", err: &llm.APIError{StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"Invalid tool schema for model: reader-small","type":"invalid_request_error","param":"tools","code":"model_not_found"}}`}, want: true},
-		{name: "stream param", err: &llm.StreamError{Type: "not_found_error", Message: "missing route", Param: "model"}, want: true},
-		{name: "stream tool param", err: &llm.StreamError{Type: "invalid_request_error", Message: "Invalid tool schema for model: reader-small", Param: "tools"}, want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if modelRejected(tc.err) != tc.want {
-				t.Fatalf("modelRejected = %v", modelRejected(tc.err))
-			}
-		})
-	}
-}
-
 func TestInvestigationModelStaysOnParentProvider(t *testing.T) {
-	const parentModel = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}}`
-	const alphaChild = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
 	const betaChild = `{"id":"beta-reader","maxTokens":40,"input":["text"],"cost":{"input":3,"output":4,"cacheRead":3,"cacheWrite":3}}`
 	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if strings.Contains(req.body, "read-only investigation") {
@@ -525,7 +293,7 @@ func TestInvestigationModelStaysOnParentProvider(t *testing.T) {
 			return 200, textSSE("finding")
 		}
 		if i == 0 {
-			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
+			return 200, delegateSSE()
 		}
 		return 200, textSSE("parent done")
 	})
@@ -533,8 +301,8 @@ func TestInvestigationModelStaysOnParentProvider(t *testing.T) {
 	c.ProviderName = "alpha"
 	c.Client.Provider = "alpha"
 	cfg := fmt.Sprintf(`{"defaultProvider":"beta","providers":{"alpha":%s,"beta":%s}}`,
-		fmt.Sprintf(`{"baseUrl":%q,"api":"chat","apiKey":"alpha-key","investigationModel":"reader-small","models":[%s,%s]}`, srv.URL, parentModel, alphaChild),
-		fmt.Sprintf(`{"baseUrl":%q,"api":"chat","apiKey":"beta-key","investigationModel":"beta-reader","models":[%s,%s]}`, srv.URL, parentModel, betaChild))
+		fmt.Sprintf(`{"baseUrl":%q,"api":"chat","apiKey":"alpha-key","investigationModel":"reader-small","models":[%s]}`, srv.URL, invModelsPairJSON),
+		fmt.Sprintf(`{"baseUrl":%q,"api":"chat","apiKey":"beta-key","investigationModel":"beta-reader","models":[%s,%s]}`, srv.URL, invParentModelJSON, betaChild))
 	installInvestigationConfig(t, c.Exec.Root, cfg, "")
 	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
 	if err != nil || text != "parent done" || len(*calls) != 3 {
@@ -551,13 +319,11 @@ func TestInvestigationModelStaysOnParentProvider(t *testing.T) {
 }
 
 func TestInvestigationModelLeavesBackgroundOnParent(t *testing.T) {
-	const parentModel = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}}`
-	const childModel = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
 	for _, tc := range []struct {
 		name, models, investigation string
 	}{
-		{name: "configured model", models: parentModel + "," + childModel, investigation: "reader-small"},
-		{name: "unknown model", models: parentModel, investigation: "missing-model"},
+		{name: "configured model", models: invModelsPairJSON, investigation: "reader-small"},
+		{name: "unknown model", models: invParentModelJSON, investigation: "missing-model"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
@@ -593,87 +359,14 @@ func TestInvestigationModelLeavesBackgroundOnParent(t *testing.T) {
 			if child != 1 {
 				t.Fatalf("child requests=%d calls=%d", child, len(*calls))
 			}
-			history, err := c.Session.Load()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var receipt session.SubtaskResult
-			var n int
-			for _, m := range history {
-				if m.Role == "user" && m.Kind == session.SubtaskResultKind {
-					if err := json.Unmarshal([]byte(m.Content), &receipt); err != nil {
-						t.Fatal(err)
-					}
-					n++
-				}
-			}
-			if n != 1 || receipt.Status != "completed" || !strings.Contains(receipt.Result, "finding") {
-				t.Fatalf("receipts=%d %+v", n, receipt)
-			}
-		})
-	}
-}
-
-func TestInvestigationModelClassifiesProviderRejection(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}},{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
-	for _, tc := range []struct {
-		name, body, reason string
-		status, attempts   int
-		childCalls         int
-	}{
-		{name: "unsupported model", status: http.StatusBadRequest, body: `{"error":{"message":"model is not supported","type":"invalid_request_error","code":"unsupported_model"}}`, reason: reasonModelUnavailable, childCalls: 1},
-		{name: "forbidden model after retry", status: http.StatusForbidden, body: `{"error":{"message":"model is not allowed","type":"invalid_request_error","code":"unsupported_model"}}`, reason: reasonModelUnavailable, attempts: 2, childCalls: 2},
-		{name: "route not found", status: http.StatusNotFound, body: `{"error":{"message":"unknown route","type":"invalid_request_error","code":"unknown_route"}}`, reason: "error", childCalls: 1},
-		{name: "generic not_found_error", status: http.StatusNotFound, body: `{"error":{"message":"missing route","type":"not_found_error"}}`, reason: "error", childCalls: 1},
-		{name: "param and unknown model", status: http.StatusBadRequest, body: `{"error":{"message":"unknown model","type":"invalid_request_error","param":"model","code":400}}`, reason: reasonModelUnavailable, childCalls: 1},
-		{name: "anthropic model message", status: http.StatusNotFound, body: `{"type":"error","error":{"type":"not_found_error","message":"model: reader-small"}}`, reason: reasonModelUnavailable, childCalls: 1},
-		{name: "tool schema mentions model", status: http.StatusBadRequest, body: `{"error":{"message":"Invalid tool schema for model: reader-small","type":"invalid_request_error","param":"tools","code":400}}`, reason: "error", childCalls: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-				if strings.Contains(req.body, "read-only investigation") {
-					if req.model != "reader-small" {
-						t.Errorf("child model = %s", req.model)
-					}
-					return tc.status, tc.body
-				}
-				if strings.Contains(req.body, "LLM API") || strings.Contains(req.body, reasonModelUnavailable) {
-					return 200, textSSE("parent done")
-				}
-				return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
-			})
-			c := prepareParent(t, srv.URL)
-			if tc.attempts > 0 {
-				c.MaxLLMAttempts = tc.attempts
-			}
-			installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-			text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-			if err != nil || text != "parent done" {
-				t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-			}
-			var child int
-			for _, call := range *calls {
-				if call.model == "reader-small" {
-					child++
-				}
-			}
-			if child != tc.childCalls || len(*calls) != tc.childCalls+2 {
-				t.Fatalf("requests=%d child=%d, want child %d", len(*calls), child, tc.childCalls)
-			}
-			r := savedSubtask(t, c)
-			if r.Status != "failed" || r.Reason != tc.reason {
-				t.Fatalf("receipt %+v", r)
-			}
-			if tc.reason == reasonModelUnavailable && (r.Provider != "active" || r.Model != "reader-small") {
-				t.Fatalf("receipt identifiers %+v", r)
+			if receipt := savedBackgroundSubtask(t, c); receipt.Status != "completed" || !strings.Contains(receipt.Result, "finding") {
+				t.Fatalf("receipt %+v", receipt)
 			}
 		})
 	}
 }
 
 func TestInvestigationModelShorthandKeepsParent(t *testing.T) {
-	const parentModel = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}}`
-	const childModel = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
 	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if strings.Contains(req.body, "read-only investigation") {
 			if req.model != "reasoner" || req.auth != "Bearer parent-key" {
@@ -682,13 +375,13 @@ func TestInvestigationModelShorthandKeepsParent(t *testing.T) {
 			return 200, textSSE("finding")
 		}
 		if i == 0 {
-			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
+			return 200, delegateSSE()
 		}
 		return 200, textSSE("parent done")
 	})
 	c := prepareParent(t, srv.URL)
 	c.ProviderName = ""
-	cfg := fmt.Sprintf(`{"defaultProvider":"beta","providers":{"beta":{"baseUrl":%q,"api":"chat","apiKey":"beta-key","investigationModel":"reader-small","models":[%s,%s]}}}`, srv.URL, parentModel, childModel)
+	cfg := fmt.Sprintf(`{"defaultProvider":"beta","providers":{"beta":{"baseUrl":%q,"api":"chat","apiKey":"beta-key","investigationModel":"reader-small","models":[%s]}}}`, srv.URL, invModelsPairJSON)
 	installInvestigationConfig(t, c.Exec.Root, cfg, "")
 	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
 	if err != nil || text != "parent done" || len(*calls) != 3 || (*calls)[1].model != "reasoner" {
@@ -698,184 +391,6 @@ func TestInvestigationModelShorthandKeepsParent(t *testing.T) {
 		if call.model == "reader-small" || call.auth == "Bearer beta-key" {
 			t.Fatalf("shorthand followed a later provider: %+v", call)
 		}
-	}
-}
-
-func TestInvestigationModelInheritedRejectionStaysError(t *testing.T) {
-	const parentModel = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}}`
-	const childModel = `{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
-	const rejected = `{"error":{"message":"model is not supported","type":"invalid_request_error","code":"unsupported_model"}}`
-	for _, background := range []bool{false, true} {
-		t.Run(map[bool]string{true: "background", false: "foreground inherit"}[background], func(t *testing.T) {
-			args := `{"task":"find the fixture","context":""}`
-			investigation := ""
-			if background {
-				args = `{"task":"find the fixture","context":"","background":true}`
-				investigation = "reader-small"
-			}
-			srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-				if strings.Contains(req.body, "read-only investigation") {
-					if req.model != "reasoner" {
-						t.Errorf("child model = %s", req.model)
-					}
-					return http.StatusBadRequest, rejected
-				}
-				if strings.Contains(req.body, "LLM API") || strings.Contains(req.body, `"status":"failed"`) {
-					return 200, textSSE("parent done")
-				}
-				if strings.Contains(req.body, `"role":"tool"`) {
-					return 200, textSSE("waiting")
-				}
-				return 200, toolCallSSE("delegate", tools.DelegateTool, args)
-			})
-			c := prepareParent(t, srv.URL)
-			installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, investigation, parentModel+","+childModel), ""), "")
-			text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-			if err != nil || text != "parent done" {
-				t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-			}
-			var child bool
-			for _, call := range *calls {
-				if strings.Contains(call.body, "read-only investigation") {
-					child = true
-				}
-				if call.model == "reader-small" {
-					t.Fatalf("inherited child used %s", call.model)
-				}
-			}
-			if !child {
-				t.Fatal("child was not contacted")
-			}
-			history, err := c.Session.Load()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var receipt session.SubtaskResult
-			var n int
-			for _, m := range history {
-				if m.Kind != session.SubtaskResultKind {
-					continue
-				}
-				if err := json.Unmarshal([]byte(m.Content), &receipt); err != nil {
-					t.Fatal(err)
-				}
-				n++
-			}
-			if n != 1 || receipt.Status != "failed" || receipt.Reason != "error" || receipt.Reason == reasonModelUnavailable {
-				t.Fatalf("receipts=%d %+v", n, receipt)
-			}
-		})
-	}
-}
-
-func TestInvestigationModelGraceKeepsModelRejection(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}},{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
-	var toolSteps int
-	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		if strings.Contains(req.body, "No tools are available") {
-			if req.model != "reader-small" {
-				t.Errorf("grace model = %s", req.model)
-			}
-			return http.StatusNotFound, `{"error":{"message":"no such model","type":"invalid_request_error","code":"model_not_found"}}`
-		}
-		if strings.Contains(req.body, "read-only investigation") {
-			toolSteps++
-			pattern := "*.go"
-			if toolSteps > 1 {
-				pattern = "*.md"
-			}
-			return 200, toolCallSSE("g", "glob", fmt.Sprintf(`{"pattern":%q}`, pattern))
-		}
-		if strings.Contains(req.body, reasonModelUnavailable) || strings.Contains(req.body, "LLM API") {
-			return 200, textSSE("parent done")
-		}
-		return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
-	})
-	c := prepareParent(t, srv.URL)
-	c.MaxSteps = 2
-	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-	if err != nil || text != "parent done" {
-		t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-	}
-	r := savedSubtask(t, c)
-	if r.Status != "failed" || r.Reason != reasonModelUnavailable || r.Reason == "max_turns" || r.Model != "reader-small" {
-		t.Fatalf("receipt %+v", r)
-	}
-}
-
-func TestStepCapModelRejectionStaysMaxTurns(t *testing.T) {
-	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.Header().Set("Content-Type", "text/event-stream")
-		if calls == 1 {
-			fmt.Fprint(w, toolCallSSE("r", "read", `{"path":"missing-file"}`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, `{"error":{"message":"no such model","type":"invalid_request_error","code":"model_not_found"}}`)
-	}))
-	t.Cleanup(srv.Close)
-	c := subtaskConfig(t)
-	c.Client = &llm.Client{API: "chat", APIKey: "parent-key", Model: "reasoner", BaseURL: srv.URL}
-	c.MaxSteps = 1
-	_, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-	if err == nil || c.LastTerminalReason != TerminalMaxTurns || calls < 2 {
-		t.Fatalf("reason=%s calls=%d err=%v", c.LastTerminalReason, calls, err)
-	}
-}
-
-func TestInvestigationModelLocalFailureRunsResultHook(t *testing.T) {
-	const parentModel = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}}`
-	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		if strings.Contains(req.body, "read-only investigation") {
-			t.Errorf("local failure contacted the provider")
-			return 200, textSSE("finding")
-		}
-		if strings.Contains(req.body, reasonModelUnavailable) && strings.Contains(req.body, "hooked ") {
-			return 200, textSSE("parent done")
-		}
-		return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
-	})
-	c := prepareParent(t, srv.URL)
-	installInvestigationPlugin(t, c, `harness.on("tool_result", input => input.tool === "delegate" && input.error ? "hooked " + input.result : input.result);`)
-	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", parentModel), ""), "")
-	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-	if err != nil || text != "parent done" || len(*calls) != 2 {
-		t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-	}
-	r := savedSubtask(t, c)
-	if r.Status != "failed" || r.Reason != reasonModelUnavailable || !strings.HasPrefix(r.Result, "hooked ") {
-		t.Fatalf("receipt %+v", r)
-	}
-}
-
-func TestInvestigationModelBlockedGraceKeepsRejection(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}},{"id":"reader-small","maxTokens":40,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
-	var reads int
-	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		if strings.Contains(req.body, "No tools are available") {
-			return http.StatusBadRequest, `{"error":{"message":"model is not supported","type":"invalid_request_error","code":"unsupported_model"}}`
-		}
-		if strings.Contains(req.body, "read-only investigation") {
-			reads++
-			return 200, toolCallSSE("r", "read", fmt.Sprintf(`{"path":"missing-%d"}`, reads))
-		}
-		if strings.Contains(req.body, reasonModelUnavailable) || strings.Contains(req.body, "LLM API") {
-			return 200, textSSE("parent done")
-		}
-		return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
-	})
-	c := prepareParent(t, srv.URL)
-	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-	if err != nil || text != "parent done" {
-		t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-	}
-	r := savedSubtask(t, c)
-	if r.Status != "failed" || r.Reason != reasonModelUnavailable || r.Reason == "blocked" {
-		t.Fatalf("receipt %+v", r)
 	}
 }
 
@@ -916,7 +431,7 @@ func TestInvestigationLimitsTreatDeclarationAsCeiling(t *testing.T) {
 }
 
 func TestInvestigationModelRequestHonorsDeclaredOutputCeiling(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"cost":{"input":1,"output":10,"cacheRead":1,"cacheWrite":1}},{"id":"reader-small","maxTokens":311,"contextWindow":2048,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
+	const models = invParentModelJSON + `,{"id":"reader-small","maxTokens":311,"contextWindow":2048,"input":["text"],"cost":{"input":2,"output":4,"cacheRead":2,"cacheWrite":2}}`
 	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if strings.Contains(req.body, "read-only investigation") {
 			if !strings.Contains(req.body, `"max_tokens":311`) || strings.Contains(req.body, `"max_tokens":4096`) {
@@ -927,7 +442,7 @@ func TestInvestigationModelRequestHonorsDeclaredOutputCeiling(t *testing.T) {
 		if strings.Contains(req.body, "finding") {
 			return 200, textSSE("parent done")
 		}
-		return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"find the fixture","context":""}`)
+		return 200, delegateSSE()
 	})
 	c := prepareParent(t, srv.URL)
 	t.Setenv("ANTHROPIC_MAX_TOKENS", "4096")
@@ -936,120 +451,5 @@ func TestInvestigationModelRequestHonorsDeclaredOutputCeiling(t *testing.T) {
 	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
 	if err != nil || text != "parent done" || len(*calls) != 3 {
 		t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
-	}
-}
-
-func TestInvestigationModelPropagatesPromptCacheConfigAndIsolatesKeys(t *testing.T) {
-	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"promptCacheRetention":"24h"},` +
-		`{"id":"reader-small","api":"anthropic-messages","maxTokens":40,"input":["text"],"promptCacheRetention":"1h","disablePromptCache":true}`
-	var childBodies []string
-	var reviewBody string
-	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		switch i {
-		case 0:
-			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"check git status","context":""}`)
-		case 1:
-			childBodies = append(childBodies, req.body)
-			return 200, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n" +
-				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"gs1\",\"name\":\"git_status\",\"input\":{}}}\n\n" +
-				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
-				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n" +
-				"data: {\"type\":\"message_stop\"}\n\n"
-		case 2:
-			reviewBody = req.body
-			return 200, textSSE("APPROVE")
-		case 3:
-			childBodies = append(childBodies, req.body)
-			return 200, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\n" +
-				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
-				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"status clean\"}}\n\n" +
-				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
-				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" +
-				"data: {\"type\":\"message_stop\"}\n\n"
-		default:
-			return 200, textSSE("parent done")
-		}
-	})
-	c := &Config{Exec: &tools.Executor{Root: t.TempDir()}, Tools: ToolDefs(), Mode: approvalmode.ApproveForMe, TraceRequests: true}
-	if out, err := exec.Command("git", "-C", c.Exec.Root, "init", "-b", "cache-branch").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v (%s)", err, out)
-	}
-	openSubtaskTestSession(t, c)
-	clearPriceEnv(t)
-	c.ProviderName = "active"
-	c.Client = &llm.Client{
-		API:                  "chat",
-		APIKey:               "parent-key",
-		Provider:             "active",
-		Model:                "reasoner",
-		BaseURL:              srv.URL,
-		MaxTokens:            100,
-		PromptCacheKey:       "sess-inv-parent",
-		PromptCacheRetention: "24h",
-	}
-	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
-
-	// Verify resolveInvestigation propagates PromptCacheRetention and DisablePromptCache.
-	choice, err := c.resolveInvestigation()
-	if err != nil || choice.inherit || choice.client == nil {
-		t.Fatalf("resolveInvestigation = (%+v, %v)", choice, err)
-	}
-	if choice.client.PromptCacheRetention != "1h" || !choice.client.DisablePromptCache {
-		t.Fatalf("investigation client cache config = (retention=%q, disable=%v), want (1h, true)",
-			choice.client.PromptCacheRetention, choice.client.DisablePromptCache)
-	}
-
-	var parentTraces, childTraces, reviewTraces []llm.RequestTrace
-	c.OnEvent = func(e Event) {
-		if e.Kind != EventLLMRequest || e.Request == nil {
-			return
-		}
-		switch {
-		case e.Operation == "approval_review":
-			reviewTraces = append(reviewTraces, *e.Request)
-		case e.SubtaskID != "":
-			childTraces = append(childTraces, *e.Request)
-		default:
-			parentTraces = append(parentTraces, *e.Request)
-		}
-	}
-
-	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "check repo status"}})
-	if err != nil || text != "parent done" || len(*calls) != 5 {
-		t.Fatalf("Run = (%q, calls=%d, err=%v)", text, len(*calls), err)
-	}
-
-	// Child ran with DisablePromptCache=true on Anthropic: zero cache_control markers.
-	if len(childBodies) != 2 {
-		t.Fatalf("childBodies = %d, want 2", len(childBodies))
-	}
-	for idx, b := range childBodies {
-		if strings.Contains(b, `"cache_control"`) {
-			t.Fatalf("child step %d emitted cache_control despite disablePromptCache=true:\n%s", idx, b)
-		}
-	}
-
-	// Worker approval_review used parent model with isolated :approval-review key and parent's 24h retention.
-	var reviewWire struct {
-		Model                string `json:"model"`
-		PromptCacheKey       string `json:"prompt_cache_key"`
-		PromptCacheRetention string `json:"prompt_cache_retention"`
-	}
-	if err := json.Unmarshal([]byte(reviewBody), &reviewWire); err != nil {
-		t.Fatalf("decode review body: %v", err)
-	}
-	if reviewWire.Model != "reasoner" || reviewWire.PromptCacheKey != "sess-inv-parent:approval-review" || reviewWire.PromptCacheRetention != "24h" {
-		t.Fatalf("worker approval_review wire = %+v, want (reasoner, sess-inv-parent:approval-review, 24h)", reviewWire)
-	}
-
-	// Child and parent traces both stayed append-only without cross-clobbering.
-	if len(reviewTraces) != 1 || reviewTraces[0].Relation != "baseline" {
-		t.Fatalf("reviewTraces = %+v, want 1 baseline", reviewTraces)
-	}
-	if len(childTraces) != 2 || childTraces[1].Relation != "append" || childTraces[1].SharedMessages != len(childTraces[0].MessageHashes) {
-		t.Fatalf("childTraces = %+v, want append across worker approval review", childTraces)
-	}
-	if len(parentTraces) != 2 || parentTraces[1].Relation != "append" || parentTraces[1].SharedMessages != len(parentTraces[0].MessageHashes) {
-		t.Fatalf("parentTraces = %+v, want append across investigation delegation", parentTraces)
 	}
 }

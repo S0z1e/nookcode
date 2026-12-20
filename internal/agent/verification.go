@@ -94,7 +94,7 @@ func (c *Config) verificationStart(ctx context.Context, name, args string) *veri
 	}
 	c.verificationTouch(ctx)
 	switch name {
-	case "read", "grep", "glob", "load_skill", "ask_user", "webfetch", tools.GuidanceTool, tools.GitStatusTool, tools.DelegateTool, tools.LSPTool, tools.MemoryTool:
+	case "read", "grep", "glob", "load_skill", "ask_user", "webfetch", tools.GuidanceTool, tools.GitStatusTool, tools.DelegateTool, tools.LSPTool, tools.MemoryTool, tools.ToolSearchTool:
 	default:
 		v.mutationAttempted = true
 	}

@@ -81,19 +81,16 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 }
 
 func (c *Config) rejectSkippedTools(calls []llm.ToolCall, err error, startedInvocation ...string) []llm.Message {
-	var results []llm.Message
+	results := make([]llm.Message, 0, len(calls))
 	for i, tc := range calls {
 		obs := fmt.Sprintf("Not executed: %v", err)
 		invocation := ""
+		emitStart := true
 		if i == 0 && len(startedInvocation) > 0 {
 			invocation = startedInvocation[0]
-		} else {
-			c.emit(Event{Kind: EventToolStart, ToolName: tc.Function.Name, ToolArgs: tc.Function.Arguments, ToolCallID: tc.ID})
+			emitStart = false
 		}
-		c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: invocation, ToolOutput: obs, ToolErr: err})
-		result := llm.Message{Role: "tool", Kind: notExecutedKind, ToolCallID: tc.ID, InvocationID: invocation, ToolError: true, Content: obs}
-		results = append(results, result)
-		c.persist(result)
+		results = c.appendToolError(results, tc, invocation, obs, err, emitStart)
 	}
 	return results
 }

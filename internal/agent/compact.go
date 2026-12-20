@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -351,13 +349,13 @@ func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, de
 		}
 	}
 	var msg llm.Message
-	_, spent, err := c.streamStep(ctx, "Compaction", forkView, defs, nil, func(m llm.Message, u llm.Usage) {
+	_, spent, err := c.streamStep(ctx, "Compaction", 0, forkView, defs, nil, func(m llm.Message, u llm.Usage) {
 		msg = m
 	}, nil, nil)
 	if err != nil {
 		return "", spent, false, err
 	}
-	if msg.FinishReason == "length" || msg.FinishReason == "max_tokens" || msg.FinishReason == "incomplete" {
+	if isTruncatedFinish(msg.FinishReason) {
 		return "", spent, false, nil
 	}
 	if len(msg.ToolCalls) > 0 || strings.TrimSpace(msg.Content) == "" {
@@ -397,7 +395,7 @@ func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extra
 		return "", llm.Usage{}, &summaryInputError{fmt.Errorf("summary request exceeds context input budget")}
 	}
 	var msg llm.Message
-	attempts, spent, err := c.streamStep(ctx, "Compaction", msgs, nil, nil, func(m llm.Message, u llm.Usage) {
+	attempts, spent, err := c.streamStep(ctx, "Compaction", 0, msgs, nil, nil, func(m llm.Message, u llm.Usage) {
 		msg = m
 	}, nil, nil)
 	if err != nil {
@@ -406,65 +404,10 @@ func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extra
 		}
 		return "", spent, err
 	}
-	if msg.FinishReason == "length" || msg.FinishReason == "max_tokens" || msg.FinishReason == "incomplete" {
+	if isTruncatedFinish(msg.FinishReason) {
 		return "", spent, fmt.Errorf("summary was truncated by the model output limit")
 	}
 	return msg.Content, spent, nil
-}
-
-// estimatePromptTokens is a conservative local guard, not provider usage.
-// Schema and framing overhead count too; image cost varies by provider.
-func estimatePromptStats(msgs []llm.Message, defs []llm.ToolDef) (int, int) {
-	schemas, _ := json.Marshal(defs)
-	totalBytes, images := len(schemas), 0
-	for _, m := range msgs {
-		totalBytes += len(m.Content) + len(m.Role) + len(m.ToolCallID) + 24
-		for _, file := range m.Files {
-			totalBytes += len(file.Content) + len(file.Path) + 64
-		}
-		if len(m.AnthropicContent) > 0 {
-			// Text and tool input are already counted through shared fields.
-			for _, block := range m.AnthropicContent {
-				totalBytes += len(block.Thinking) + len(block.Signature) + len(block.Data) + 24
-			}
-		}
-		images += len(m.Images)
-		for _, tc := range m.ToolCalls {
-			totalBytes += len(tc.Function.Arguments) + len(tc.Function.Name) + len(tc.ID) + 24
-		}
-	}
-	return totalBytes, images
-}
-
-func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
-	totalBytes, images := estimatePromptStats(msgs, defs)
-	return (totalBytes+2)/3 + images*2048
-}
-
-func (c *Config) promptView(msgs []llm.Message) []llm.Message {
-	out := stoppedResultsView(session.RepairToolBatches(msgs))
-	truncateToolResultsInPlace(out, toolResultMaxChars)
-	return c.decoratePromptView(out)
-}
-
-func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
-	out := truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars)
-	return c.decoratePromptView(out)
-}
-
-func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
-	for i := range out {
-		switch out[i].Kind {
-		case "checkpoint":
-			out[i].Content = checkpointNotice + out[i].Content
-		case guidanceMessageKind, guidanceChunkKind:
-			if !c.Exec.GuidanceEnabled() {
-				out[i].Content = "[Earlier project guidance is unavailable in this workspace.]"
-				out[i].GuidanceOffers = nil
-			}
-		}
-	}
-	return out
 }
 
 func (c *Config) contextBudget() int {
@@ -496,6 +439,9 @@ type checkpointPreparation struct {
 	// instruction still counts against the prompt budget alongside c.Tools,
 	// without being saved in the transcript.
 	closing *llm.Message
+	// skipFork disables the prefix-preserving forked summary call when the live
+	// prefix has already overflowed the provider's context window.
+	skipFork bool
 }
 
 func (p *checkpointPreparation) tools(c *Config) []llm.ToolDef {
@@ -553,32 +499,8 @@ func (c *Config) compactInLoop(ctx context.Context, msgs []llm.Message, prepare 
 // compaction) whenever the result fits within 60% of the trigger budget.
 func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, bool) {
 	out := session.RepairToolBatches(msgs)
-	if c.Session != nil {
-		// A context hook may supply a transient rewrite. Persisting that
-		// entire view would turn its temporary edits into session history.
-		// Such turns use summary compaction instead of a raw-view checkpoint.
-		var history []llm.Message
-		for _, m := range out {
-			if m.Role != "system" {
-				history = append(history, m)
-			}
-		}
-		saved, err := c.Session.Load()
-		if err != nil {
-			return nil, false
-		}
-		// Ignore only the harness's own view changes. Guidance is rebuilt
-		// separately, and hydrated image bytes are not persisted. Other
-		// differences can be transient context hook edits.
-		history, err = session.ImageReferences(WithoutHistoricalGuidance(history))
-		if err != nil {
-			return nil, false
-		}
-		currentJSON, currentErr := json.Marshal(history)
-		savedJSON, savedErr := json.Marshal(WithoutHistoricalGuidance(saved))
-		if currentErr != nil || savedErr != nil || !bytes.Equal(currentJSON, savedJSON) {
-			return nil, false
-		}
+	if !c.sessionMatchesRepaired(out) {
+		return nil, false
 	}
 	receiptsChanged, err := pruneSubtaskReceipts(out)
 	if err != nil {
@@ -594,8 +516,16 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	budget := c.contextBudget()
 	reclaimTarget := budget * 7 / 20
 	acceptCeiling := budget * 3 / 5
-	pv := c.promptViewRepaired(out)
-	totalBytes, totalImages := estimatePromptStats(pv, defs)
+	guidanceEnabled := c.Exec.GuidanceEnabled()
+	anchored := hasAnchoredJob(out)
+	var pv []llm.Message
+	var totalBytes, totalImages int
+	if anchored {
+		pv = c.promptViewRepaired(out)
+		totalBytes, totalImages = estimatePromptStats(pv, defs)
+	} else {
+		totalBytes, totalImages = estimateRepairedPromptStats(out, defs, guidanceEnabled)
+	}
 	tokensFor := func(nBytes int) int {
 		estimated := (nBytes+2)/3 + totalImages*2048
 		projected := c.LastPromptTokens
@@ -606,7 +536,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	}
 	reclaimed := receiptsChanged && tokensFor(totalBytes) <= reclaimTarget
 	prunedAny := false
-	pvValid := true
+	pvValid := anchored
 	lastTokens := tokensFor(totalBytes)
 	callNames := make(map[string]string)
 	for i := 0; !reclaimed && i < newestBatch; i++ {
@@ -620,9 +550,16 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		if out[i].Role != "tool" || out[i].ToolError || out[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[out[i].ToolCallID] == "ask_user" || len(out[i].Content) <= len(prunedToolResultPlaceholder) {
 			continue
 		}
+		prevContent := out[i].Content
 		out[i].Content = prunedToolResultPlaceholder
 		prunedAny = true
-		if pvValid && len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID && (out[i].Kind != guidanceChunkKind || c.Exec.GuidanceEnabled()) {
+		if !anchored {
+			if out[i].Kind != guidanceChunkKind || guidanceEnabled {
+				totalBytes += len(prunedToolResultPlaceholder) - cappedTextLen(prevContent, toolResultMaxChars)
+			}
+			lastTokens = tokensFor(totalBytes)
+			reclaimed = lastTokens <= reclaimTarget
+		} else if pvValid && len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID && (out[i].Kind != guidanceChunkKind || guidanceEnabled) {
 			totalBytes += len(prunedToolResultPlaceholder) - len(pv[i].Content)
 			pv[i].Content = prunedToolResultPlaceholder
 			lastTokens = tokensFor(totalBytes)
@@ -641,7 +578,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	if changed {
 		if reclaimed {
 			fits = true
-		} else if pvValid {
+		} else if anchored && pvValid {
 			fits = c.contextTokens(pv, defs) <= acceptCeiling
 		} else {
 			fits = lastTokens <= acceptCeiling
@@ -709,28 +646,31 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		}
 	}
 	summaryHistory = append(summaryHistory, facts)
-	livePrefix := make([]llm.Message, 0, len(history)+max(1, len(system)))
-	if len(system) > 0 {
-		livePrefix = append(livePrefix, system...)
-	} else {
-		livePrefix = append(livePrefix, llm.Message{Role: "system", Content: c.System + verificationInstructions(c.Verification)})
-	}
-	livePrefix = append(livePrefix, history...)
-	if !keepTask {
-		if g := c.newGuidanceTurn(); g != nil {
-			livePrefix = g.restoreHistory(livePrefix)
+	summaryCtx := ctx
+	if prepare == nil || !prepare.skipFork {
+		livePrefix := make([]llm.Message, 0, len(history)+max(1, len(system)))
+		if len(system) > 0 {
+			livePrefix = append(livePrefix, system...)
+		} else {
+			livePrefix = append(livePrefix, llm.Message{Role: "system", Content: c.System + verificationInstructions(c.Verification)})
 		}
+		livePrefix = append(livePrefix, history...)
+		if !keepTask {
+			if g := c.newGuidanceTurn(); g != nil {
+				livePrefix = g.restoreHistory(livePrefix)
+			}
+		}
+		summaryCtx = withCompactionForkPrefix(ctx, livePrefix, c.Tools)
 	}
-	forkCtx := withCompactionForkPrefix(ctx, livePrefix, c.Tools)
 	var summary string
 	var usage llm.Usage
 	if c.CompactHistory != nil {
-		summary, usage, err = c.CompactHistory(forkCtx, summaryHistory)
+		summary, usage, err = c.CompactHistory(summaryCtx, summaryHistory)
 		if c.persistErr != nil {
 			err = c.persistErr
 		}
 	} else {
-		summary, usage, err = c.Summarize(forkCtx, summaryHistory, nil)
+		summary, usage, err = c.Summarize(summaryCtx, summaryHistory, nil)
 	}
 	if err != nil {
 		return nil, usage, fmt.Errorf("compact before next model call: %w", err)
