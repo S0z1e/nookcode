@@ -157,10 +157,9 @@ func TestSteerPrompt(t *testing.T) {
 }
 
 func TestUnappliedSteeringKeepsQueueOrder(t *testing.T) {
-	s := &Server{steeringTurn: "active", work: []workItem{
-		{kind: workPrompt, req: Request{TurnID: "first", Message: "First"}},
-		{kind: workPrompt, req: Request{TurnID: "selected", Message: "Selected"}},
-	}}
+	s := &Server{steeringTurn: "active"}
+	s.work.push(workItem{kind: workPrompt, req: Request{TurnID: "first", Message: "First"}})
+	s.work.push(workItem{kind: workPrompt, req: Request{TurnID: "selected", Message: "Selected"}})
 	if err := s.scheduleSteering("selected", "active"); err != nil {
 		t.Fatal(err)
 	}
@@ -171,8 +170,9 @@ func TestUnappliedSteeringKeepsQueueOrder(t *testing.T) {
 		return false
 	})
 	s.closeSteering()
-	if len(s.work) != 2 || s.work[0].req.TurnID != "first" || s.work[1].req.TurnID != "selected" {
-		t.Fatalf("queue reordered or lost an unapplied prompt: %v", s.work)
+	items := s.work.items()
+	if len(items) != 2 || items[0].req.TurnID != "first" || items[1].req.TurnID != "selected" {
+		t.Fatalf("queue reordered or lost an unapplied prompt: %v", items)
 	}
 }
 
@@ -212,8 +212,8 @@ func TestClearQueueThenAbortDropsClaimedSteering(t *testing.T) {
 	defer cancel()
 	s := &Server{
 		out: io.Discard, turnCancel: cancel, steeringTurn: "active",
-		work: []workItem{{kind: workPrompt, req: Request{TurnID: "selected", Message: "Selected"}}},
 	}
+	s.work.push(workItem{kind: workPrompt, req: Request{TurnID: "selected", Message: "Selected"}})
 	if err := s.scheduleSteering("selected", "active"); err != nil {
 		t.Fatal(err)
 	}
@@ -230,8 +230,8 @@ func TestClearQueueThenAbortDropsClaimedSteering(t *testing.T) {
 	s.handleClearQueue(Request{})
 	s.handleAbort(Request{})
 	<-done
-	if len(s.work) != 0 {
-		t.Fatalf("cleared prompt is still queued: %v", s.work)
+	if s.work.len() != 0 {
+		t.Fatalf("cleared prompt is still queued: %v", s.work.items())
 	}
 }
 

@@ -82,6 +82,8 @@ type protocolOutput struct {
 	onFailure      func()
 	timeout        time.Duration
 	policy         string
+	underPressure  atomic.Bool
+	closedOrFailed atomic.Bool
 }
 
 func newProtocolOutput(w io.Writer, onFailure func()) *protocolOutput {
@@ -115,6 +117,7 @@ func (p *protocolOutput) fail(err error) {
 	p.failOnce.Do(func() {
 		p.mu.Lock()
 		p.err = err
+		p.closedOrFailed.Store(true)
 		close(p.failed)
 		p.mu.Unlock()
 		if p.onFailure != nil {
@@ -178,6 +181,14 @@ func (p *protocolOutput) ordinaryPressureLocked() float64 {
 	return byFrames
 }
 
+func (p *protocolOutput) isUnderPressure() bool {
+	return p != nil && p.underPressure.Load()
+}
+
+func (p *protocolOutput) updatePressureAtomicLocked() {
+	p.underPressure.Store(p.ordinaryPressureLocked() >= deltaCoalesceAt)
+}
+
 // usable reports whether a producer can still send a frame. After a write
 // failure the connection is closed, but durable replay remains readable on
 // the next process. Refusing one frame because the queue is full does not
@@ -186,14 +197,7 @@ func (p *protocolOutput) usable() bool {
 	if p == nil {
 		return true
 	}
-	select {
-	case <-p.failed:
-		return false
-	default:
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return !p.closed && p.err == nil
+	return !p.closedOrFailed.Load()
 }
 
 // disconnectOnSaturation reports whether a frame that cannot be queued should
@@ -272,14 +276,16 @@ func (p *protocolOutput) enqueueNormal(b []byte) bool {
 }
 
 func (p *protocolOutput) enqueue(b []byte, class outputClass) bool {
-	frame := outputFrame{data: append([]byte(nil), b...), class: class}
+	// Transfer buffer ownership directly; callers pass a freshly encoded line
+	// and io.Writer.Write never mutates the slice.
+	frame := outputFrame{data: b, class: class}
 	p.mu.Lock()
 	if !p.fitsLocked(len(frame.data), class, 0) {
 		policy := p.policy
 		p.mu.Unlock()
-		// Only ordinary traffic fails the connection. A lifecycle frame or a
-		// response that does not fit is held and retried, including in
-		// disconnect mode, so a full reserve cannot drop a replay error.
+		// Only ordinary traffic fails the connection here. Critical frame
+		// saturation is handled by sendFrameLocked so the caller can decide
+		// whether to compact/fail-fast without sequence gaps.
 		if class == outputNormal && policy == outputPolicyDisconnect {
 			p.fail(errOutputBackpressure)
 		}
@@ -328,6 +334,7 @@ func (p *protocolOutput) accountLocked(n int, class outputClass, dir int) {
 	if p.normalFrames < 0 {
 		p.normalFrames = 0
 	}
+	p.updatePressureAtomicLocked()
 }
 
 // releaseClassLocked frees the queue reservation for a frame that is now
@@ -352,6 +359,7 @@ func (p *protocolOutput) releaseClassLocked(n int, class outputClass) {
 	if p.normalFrames < 0 {
 		p.normalFrames = 0
 	}
+	p.updatePressureAtomicLocked()
 }
 
 func (p *protocolOutput) poke() {
@@ -363,6 +371,14 @@ func (p *protocolOutput) poke() {
 
 func (p *protocolOutput) run() {
 	defer close(p.done)
+	timeoutErr := fmt.Errorf("rpc output write timed out: %w", errOutputBackpressure)
+	failTimeout := func() { p.fail(timeoutErr) }
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		frame, ok := p.next()
 		if !ok {
@@ -377,14 +393,18 @@ func (p *protocolOutput) run() {
 		// Drop the class reservation once the frame leaves the queue, but keep
 		// its bytes in pending until Write returns. Otherwise a blocked 8 MiB
 		// write disappears from the 16 MiB total and another 8 MiB is admitted.
-		p.releaseClassLocked(len(frame.data), frame.class)
 		p.inflight = 1
 		p.inflightBytes = len(frame.data)
 		p.inflightClass = frame.class
+		p.releaseClassLocked(len(frame.data), frame.class)
 		p.mu.Unlock()
-		timer := time.AfterFunc(p.timeout, func() { p.fail(fmt.Errorf("rpc output write timed out: %w", errOutputBackpressure)) })
+		if timer == nil {
+			timer = time.AfterFunc(p.timeout, failTimeout)
+		} else {
+			timer.Reset(p.timeout)
+		}
 		n, err := p.writer.Write(frame.data)
-		timer.Stop()
+		timedOut := !timer.Stop()
 		p.mu.Lock()
 		p.inflight = 0
 		p.inflightBytes = 0
@@ -393,8 +413,13 @@ func (p *protocolOutput) run() {
 		} else {
 			p.pending = 0
 		}
+		p.updatePressureAtomicLocked()
 		p.mu.Unlock()
 		p.poke()
+		if timedOut {
+			p.fail(timeoutErr)
+			return
+		}
 		if err == nil && n != len(frame.data) {
 			err = io.ErrShortWrite
 		}
@@ -444,6 +469,7 @@ func (p *protocolOutput) finish() error {
 	p.mu.Lock()
 	if !p.closed {
 		p.closed = true
+		p.closedOrFailed.Store(true)
 	}
 	p.mu.Unlock()
 	p.poke()

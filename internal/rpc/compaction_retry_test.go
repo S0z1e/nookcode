@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -178,4 +179,72 @@ func TestCheckpointEvictionEmitsRPCNoticeAndAudit(t *testing.T) {
 	if err != nil || !strings.Contains(string(auditBytes), `"kind":"checkpoint_eviction"`) {
 		t.Fatalf("expected checkpoint_eviction audit record, err=%v audit=%q", err, string(auditBytes))
 	}
+}
+
+func TestCompactedEventManual(t *testing.T) {
+	d, _, _, _ := startTestDriver(t, "auto", []fakeStep{{kind: "text", text: "hello world"}})
+	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Say hello"})
+	d.waitFor("response", 5*time.Second)
+	d.waitFor("agent_settled", 5*time.Second)
+
+	d.send(map[string]any{"id": "c1", "type": "compact"})
+	ev := d.waitFor("compacted", 5*time.Second)
+	if ev["messages"] != float64(3) {
+		t.Fatalf("compacted messages = %v, want 3", ev["messages"])
+	}
+	if ev["summary_tokens"] != float64(5) {
+		t.Fatalf("compacted summary_tokens = %v, want 5", ev["summary_tokens"])
+	}
+	resp := d.waitFor("response", 5*time.Second)
+	if resp["id"] != "c1" || resp["type"] != "response" {
+		t.Fatalf("compact response = %v", resp)
+	}
+	data := d.query(t, "h1", "history", nil)
+	msgs, _ := data["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("post-compact history = %d messages, want 3", len(msgs))
+	}
+	only, _ := msgs[1].(map[string]any)
+	if only["role"] != "user" || !strings.Contains(fmt.Sprintf("%v", only["content"]), "Previous conversation summary:") {
+		t.Fatalf("post-compact message = %v", only)
+	}
+	d.quit(t)
+}
+
+func TestCompactedEventAuto(t *testing.T) {
+	tinyWindow := func(root string) {
+		path := filepath.Join(root, ".nook.json")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		mock := cfg["providers"].(map[string]any)["mock"].(map[string]any)
+		models := mock["models"].([]any)
+		models[0].(map[string]any)["contextWindow"] = 10000
+		models[0].(map[string]any)["maxTokens"] = 1000
+		mock["models"] = models
+		out, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, out, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "hello world"}}, tinyWindow)
+	a.Cfg.LastPromptTokens = 8000
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Say hello"})
+	d.waitFor("response", 5*time.Second)
+	ev := d.waitFor("compacted", 5*time.Second)
+	if ev["messages"] != float64(4) || ev["summary_tokens"] != float64(5) {
+		t.Fatalf("compacted = %v, want messages 4 summary_tokens 5", ev)
+	}
+	d.waitFor("agent_settled", 5*time.Second)
+	d.quit(t)
 }

@@ -17,19 +17,19 @@ import (
 
 func TestInvalidContinuationRemainsAnswerable(t *testing.T) {
 	for _, req := range []Request{{Decision: "invalid"}, {Decision: "once", UpdatedArgs: `{broken`}, {Decision: "once", UpdatedArgs: `[]`}, {Decision: "once", UpdatedArgs: `null`}} {
-		ch := make(chan agent.ContinuationDecision, 1)
-		errCh := make(chan error, 1)
-		s := &Server{out: io.Discard, continuations: map[string]continuationWait{"cont-1": {ch: ch, err: errCh}}}
+		ch := make(chan dialogResult[agent.ContinuationDecision], 1)
+		s := &Server{out: io.Discard}
+		s.continuations.pending = map[string]dialogEntry[struct{}, agent.ContinuationDecision]{"cont-1": {ch: ch}}
 		req.ContinuationID = "cont-1"
 		s.handleContinuationResponse(req)
-		if _, ok := s.continuations["cont-1"]; !ok {
+		if _, ok := s.continuations.pending["cont-1"]; !ok {
 			t.Fatalf("invalid response consumed waiter: %+v", req)
 		}
 		s.handleContinuationResponse(Request{ContinuationID: "cont-1", Decision: "once", UpdatedArgs: `{"path":"file"}`})
 		select {
-		case dec := <-ch:
-			if dec.Outcome != agent.ContinuationOnce || dec.UpdatedArgs != `{"path":"file"}` {
-				t.Fatalf("wrong answer: %+v", dec)
+		case res := <-ch:
+			if res.err != nil || res.ans.Outcome != agent.ContinuationOnce || res.ans.UpdatedArgs != `{"path":"file"}` {
+				t.Fatalf("wrong answer: %+v", res)
 			}
 		default:
 			t.Fatal("corrected answer did not unblock waiter")
@@ -46,7 +46,7 @@ func TestInvalidContinuationRemainsAnswerable(t *testing.T) {
 func TestContinuationRegisteredAfterAbortDoesNotWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s := &Server{out: io.Discard, done: make(chan struct{}), turnCtx: ctx, continuations: map[string]continuationWait{}}
+	s := &Server{out: io.Discard, done: make(chan struct{}), turnCtx: ctx}
 	done := make(chan error, 1)
 	go func() { _, err := s.confirmContinuation(agent.ContinuationRequest{ToolName: "read"}); done <- err }()
 	select {
@@ -57,9 +57,9 @@ func TestContinuationRegisteredAfterAbortDoesNotWait(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cancelled continuation stuck")
 	}
-	s.continuationsMu.Lock()
-	defer s.continuationsMu.Unlock()
-	if len(s.continuations) != 0 {
+	s.continuations.mu.Lock()
+	defer s.continuations.mu.Unlock()
+	if len(s.continuations.pending) != 0 {
 		t.Fatal("cancelled waiter retained")
 	}
 }
@@ -68,7 +68,7 @@ func TestContinuationCancellationRemovesRegisteredWaiter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var output bytes.Buffer
-	s := &Server{out: &output, done: make(chan struct{}), turnCtx: ctx, continuations: map[string]continuationWait{}}
+	s := &Server{out: &output, done: make(chan struct{}), turnCtx: ctx}
 	done := make(chan error, 1)
 	go func() { _, err := s.confirmContinuation(agent.ContinuationRequest{ToolName: "read"}); done <- err }()
 	deadline := time.Now().Add(time.Second)
@@ -93,9 +93,9 @@ func TestContinuationCancellationRemovesRegisteredWaiter(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cancelled waiter stuck")
 	}
-	s.continuationsMu.Lock()
-	defer s.continuationsMu.Unlock()
-	if len(s.continuations) != 0 {
+	s.continuations.mu.Lock()
+	defer s.continuations.mu.Unlock()
+	if len(s.continuations.pending) != 0 {
 		t.Fatal("cancelled waiter retained")
 	}
 }
@@ -103,32 +103,34 @@ func TestContinuationCancellationRemovesRegisteredWaiter(t *testing.T) {
 func TestAbortCleanupPrecedesNextTurnRegistration(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := &Server{out: io.Discard, turnCtx: ctx, turnCancel: cancel, continuations: map[string]continuationWait{}}
+	s := &Server{out: io.Discard, turnCtx: ctx, turnCancel: cancel}
 	// Pause abort after cancellation, while the old turn can already exit.
-	s.approvalsMu.Lock()
+	s.approvals.mu.Lock()
 	aborted := make(chan struct{})
 	go func() { s.handleAbort(Request{}); close(aborted) }()
 	<-ctx.Done()
 	registered := make(chan struct{})
-	ch := make(chan agent.ContinuationDecision, 1)
-	errCh := make(chan error, 1)
+	ch := make(chan dialogResult[agent.ContinuationDecision], 1)
 	go func() {
 		s.turnMu.Lock()
 		s.turnCtx = context.Background()
-		s.continuationsMu.Lock()
-		s.continuations["next-turn"] = continuationWait{ch: ch, err: errCh}
-		s.continuationsMu.Unlock()
+		s.continuations.mu.Lock()
+		if s.continuations.pending == nil {
+			s.continuations.pending = map[string]dialogEntry[struct{}, agent.ContinuationDecision]{}
+		}
+		s.continuations.pending["next-turn"] = dialogEntry[struct{}, agent.ContinuationDecision]{ch: ch}
+		s.continuations.mu.Unlock()
 		s.turnMu.Unlock()
 		close(registered)
 	}()
 	select {
 	case <-registered:
-		s.approvalsMu.Unlock()
+		s.approvals.mu.Unlock()
 		<-aborted
 		t.Fatal("next turn advanced before abort cleanup finished")
 	case <-time.After(100 * time.Millisecond):
 	}
-	s.approvalsMu.Unlock()
+	s.approvals.mu.Unlock()
 	<-aborted
 	<-registered
 	select {

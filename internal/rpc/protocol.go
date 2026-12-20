@@ -23,11 +23,13 @@ type Request struct {
 	accepted <-chan struct{}
 	ID       string `json:"id,omitempty"`
 	// Type is one of: prompt, approval_response, continuation_response,
-	// question_response, abort, clear_queue, steer_prompt, get_state, new_session,
-	// clear, compact, usage, jobs, skill, quit, attach_image, attach_file, list_pending_files,
-	// set_model, list_sessions, rename_session, resume_session,
-	// delete_session, set_tool_mode, set_approval_mode, rollback, list_plugins,
-	// list_models, list_skills, list_connections, history, replay, command.
+	// question_response, abort, clear_queue, steer_prompt, get_state, help,
+	// status, export, new_session, clear, compact, usage, jobs, skill, quit,
+	// attach_image, list_pending_images, attach_file, list_pending_files,
+	// set_model, list_sessions, search_sessions, rename_session,
+	// resume_session, delete_session, set_tool_mode, set_approval_mode,
+	// undo, rollback, prune_artifacts, stop_job, list_plugins, list_models,
+	// list_skills, history, subtasks, cancel_subtask, command.
 	Type string `json:"type"`
 	// Message is the task for prompt, and the raw args string for
 	// command (the text after "/name", unparsed).
@@ -40,18 +42,15 @@ type Request struct {
 	// Name is the skill name for skill, and the command name for
 	// command (without the leading "/").
 	Name string `json:"name,omitempty"`
-	// Path is the user-selected file for attach_image or attach_file.
+	// Path is the user-selected file for attach_image, attach_file, or export.
 	Path string `json:"path,omitempty"`
 	// Model and Provider select a model for set_model: "provider/model"
-	// arrives split (see slashRequest); a bare model id searches the
+	// arrives split via app.SplitModelArg; a bare model id searches the
 	// current provider first, then the rest.
 	Model    string `json:"model,omitempty"`
 	Provider string `json:"provider,omitempty"`
-	// Session is the session id for resume_session, steal_session and delete_session.
+	// Session is the session id for resume_session, delete_session, and history.
 	Session string `json:"session,omitempty"`
-	// Rebind, on steal_session, adopts a legacy transcript or moves the session.
-	// The steal request is itself the confirmation; resume_session never steals.
-	Rebind bool `json:"rebind,omitempty"`
 	// New is the new id for rename_session (Name holds the old one).
 	New string `json:"new,omitempty"`
 	// Mode selects a tool mode or an approval mode for the corresponding request.
@@ -82,18 +81,10 @@ type Request struct {
 	QuestionID string `json:"question_id,omitempty"`
 	// Answers answers a question_request, one per question.
 	Answers []agent.QuestionAnswer `json:"answers,omitempty"`
-	// AfterSequence requests buffered events with Sequence > AfterSequence for replay.
-	AfterSequence uint64 `json:"after_sequence,omitempty"`
-	// AfterConnection resumes paged list_connections after this connection ID.
-	AfterConnection string `json:"after_connection,omitempty"`
-	// ConnectionID resumes a previous RPC connection's durable replay log,
-	// or verifies the target connection for approval_response,
+	// ConnectionID verifies the target connection for approval_response,
 	// continuation_response, and question_response. Empty means the current
 	// connection.
 	ConnectionID string `json:"connection_id,omitempty"`
-	// ResumeSession selects the session whose durable replay log to read when
-	// it differs from the live session, for example after a process restart.
-	ResumeSession string `json:"resume_session,omitempty"`
 	// JobID identifies a background job for stop_job.
 	JobID string `json:"job_id,omitempty"`
 	// InvocationID selects the delegate call for cancel_subtask.
@@ -227,6 +218,149 @@ type Event struct {
 	TotalTokens int  `json:"total_tokens,omitempty"`
 }
 
+// Typed RPC response payloads.
+type (
+	okResponse          struct{ OK bool `json:"ok"` }
+	modeResponse        struct{ Mode string `json:"mode"` }
+	abortResponse       struct{ Aborted bool `json:"aborted"` }
+	clearQueueResponse  struct{ Cleared int `json:"cleared"` }
+	subtasksResponse    struct{ Subtasks any `json:"subtasks"` }
+	cancelSubResponse   struct{ Cancelled bool `json:"cancelled"` }
+	pruneResponse       struct{ DeletedBlobs int `json:"deleted_blobs"`; ReclaimedBytes int64 `json:"reclaimed_bytes"` }
+	undoResponse        struct{ Restored []string `json:"restored"` }
+	sessionIDResponse   struct{ Session string `json:"session"` }
+	skillLoadedResponse struct{ Loaded bool `json:"loaded"`; Bytes int `json:"bytes"` }
+	setModelResponse    struct{ Provider string `json:"provider"`; Model string `json:"model"`; API string `json:"api"` }
+	renameResponse      struct{ Renamed bool `json:"renamed"`; From string `json:"from"`; To string `json:"to"` }
+	resumeResponse      struct{ Session string `json:"session"`; Messages int `json:"messages"`; ResumedMessage string `json:"resumed_message"` }
+	deleteResponse      struct{ Deleted bool `json:"deleted"`; Session string `json:"session"` }
+	toolModeResponse    struct{ ToolMode string `json:"tool_mode"` }
+	exportResponse      struct{ Exported bool `json:"exported"`; Path string `json:"path"` }
+	commandResponse     struct{ OK bool `json:"ok"`; Output string `json:"output"` }
+)
+
+type promptAcceptResponse struct {
+	Disposition string `json:"disposition"`
+	TurnID      string `json:"turn_id"`
+}
+
+type steerPromptResponse struct {
+	TurnID       string `json:"turn_id"`
+	ActiveTurnID string `json:"active_turn_id"`
+	Disposition  string `json:"disposition,omitempty"`
+}
+
+type rollbackResultResponse struct {
+	RolledBack int    `json:"rolled_back"`
+	Dropped    int    `json:"dropped"`
+	Messages   int    `json:"messages"`
+	Archive    string `json:"archive"`
+}
+
+type stateResponse struct {
+	Session          string `json:"session"`
+	Model            string `json:"model"`
+	API              string `json:"api"`
+	Mode             string `json:"mode"`
+	ToolMode         string `json:"tool_mode"`
+	Root             string `json:"root"`
+	Streaming        bool   `json:"streaming"`
+	WorkspaceTrusted bool   `json:"workspace_trusted"`
+	Queued           int    `json:"queued"`
+	Messages         int    `json:"messages"`
+	Turns            int    `json:"turns"`
+	TotalTokens      int    `json:"total_tokens"`
+	ContextWindow    int    `json:"context_window"`
+	MaxTokens        int    `json:"max_tokens"`
+	MaxSteps         int    `json:"max_steps"`
+	UndoTurns        int    `json:"undo_turns"`
+}
+
+type usageResponse struct {
+	Session    *UsageJSON `json:"session"`
+	CurrentRun *UsageJSON `json:"current_run"`
+	Turns      int        `json:"turns"`
+}
+
+type jobRow struct {
+	ID         string  `json:"id"`
+	Status     string  `json:"status"`
+	Elapsed    float64 `json:"elapsed"`
+	Command    string  `json:"command"`
+	Cwd        string  `json:"cwd,omitempty"`
+	OutputFile string  `json:"output_file,omitempty"`
+	PID        int     `json:"pid,omitempty"`
+	ExitCode   *int    `json:"exit_code,omitempty"`
+	Error      string  `json:"error,omitempty"`
+}
+
+type sessionRow struct {
+	ID       string `json:"id"`
+	Messages int    `json:"messages"`
+	Modified string `json:"modified"`
+	Preview  string `json:"preview"`
+	Current  bool   `json:"current"`
+}
+
+type sessionMatchRow struct {
+	Session  string `json:"session"`
+	Role     string `json:"role"`
+	Snippet  string `json:"snippet"`
+	Messages int    `json:"messages"`
+	Modified string `json:"modified"`
+	Current  bool   `json:"current"`
+}
+
+type pluginRow struct {
+	Name        string   `json:"name"`
+	Version     string   `json:"version"`
+	Description string   `json:"description"`
+	Tools       []string `json:"tools"`
+	State       string   `json:"state"`
+	Error       string   `json:"error,omitempty"`
+}
+
+type skillRow struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type helpCommandRow struct {
+	Name        string   `json:"name"`
+	Aliases     []string `json:"aliases,omitempty"`
+	Usage       string   `json:"usage"`
+	Description string   `json:"description"`
+}
+
+type helpResponse struct {
+	Commands []helpCommandRow `json:"commands"`
+	Plugins  []string         `json:"plugins,omitempty"`
+	Text     string           `json:"text"`
+}
+
+type imageAttachmentRow struct {
+	Attached  bool   `json:"attached,omitempty"`
+	Path      string `json:"path"`
+	MediaType string `json:"media_type"`
+	Bytes     int    `json:"bytes"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+}
+
+type textAttachmentRow struct {
+	Attached  bool   `json:"attached,omitempty"`
+	Path      string `json:"path"`
+	MediaType string `json:"media_type"`
+	Bytes     int    `json:"bytes"`
+}
+
+type stopJobResponse struct {
+	JobID      string `json:"job_id"`
+	Text       string `json:"text"`
+	ExitCode   *int   `json:"exit_code"`
+	OutputFile string `json:"output_file"`
+}
+
 // encodeLine marshals v as one JSON object plus LF.
 func encodeLine(v any) ([]byte, error) {
 	b, err := json.Marshal(v)
@@ -258,27 +392,23 @@ func decodeRequest(line string) (Request, error) {
 // expands <, > and & to \u escapes, so an id that fit in the 4 MiB input can
 // still make the error envelope larger than one output frame.
 func requestIDFits(id string) bool {
-	if id == "" {
+	if id == "" || len(id)*6+128 <= maxOutputFrameBytes {
 		return true
 	}
 	line, err := json.Marshal(Response{ID: id, Type: "error", Sequence: math.MaxUint64, Error: "response exceeds the output frame limit"})
 	return err == nil && len(line)+1 <= maxOutputFrameBytes
 }
 
-// parseToolArgs decodes a tool-call arguments JSON string for an event.
-// It returns the parsed object; when the args do not parse, the raw
-// string, so the GUI still sees what was asked.
+// parseToolArgs validates a tool-call arguments JSON string for an event.
+// Valid JSON is returned as json.RawMessage so json.Marshal embeds it without
+// decoding into intermediate maps; invalid JSON is returned as a raw string so
+// the GUI still sees what was asked.
 func parseToolArgs(argsJSON string) any {
-	if !json.Valid([]byte(argsJSON)) {
+	raw := []byte(argsJSON)
+	if !json.Valid(raw) {
 		return argsJSON
 	}
-	var v any
-	decoder := json.NewDecoder(strings.NewReader(argsJSON))
-	decoder.UseNumber()
-	if err := decoder.Decode(&v); err != nil {
-		return argsJSON
-	}
-	return v
+	return json.RawMessage(raw)
 }
 
 // capOutput caps s at maxChars with a head+tail cut, like the loop's

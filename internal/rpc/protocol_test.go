@@ -1,9 +1,12 @@
 package rpc
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
+
+	"nook/internal/app"
 )
 
 func TestEncodeDecodeRequest(t *testing.T) {
@@ -47,9 +50,13 @@ func TestParseToolArgs(t *testing.T) {
 		}
 	}
 	v := parseToolArgs(`{"path":"t.txt"}`)
-	m, ok := v.(map[string]any)
-	if !ok || m["path"] != "t.txt" {
-		t.Fatalf("parsed = %#v", v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal parsed args: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil || m["path"] != "t.txt" {
+		t.Fatalf("parsed = %#v (json=%s)", v, b)
 	}
 	if got := parseToolArgs(`{broken`); got != `{broken` {
 		t.Fatalf("unparseable args should come back raw, got %#v", got)
@@ -76,23 +83,30 @@ func TestCapOutput(t *testing.T) {
 
 func TestSlashRequest(t *testing.T) {
 	cases := map[string]string{
-		"/quit": "/quit", "/exit": "/exit", "/usage": "/usage", "/jobs": "/jobs",
-		"/clear": "/clear", "/compact": "/compact",
+		"/quit": "quit", "/exit": "quit", "/usage": "usage", "/jobs": "jobs",
+		"/clear": "clear", "/compact": "compact",
+		"/help": "help", "/status": "status", "/export": "export",
+		"/model": "list_models", "/image": "list_pending_images",
 	}
-	for line, want := range cases {
-		typ, _ := slashRequest(line)
-		if typ == "" {
-			t.Errorf("slashRequest(%q) = empty, want a control type", line)
+	for line, wantType := range cases {
+		cmd, ok := app.ParseSlashCommand(line)
+		if !ok || cmd.RPCType != wantType {
+			t.Errorf("ParseSlashCommand(%q) = (%+v, %v), want RPCType %q", line, cmd, ok, wantType)
 		}
-		_ = want
+		if req := slashToRequest("id", cmd); req.Type != wantType {
+			t.Errorf("slashToRequest(%q).Type = %q, want %q", line, req.Type, wantType)
+		}
 	}
-	typ, arg := slashRequest("/skill:foo")
-	if typ != "skill" || arg != "foo" {
-		t.Errorf("slashRequest(/skill:foo) = (%q, %q), want (skill, foo)", typ, arg)
+	cmd, ok := app.ParseSlashCommand("/skill:foo")
+	if !ok || cmd.RPCType != "skill" || cmd.Arg != "foo" {
+		t.Errorf("ParseSlashCommand(/skill:foo) = (%+v, %v), want (skill, foo)", cmd, ok)
 	}
-	for _, line := range []string{"hello", "/foo", "/skill", " /usage"} {
-		if typ, _ := slashRequest(line); typ != "" {
-			t.Errorf("slashRequest(%q) = %q, want empty (a task)", line, typ)
+	if req := slashToRequest("id", cmd); req.Type != "skill" || req.Name != "foo" {
+		t.Errorf("slashToRequest(/skill:foo) = %+v, want skill/foo", req)
+	}
+	for _, line := range []string{"hello", "/foo", "/skill"} {
+		if cmd, ok := app.ParseSlashCommand(line); ok {
+			t.Errorf("ParseSlashCommand(%q) = %+v, want not built-in (a task)", line, cmd)
 		}
 	}
 }
