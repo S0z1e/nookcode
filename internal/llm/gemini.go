@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -339,6 +340,62 @@ func mapGeminiFinishReason(raw string, hasToolCalls bool) string {
 	}
 }
 
+const geminiSyntheticCallPrefix = "call_gemini_"
+
+// nextGeminiCallSeq scans prior conversation history for existing tool-call IDs
+// so synthetic call_gemini_<N> IDs start at maxSeq+1 and never collide across
+// turns or resumed transcripts while Turn 1 still emits call_gemini_1.
+func nextGeminiCallSeq(messages []Message) (int, map[string]bool) {
+	maxSeq := 0
+	seen := make(map[string]bool)
+	record := func(id string) {
+		if id == "" {
+			return
+		}
+		seen[id] = true
+		if rest, ok := strings.CutPrefix(id, geminiSyntheticCallPrefix); ok {
+			if n, err := strconv.Atoi(rest); err == nil && n > maxSeq {
+				maxSeq = n
+			}
+		}
+	}
+	for _, m := range messages {
+		record(m.ToolCallID)
+		for _, tc := range m.ToolCalls {
+			record(tc.ID)
+		}
+	}
+	return maxSeq, seen
+}
+
+func (u geminiUsageMetadata) toUsage() Usage {
+	var incoming Usage
+	incoming.PromptTokens = u.PromptTokenCount
+	if u.CachedContentTokenCount != nil {
+		incoming.CachedTokens = *u.CachedContentTokenCount
+		incoming.CacheUsageReported = true
+		incoming.CacheUsageSource = "usageMetadata.cachedContentTokenCount"
+	}
+	incoming.ReasoningTokens = u.ThoughtsTokenCount
+	invalid := u.PromptTokenCount < 0 || u.CandidatesTokenCount < 0 || u.ThoughtsTokenCount < 0 || u.TotalTokenCount < 0 || (u.CachedContentTokenCount != nil && *u.CachedContentTokenCount < 0)
+	var out int
+	if !invalid && validTokenSum(u.CandidatesTokenCount, u.ThoughtsTokenCount) {
+		out = u.CandidatesTokenCount + u.ThoughtsTokenCount
+		if out == 0 && u.TotalTokenCount > u.PromptTokenCount {
+			out = u.TotalTokenCount - u.PromptTokenCount
+		}
+	} else {
+		invalid = true
+	}
+	incoming.CompletionTokens = out
+	incoming.TotalTokens = u.TotalTokenCount
+	if !invalid && !validTokenSum(incoming.PromptTokens, incoming.CompletionTokens) {
+		invalid = true
+	}
+	incoming.Invalid = invalid
+	return incoming
+}
+
 func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []ToolDef, onText func(string), onDone func(Message, Usage), onThinking func(string)) error {
 	sys, contents := toGeminiContents(messages)
 	req := geminiRequest{
@@ -364,33 +421,18 @@ func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []T
 	var contentBuf strings.Builder
 	var usage Usage
 	var rawFinish string
-	callSeq := 0
+	var pendingThoughtSig string
+	callSeq, seenCallIDs := nextGeminiCallSeq(messages)
 
-	if _, err := c.scanSSE(resp.Body, "gemini", func(data string) error {
+	if _, err := c.scanSSE(resp.Body, "gemini", func(data []byte) error {
 		var chunk geminiStreamChunk
-		if err := decodeStreamJSON(ctx, "gemini", data, &chunk); err != nil {
+		if err := decodeStreamJSONBytes(ctx, "gemini", data, &chunk); err != nil {
 			return err
 		}
 		if u := chunk.UsageMetadata; u != nil {
-			usage.PromptTokens = u.PromptTokenCount
-			if u.CachedContentTokenCount != nil {
-				usage.CachedTokens = *u.CachedContentTokenCount
-				usage.CacheUsageReported = true
-				usage.CacheUsageSource = "usageMetadata.cachedContentTokenCount"
+			if mergeUsage(&usage, u.toUsage()) {
+				traceUsage(ctx, usage, usage.PromptTokens > 0, usage.CompletionTokens > 0)
 			}
-			usage.ReasoningTokens = u.ThoughtsTokenCount
-			out := u.CandidatesTokenCount + u.ThoughtsTokenCount
-			if out == 0 && u.TotalTokenCount > u.PromptTokenCount {
-				out = u.TotalTokenCount - u.PromptTokenCount
-			}
-			usage.CompletionTokens = out
-			if u.TotalTokenCount > 0 {
-				usage.TotalTokens = u.TotalTokenCount
-			} else {
-				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-			}
-			usage.normalize()
-			traceUsage(ctx, usage, usage.PromptTokens > 0, usage.CompletionTokens > 0)
 		}
 		if len(chunk.Candidates) == 0 {
 			return nil
@@ -399,6 +441,9 @@ func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []T
 		if cand.Content != nil {
 			for _, part := range cand.Content.Parts {
 				if part.Thought {
+					if part.ThoughtSignature != "" {
+						pendingThoughtSig = part.ThoughtSignature
+					}
 					if part.Text != "" && onThinking != nil {
 						onThinking(part.Text)
 					}
@@ -411,11 +456,18 @@ func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []T
 					}
 				}
 				if part.FunctionCall != nil {
-					callSeq++
 					id := strings.TrimSpace(part.FunctionCall.ID)
 					if id == "" {
-						id = fmt.Sprintf("call_gemini_%d", callSeq)
+						for {
+							callSeq++
+							candidate := fmt.Sprintf("%s%d", geminiSyntheticCallPrefix, callSeq)
+							if !seenCallIDs[candidate] {
+								id = candidate
+								break
+							}
+						}
 					}
+					seenCallIDs[id] = true
 					args := strings.TrimSpace(string(part.FunctionCall.Args))
 					if args == "" || args == "null" {
 						args = "{}"
@@ -428,11 +480,18 @@ func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []T
 							Arguments: args,
 						},
 					})
-					if part.ThoughtSignature != "" {
+					sig := part.ThoughtSignature
+					if sig == "" && pendingThoughtSig != "" {
+						sig = pendingThoughtSig
+						pendingThoughtSig = ""
+					} else if sig != "" {
+						pendingThoughtSig = ""
+					}
+					if sig != "" {
 						if msg.GeminiThoughtSignatures == nil {
 							msg.GeminiThoughtSignatures = make(map[string]string)
 						}
-						msg.GeminiThoughtSignatures[id] = part.ThoughtSignature
+						msg.GeminiThoughtSignatures[id] = sig
 					}
 				}
 			}

@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -39,6 +40,12 @@ import (
 // defaultAnthropicMaxTokens is the per-response output budget.
 // Anthropic requires max_tokens; the default is 16384.
 const defaultAnthropicMaxTokens = 16384
+
+var anthropicAllowedEvents = map[string]bool{
+	"message_start": true, "content_block_start": true,
+	"content_block_delta": true, "content_block_stop": true,
+	"message_delta": true, "message_stop": true,
+}
 
 // Known Claude 4.6+ models use adaptive thinking. Unknown compatible gateway
 // model IDs retain the manual format; config can override aliases explicitly.
@@ -590,9 +597,13 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 	order := []int{}
 
 	sawStop := false
-	if _, err := c.scanSSE(resp.Body, "anthropic", func(data string) error {
-		var ev anthropicEvent
-		ok, err := decodeTypedEvent(ctx, "anthropic", data, anthropicAllowedEvents, &ev)
+	var ev anthropicEvent
+	var blockIdx int
+	if _, err := c.scanSSE(resp.Body, "anthropic", func(data []byte) error {
+		ev = anthropicEvent{}
+		blockIdx = -1
+		ev.Index = &blockIdx
+		ok, err := decodeTypedEvent(ctx, "anthropic", data, anthropicAllowedEvents, &ev, &ev.Type)
 		if err != nil || !ok {
 			return err
 		}
@@ -710,7 +721,10 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 		return protocolError("anthropic", "stream ended without message_stop")
 	}
 	msg.Content = contentBuf.String()
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	if !usage.Invalid && validTokenSum(usage.PromptTokens, usage.CompletionTokens) {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	slices.Sort(order)
 	for _, idx := range order {
 		a := accs[idx]
 		if !a.done && msg.FinishReason != "max_tokens" {

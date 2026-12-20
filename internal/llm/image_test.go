@@ -69,21 +69,21 @@ func TestToResponsesInputWithImages(t *testing.T) {
 	if len(input) != 1 {
 		t.Fatalf("input = %v", input)
 	}
-	item := input[0].(map[string]any)
-	parts := item["content"].([]any)
+	item := input[0].(responsesInputMessage)
+	parts := item.Content
 	if len(parts) != 2 {
 		t.Fatalf("parts = %v", parts)
 	}
-	if parts[0].(map[string]any)["type"] != "input_text" {
+	if p0, ok := parts[0].(responsesInputTextPart); !ok || p0.Type != "input_text" {
 		t.Fatalf("part 0 = %v", parts[0])
 	}
-	if parts[1].(map[string]any)["type"] != "input_image" || parts[1].(map[string]any)["image_url"] != "data:image/png;base64,aGVsbG8=" {
+	if p1, ok := parts[1].(responsesInputImagePart); !ok || p1.Type != "input_image" || p1.ImageURL != "data:image/png;base64,aGVsbG8=" {
 		t.Fatalf("part 1 = %v", parts[1])
 	}
 	// Text-only messages keep exactly one input_text part.
 	_, input = toResponsesInput([]Message{{Role: "user", Content: "hi"}})
-	parts = input[0].(map[string]any)["content"].([]any)
-	if len(parts) != 1 || parts[0].(map[string]any)["text"] != "hi" {
+	parts = input[0].(responsesInputMessage).Content
+	if len(parts) != 1 || parts[0].(responsesInputTextPart).Text != "hi" {
 		t.Fatalf("text-only parts = %v", parts)
 	}
 }

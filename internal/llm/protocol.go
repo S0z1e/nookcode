@@ -10,6 +10,8 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,11 +25,21 @@ func protocolError(api, format string, args ...any) error {
 	return &ProtocolError{API: api, Detail: fmt.Sprintf(format, args...)}
 }
 
-func decodeStreamJSON(ctx context.Context, api, data string, dst any) error {
-	if !strings.HasPrefix(strings.TrimSpace(data), "{") {
+func isTruncatedFinishReason(reason string) bool {
+	switch reason {
+	case "length", "max_tokens", "incomplete", "content_filter":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeStreamJSONBytes(ctx context.Context, api string, data []byte, dst any) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return protocolError(api, "SSE data must be a JSON object")
 	}
-	if err := json.Unmarshal([]byte(data), dst); err != nil {
+	if err := json.Unmarshal(trimmed, dst); err != nil {
 		var usageErr *usageDecodeError
 		if errors.As(err, &usageErr) {
 			traceUsage(ctx, Usage{Invalid: true}, false, false)
@@ -54,8 +66,7 @@ func sameJSON(a, b string) bool {
 }
 
 func completeStream(api string, msg Message, usage Usage, done func(Message, Usage)) error {
-	switch msg.FinishReason {
-	case "length", "max_tokens", "incomplete", "content_filter":
+	if isTruncatedFinishReason(msg.FinishReason) {
 		// Preserve text and finish metadata, never an unfinished action.
 		msg.ToolCalls = nil
 		var blocks []AnthropicContentBlock
@@ -65,7 +76,7 @@ func completeStream(api string, msg Message, usage Usage, done func(Message, Usa
 			}
 		}
 		msg.AnthropicContent = blocks
-	default:
+	} else {
 		seen := map[string]bool{}
 		for _, tc := range msg.ToolCalls {
 			if strings.TrimSpace(tc.ID) == "" || strings.TrimSpace(tc.Function.Name) == "" {
@@ -90,7 +101,26 @@ func completeStream(api string, msg Message, usage Usage, done func(Message, Usa
 	return nil
 }
 
-const maxSSEEventBytes = 4 << 20
+const (
+	maxSSEEventBytes  = 4 << 20
+	sseScanBufSize    = 64 * 1024
+	sseEventSlabSize  = 32 * 1024
+	sseEventChanDepth = 64
+)
+
+var (
+	sseBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, sseScanBufSize)
+			return &b
+		},
+	}
+	utf8BOM        = []byte("\ufeff")
+	sseDataField   = []byte("data")
+	sseColonBytes  = []byte{':'}
+	sseSpacePrefix = []byte{' '}
+	sseNewlineByte = []byte{'\n'}
+)
 
 // Unlike ScanLines, SSE accepts CR, LF and CRLF, even across reads.
 func splitSSELines() bufio.SplitFunc {
@@ -123,64 +153,250 @@ func splitSSELines() bufio.SplitFunc {
 // SSE data fields form one event at a blank line, with embedded newlines.
 // EOF does not dispatch pending data (WHATWG event-stream interpretation).
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
+//
+// sseScanner pumps framed SSE event payloads over a buffered channel using a
+// pooled 64 KiB scanner buffer and a single reused idle timer so bursts of
+// thousands of deltas avoid per-line timer allocations and channel ping-pong.
 type sseScanner struct {
-	lines *idleLineScanner
-	api   string
-	idle  time.Duration
-	first bool
+	events   chan []byte
+	errs     chan error
+	stop     chan struct{}
+	once     sync.Once
+	idle     time.Duration
+	model    string
+	api      string
+	timer    *time.Timer
+	lastData atomic.Int64
 }
 
 func newSSEScanner(body io.Reader, idle time.Duration, model, api string) *sseScanner {
-	return &sseScanner{lines: newIdleLineScanner(body, idle, model), api: api, idle: idle, first: true}
+	s := &sseScanner{
+		events: make(chan []byte, sseEventChanDepth),
+		errs:   make(chan error, 1),
+		stop:   make(chan struct{}),
+		idle:   idle,
+		model:  model,
+		api:    api,
+	}
+	go s.pump(body)
+	return s
 }
 
-func (s *sseScanner) close() { s.lines.close() }
+func (s *sseScanner) pump(body io.Reader) {
+	bufPtr := sseBufPool.Get().(*[]byte)
+	defer sseBufPool.Put(bufPtr)
+	defer close(s.events)
 
-func (s *sseScanner) next() (string, bool, error) {
-	var data strings.Builder
+	sc := bufio.NewScanner(body)
+	sc.Buffer(*bufPtr, maxSSEEventBytes)
+	sc.Split(splitSSELines())
+
+	var dataBuf []byte
+	var slab []byte
 	hasData := false
-	var deadline time.Time
-	if s.idle > 0 {
-		deadline = time.Now().Add(s.idle)
+	first := true
+
+	copyEvent := func(src []byte) []byte {
+		n := len(src)
+		if n == 0 {
+			return []byte{}
+		}
+		if n > 4096 {
+			out := make([]byte, n)
+			copy(out, src)
+			return out
+		}
+		if len(slab) < n {
+			slab = make([]byte, sseEventSlabSize)
+		}
+		out := slab[:n:n]
+		copy(out, src)
+		slab = slab[n:]
+		return out
 	}
-	for {
-		line, ok, err := s.lines.nextWithDeadline(deadline)
-		if !ok {
-			if err != nil {
-				if errors.Is(err, bufio.ErrTooLong) {
-					return "", false, protocolError(s.api, "SSE line exceeds size limit")
+
+	for sc.Scan() {
+		line := sc.Bytes()
+		if first {
+			line = bytes.TrimPrefix(line, utf8BOM)
+			first = false
+		}
+		if len(line) == 0 {
+			if hasData {
+				ev := copyEvent(bytes.TrimSuffix(dataBuf, sseNewlineByte))
+				dataBuf = dataBuf[:0]
+				hasData = false
+				select {
+				case s.events <- ev:
+				case <-s.stop:
+					return
 				}
-				return "", false, err
-			}
-			if hasData {
-				return "", false, protocolError(s.api, "stream ended inside an SSE event")
-			}
-			return "", false, nil
-		}
-		if s.first {
-			line = strings.TrimPrefix(line, "\ufeff")
-			s.first = false
-		}
-		if line == "" {
-			if hasData {
-				return strings.TrimSuffix(data.String(), "\n"), true, nil
 			}
 			continue
 		}
-		field, value, _ := strings.Cut(line, ":")
-		if field != "data" {
+		field, value, _ := bytes.Cut(line, sseColonBytes)
+		if !bytes.Equal(field, sseDataField) {
 			// Heartbeat comments and non-data fields do not reset the idle deadline.
 			continue
 		}
-		if s.idle > 0 {
-			deadline = time.Now().Add(s.idle)
+		if s.idle > 0 && len(s.events) == 0 {
+			s.lastData.Store(time.Now().UnixNano())
 		}
-		value = strings.TrimPrefix(value, " ")
-		if data.Len()+len(value)+1 > maxSSEEventBytes {
-			return "", false, protocolError(s.api, "SSE event exceeds %d-byte limit", maxSSEEventBytes)
+		value = bytes.TrimPrefix(value, sseSpacePrefix)
+		if len(dataBuf)+len(value)+1 > maxSSEEventBytes {
+			s.errs <- protocolError(s.api, "SSE event exceeds %d-byte limit", maxSSEEventBytes)
+			return
 		}
-		data.WriteString(value)
-		data.WriteByte('\n')
+		dataBuf = append(dataBuf, value...)
+		dataBuf = append(dataBuf, '\n')
 		hasData = true
 	}
+	if err := sc.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			s.errs <- protocolError(s.api, "SSE line exceeds size limit")
+			return
+		}
+		s.errs <- err
+		return
+	}
+	if hasData {
+		s.errs <- protocolError(s.api, "stream ended inside an SSE event")
+		return
+	}
+	s.errs <- nil
+}
+
+// close stops the pump goroutine and releases the reused idle timer.
+// Safe to call more than once.
+func (s *sseScanner) close() {
+	s.once.Do(func() {
+		close(s.stop)
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+	})
+}
+
+func (s *sseScanner) terminalErr() error {
+	select {
+	case err := <-s.errs:
+		return err
+	default:
+		return nil
+	}
+}
+
+// nextBytes returns the next SSE event payload as an immutable byte slice.
+func (s *sseScanner) nextBytes() ([]byte, bool, error) {
+	if s.idle <= 0 {
+		ev, open := <-s.events
+		if !open {
+			return nil, false, s.terminalErr()
+		}
+		return ev, true, nil
+	}
+	// Fast path: an event is already buffered, so skip timer Reset/Stop.
+	select {
+	case ev, open := <-s.events:
+		if !open {
+			return nil, false, s.terminalErr()
+		}
+		return ev, true, nil
+	default:
+	}
+	if s.timer == nil {
+		s.timer = time.NewTimer(s.idle)
+	} else {
+		s.timer.Reset(s.idle)
+	}
+	for {
+		select {
+		case ev, open := <-s.events:
+			s.timer.Stop()
+			if !open {
+				return nil, false, s.terminalErr()
+			}
+			return ev, true, nil
+		case <-s.timer.C:
+			if last := s.lastData.Load(); last != 0 {
+				if elapsed := time.Since(time.Unix(0, last)); elapsed < s.idle {
+					s.timer.Reset(s.idle - elapsed)
+					continue
+				}
+			}
+			return nil, false, fmt.Errorf("%w: no stream data for %s from model %q", ErrIdleTimeout, s.idle, s.model)
+		}
+	}
+}
+
+// next returns the next SSE event payload as a string.
+func (s *sseScanner) next() (string, bool, error) {
+	b, ok, err := s.nextBytes()
+	if !ok {
+		return "", false, err
+	}
+	return string(b), true, nil
+}
+
+var (
+	sseDoneMarker = []byte("[DONE]")
+	errStopSSE    = errors.New("stop sse")
+)
+
+func (c *Client) scanSSE(body io.Reader, mode string, onEvent func(data []byte) error) (bool, error) {
+	lines := newSSEScanner(body, c.idleTimeout(), c.Model, mode)
+	defer lines.close()
+	for {
+		data, ok, scanErr := lines.nextBytes()
+		if !ok {
+			return false, scanErr
+		}
+		data = bytes.TrimSpace(data)
+		if bytes.Equal(data, sseDoneMarker) {
+			return true, nil
+		}
+		if err := streamProviderError(mode, data); err != nil {
+			return false, err
+		}
+		if err := onEvent(data); err != nil {
+			if errors.Is(err, errStopSSE) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+}
+
+// decodeTypedEvent decodes a typed SSE event in a single pass into dst.
+// When a direct unmarshal hits a *json.UnmarshalTypeError, it falls back to
+// reading only {"type":...} so unknown provider extension events that reuse a
+// known field name with a different JSON type are ignored cleanly.
+func decodeTypedEvent(ctx context.Context, mode string, data []byte, allowed map[string]bool, dst any, evType *string) (bool, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false, protocolError(mode, "SSE data must be a JSON object")
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			var envelope struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(trimmed, &envelope) == nil && envelope.Type != "" && !allowed[envelope.Type] {
+				return false, nil
+			}
+		}
+		var usageErr *usageDecodeError
+		if errors.As(err, &usageErr) {
+			traceUsage(ctx, Usage{Invalid: true}, false, false)
+		}
+		return false, protocolError(mode, "invalid SSE JSON: %v", err)
+	}
+	if *evType == "" {
+		return false, protocolError(mode, "missing event type")
+	}
+	if !allowed[*evType] {
+		return false, nil
+	}
+	return true, nil
 }

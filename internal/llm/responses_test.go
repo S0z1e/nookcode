@@ -102,12 +102,12 @@ func TestToResponsesInputDeniedToolResult(t *testing.T) {
 	if len(input) != 3 {
 		t.Fatalf("input len = %d, want 3", len(input))
 	}
-	call, ok := input[1].(map[string]any)
-	if !ok || call["type"] != "function_call" || call["call_id"] != "c9" {
+	call, ok := input[1].(responsesInputFunctionCall)
+	if !ok || call.Type != "function_call" || call.CallID != "c9" {
 		t.Fatalf("input[1] = %#v, want function_call c9", input[1])
 	}
-	out, ok := input[2].(map[string]any)
-	if !ok || out["type"] != "function_call_output" || out["call_id"] != "c9" || out["output"] != "User denied this tool call. Do not retry it." {
+	out, ok := input[2].(responsesInputFunctionCallOutput)
+	if !ok || out.Type != "function_call_output" || out.CallID != "c9" || out.Output != "User denied this tool call. Do not retry it." {
 		t.Fatalf("input[2] = %#v, want function_call_output c9 with the denial", input[2])
 	}
 }

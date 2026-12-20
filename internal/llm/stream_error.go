@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -42,10 +43,31 @@ func (e *StreamError) retryable() bool {
 	return false
 }
 
-func streamProviderError(api, data string) error {
+var (
+	errKeyBytes        = []byte("error")
+	failedBytes        = []byte("failed")
+	unicodeEscapeBytes = []byte(`\u`)
+)
+
+func isEmptyProviderError(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	switch string(trimmed) {
+	case "null", "false", `""`, "{}":
+		return true
+	}
+	if trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0 {
+		return true
+	}
+	return false
+}
+
+func streamProviderError(api string, data []byte) error {
 	// Fast skip: valid JSON cannot have type="error", type="response.failed",
 	// or an "error" key without containing "error", "failed", or a Unicode escape.
-	if !strings.Contains(data, "error") && !strings.Contains(data, "failed") && !strings.Contains(data, "\\u") {
+	if !bytes.Contains(data, errKeyBytes) && !bytes.Contains(data, failedBytes) && !bytes.Contains(data, unicodeEscapeBytes) {
 		return nil
 	}
 	var event struct {
@@ -55,17 +77,17 @@ func streamProviderError(api, data string) error {
 			Error json.RawMessage `json:"error"`
 		} `json:"response"`
 	}
-	if json.Unmarshal([]byte(data), &event) != nil {
+	if json.Unmarshal(data, &event) != nil {
 		return nil
 	}
 	raw := event.Error
-	if event.Type == "error" && (len(raw) == 0 || string(raw) == "null") {
+	if event.Type == "error" && isEmptyProviderError(raw) {
 		raw = json.RawMessage(data)
 	}
 	if event.Type == "response.failed" {
 		raw = event.Response.Error
 	}
-	if (len(raw) == 0 || string(raw) == "null") && event.Type != "error" && event.Type != "response.failed" {
+	if event.Type != "error" && event.Type != "response.failed" && isEmptyProviderError(raw) {
 		return nil
 	}
 	var detail struct {
@@ -78,6 +100,12 @@ func streamProviderError(api, data string) error {
 		StatusCode int             `json:"status_code"`
 	}
 	_ = json.Unmarshal(raw, &detail)
+	if detail.Message == "" {
+		var msgStr string
+		if json.Unmarshal(raw, &msgStr) == nil && msgStr != "" {
+			detail.Message = msgStr
+		}
+	}
 	code := ""
 	if len(detail.Code) > 0 && string(detail.Code) != "null" {
 		if json.Unmarshal(detail.Code, &code) != nil {

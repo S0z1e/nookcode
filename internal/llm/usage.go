@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -74,7 +75,7 @@ func (u *responsesUsage) UnmarshalJSON(data []byte) error {
 
 func (u responsesUsage) sharedUsage() Usage {
 	usage := Usage{Invalid: u.invalid, PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens, TotalTokens: u.TotalTokens, CachedTokens: u.InputTokensDetails.CachedTokens, ReasoningTokens: u.OutputTokensDetails.ReasoningTokens, CacheUsageReported: u.CacheUsageReported}
-	if usage.TotalTokens == 0 {
+	if usage.TotalTokens == 0 && validTokenSum(usage.PromptTokens, usage.CompletionTokens) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 	if usage.CacheUsageReported {
@@ -177,9 +178,89 @@ func (u Usage) String() string {
 	return s
 }
 
+// mergeUsage merges a streaming usage snapshot into dst without allowing an
+// empty trailing usage object to zero out earlier tokens or erase sticky
+// invalid metering evidence. Returns false when incoming carried no evidence.
+func mergeUsage(dst *Usage, incoming Usage) bool {
+	wasInvalid := dst.Invalid
+	incomingInvalid := incoming.Invalid || !incoming.Valid()
+	incomingEmpty := !incomingInvalid &&
+		incoming.PromptTokens == 0 &&
+		incoming.CompletionTokens == 0 &&
+		incoming.TotalTokens == 0 &&
+		incoming.CachedTokens == 0 &&
+		incoming.CacheWriteTokens == 0 &&
+		incoming.ReasoningTokens == 0 &&
+		!incoming.CacheUsageReported &&
+		!incoming.CacheWriteReported &&
+		incoming.PromptCacheHitTokens == 0 &&
+		incoming.PromptTokensDetails.CachedTokens == 0 &&
+		incoming.CompletionTokensDetails.ReasoningTokens == 0
+	if incomingEmpty {
+		dst.Invalid = wasInvalid
+		return false
+	}
+	if incoming.PromptTokens != 0 {
+		dst.PromptTokens = incoming.PromptTokens
+	}
+	if incoming.CompletionTokens != 0 {
+		dst.CompletionTokens = incoming.CompletionTokens
+	}
+	if incoming.TotalTokens != 0 {
+		dst.TotalTokens = incoming.TotalTokens
+	}
+	if incoming.ReasoningTokens != 0 {
+		dst.ReasoningTokens = incoming.ReasoningTokens
+	}
+	if incoming.CompletionTokensDetails.ReasoningTokens != 0 {
+		dst.CompletionTokensDetails.ReasoningTokens = incoming.CompletionTokensDetails.ReasoningTokens
+	}
+	if incoming.CacheUsageReported {
+		dst.CacheUsageReported = true
+		dst.CacheUsageSource = incoming.CacheUsageSource
+		dst.CachedTokens = incoming.CachedTokens
+		dst.PromptCacheHitTokens = incoming.PromptCacheHitTokens
+		dst.PromptTokensDetails = incoming.PromptTokensDetails
+	} else {
+		if incoming.CachedTokens != 0 {
+			dst.CachedTokens = incoming.CachedTokens
+		}
+		if incoming.PromptCacheHitTokens != 0 {
+			dst.PromptCacheHitTokens = incoming.PromptCacheHitTokens
+		}
+		if incoming.PromptTokensDetails.CachedTokens != 0 {
+			dst.PromptTokensDetails.CachedTokens = incoming.PromptTokensDetails.CachedTokens
+		}
+	}
+	if incoming.CacheWriteReported {
+		dst.CacheWriteReported = true
+		dst.CacheWriteTokens = incoming.CacheWriteTokens
+	}
+	dst.Invalid = wasInvalid || incomingInvalid || !dst.Valid()
+	if !dst.Invalid && validTokenSum(dst.PromptTokens, dst.CompletionTokens) {
+		if sum := dst.PromptTokens + dst.CompletionTokens; dst.TotalTokens == 0 || (dst.TotalTokens >= 0 && sum > dst.TotalTokens) {
+			dst.TotalTokens = sum
+		}
+	}
+	dst.normalize()
+	return true
+}
+
+func isEmptyJSONObject(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+	}
+	return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+}
+
 // traceWireUsage preserves missing/null scalar counters separately from zero.
 // A reported total can establish tokens even when the price breakdown is absent.
 func traceWireUsage(ctx context.Context, usage Usage, data string, responses bool) {
+	traceWireUsageBytes(ctx, usage, []byte(data), responses)
+}
+
+func traceWireUsageBytes(ctx context.Context, usage Usage, data []byte, responses bool) {
 	observer, _ := ctx.Value(traceKey{}).(*requestObservation)
 	if observer == nil {
 		return
@@ -191,10 +272,15 @@ func traceWireUsage(ctx context.Context, usage Usage, data string, responses boo
 			Usage json.RawMessage `json:"usage"`
 		} `json:"response"`
 	}
-	_ = json.Unmarshal([]byte(data), &envelope)
+	_ = json.Unmarshal(data, &envelope)
 	raw := envelope.Usage
 	if responses {
 		raw = envelope.Response.Usage
+	}
+	// Empty usage objects contain no metering evidence. Preserve earlier
+	// snapshots when a later empty object arrives, and never invent a zero.
+	if isEmptyJSONObject(raw) {
+		return
 	}
 	var counts struct {
 		Prompt     *int `json:"prompt_tokens"`
@@ -208,8 +294,6 @@ func traceWireUsage(ctx context.Context, usage Usage, data string, responses boo
 	if responses {
 		input, output = counts.Input, counts.Output
 	}
-	// Empty usage objects contain no metering evidence. Preserve earlier
-	// snapshots when a later empty object arrives, but never invent a zero.
 	if !usage.Invalid && input == nil && output == nil && counts.Total == nil && !usage.CacheUsageReported && usage.ReasoningTokens == 0 && observer.trace.Usage == nil {
 		return
 	}
@@ -225,16 +309,19 @@ func traceWireUsage(ctx context.Context, usage Usage, data string, responses boo
 			usage.CompletionTokens = previous.CompletionTokens
 		}
 	}
-	if counts.Total != nil {
+	if counts.Total != nil && (*counts.Total != 0 || observer.wireTotal == nil) {
 		observer.wireTotal = counts.Total
 	}
 	usage.TotalTokens = 0
 	if observer.wireTotal != nil {
 		usage.TotalTokens = *observer.wireTotal
 	}
-	if sum := usage.PromptTokens + usage.CompletionTokens; usage.TotalTokens >= 0 && sum > usage.TotalTokens {
-		usage.TotalTokens = sum
+	if validTokenSum(usage.PromptTokens, usage.CompletionTokens) {
+		if sum := usage.PromptTokens + usage.CompletionTokens; usage.TotalTokens >= 0 && sum > usage.TotalTokens {
+			usage.TotalTokens = sum
+		}
 	}
+	usage.normalize()
 	final := !responses || envelope.Type == "response.completed" || envelope.Type == "response.incomplete"
 	traceUsage(ctx, usage, final && (counts.Total != nil || complete), final && complete)
 }
