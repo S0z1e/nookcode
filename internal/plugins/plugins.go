@@ -3,40 +3,26 @@
 //
 // A plugin is one directory under <root>/.agents/plugins/ holding a
 // plugin.json manifest ({name, description, version, entry}) and the
-// entry file (.js, or .ts compiled with moejs CompileTS, which strips
-// types only). One moejs runtime per plugin, memory-limited, no eval
-// (DisableDynamicCode), one tool call at a time per runtime, with a
-// timeout backed by Interrupt.
+// entry file (.js, or .ts compiled with moejs CompileTS). One moejs
+// runtime per plugin, memory-limited, no eval (DisableDynamicCode),
+// one call at a time per runtime, with a timeout backed by Interrupt.
 //
 // The host API a plugin sees is the single global `harness`:
 //   - harness.registerTool(name, description, parameters, handler)
 //   - harness.registerCommand(name, description, handler)
-//   - harness.on("tool_call" | "tool_result", handler)
-//   - harness.on("before_agent_start" | "context" |
-//     "session_before_compact" | "session_start" |
-//     "session_switch", handler)
-//   - harness.setMode(name) / harness.getMode()
+//   - harness.on(event, handler)
+//   - harness.setMode(name) / harness.getMode() / harness.getSession()
 //   - harness.log(...args)
 //   - harness.readFile(path) / harness.writeFile(path, content)
 //
-// The file functions are jailed to the plugin's own data directory
-// (<root>/.agents/plugins/<name>/data/): no arbitrary fs, no bash,
-// no network in Phase 1. Plugin tools run JS only, so they need no
-// approval in suggest mode.
-//
-// Loading is disabled with NOOK_PLUGINS=0 (or false). A missing
-// plugins directory loads nothing, no error. A plugin that fails to
-// load is skipped with a warning; it never fails Setup. Load also
-// records what it discovered (Registry.Infos): every plugin
-// directory, loaded, disabled, or skipped with its reason — so
-// /plugins and RPC list_plugins can show plugins that never loaded.
+// Loading is disabled with NOOK_PLUGINS=0 (or false). A missing plugins
+// directory loads nothing, no error. A plugin that fails to load is
+// skipped with a warning and recorded in Registry.Infos.
 package plugins
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,36 +45,13 @@ const (
 	DefaultCallTimeout = 10 * time.Second
 	// initialLoadTimeout bounds discovery and initialization of one enabled plugin.
 	initialLoadTimeout = 5 * time.Second
-	// interruptGrace is how long Call waits for a runaway call to stop
-	// after Interrupt before giving up on the runtime.
-	interruptGrace = 5 * time.Second
-	// maxPluginRestarts bounds successful runtime rebuilds within pluginRestartWindow
-	// before marking the plugin broken. A rebuild that never installs a runtime
-	// (compile, load, registration mismatch, or a cancelled attempt) does not
-	// consume this allowance; those failures are bounded by the call itself.
-	maxPluginRestarts = 3
-	// pluginRestartWindow is the sliding window over which successful restarts are counted.
-	pluginRestartWindow = 10 * time.Minute
-	// maxLeakedRuntimes caps concurrent abandoned wedged goroutines per plugin.
-	// The cap applies only while those goroutines are still unwinding: once they
-	// finish, the count drops and rebuilds are allowed again even if the window expired.
-	maxLeakedRuntimes = 4
-	// reloadStopGrace bounds how long a rebuild wait stays open after loadCtx
-	// expires and calls Interrupt, so a load stuck in a blocking host call cannot
-	// hang callers or keep the detached-rebuild window open forever.
-	reloadStopGrace = 500 * time.Millisecond
-	// failedRestartBaseBackoff and failedRestartMaxBackoff bound how often
-	// ensureReadyLocked retries a plugin whose entry fails to reload.
-	failedRestartBaseBackoff = time.Second
-	failedRestartMaxBackoff  = 5 * time.Minute
 	// MaxStoreBytes caps one file in a plugin's data dir, read or written.
 	MaxStoreBytes = 1 << 20
 	// MaxObservationRunes caps one plugin tool's observation text.
 	MaxObservationRunes = 32 << 10
 )
 
-// builtinTools are the harness's own tool names: a plugin may not
-// register one, or the model could not tell whose tool it called.
+// builtinTools are the harness's own tool names: a plugin may not register one.
 var builtinTools = map[string]bool{
 	"delegate": true,
 	"read":     true, "write": true, "edit": true, "bash": true,
@@ -130,9 +93,7 @@ type Tool struct {
 	plugin      *Plugin
 }
 
-// Command is one slash command a plugin registered with
-// registerCommand: user-invoked (never model-invoked), so it needs
-// no approval and never enters ToolDefs.
+// Command is one slash command a plugin registered with registerCommand.
 type Command struct {
 	Name        string
 	Description string
@@ -141,7 +102,7 @@ type Command struct {
 }
 
 // Plugin is one loaded plugin: its runtime, its data dir, and the
-// tools it registered while loading.
+// tools/commands/hooks it registered while loading.
 type Plugin struct {
 	Name        string
 	Description string
@@ -150,96 +111,83 @@ type Plugin struct {
 	DataDir     string
 	program     HookProgram
 
-	rt           *moejs.Runtime
-	mu           sync.Mutex // serialises calls into this runtime (a runtime runs on one goroutine; only Interrupt is concurrent-safe)
-	loading      bool       // true while the entry's top level runs: registerTool is only valid then
-	broken       bool       // true when a call never stopped after Interrupt and restarts are exhausted; user cancellation never sets this
-	restarts     int        // total successful runtime restarts (diagnostics)
-	restartTimes []time.Time
-	leakedMu     sync.Mutex
-	leaked       int // abandoned wedged call goroutines still unwinding
-	// pendingStop tracks a cancelled call that was still running past
-	// interruptGrace. Cancellation never sets broken; the next call either
-	// reuses this runtime once it finishes unwinding or replaces it.
-	pendingStop *leakedCall
-	// restartObserver is nil in production; tests attach an observer to
-	// synchronize or assert on runtime rebuild steps.
-	restartObserver restartObserver
-	// detachMu guards detachInFlight (the single detached rebuild whose caller
-	// already returned) and the failed-load backoff state.
-	detachMu       sync.Mutex
-	detachInFlight bool
-	failedRestarts int
-	nextRestartAt  time.Time
-	lastRestartErr error
-	// registry is the owning registry: setMode/getMode read its
-	// ModeSetter/ModeGetter, which app.Setup wires after Load.
-	registry *Registry
-	tools    []*Tool
-	byName   map[string]*Tool
-	// commands registered at load time, by name.
+	rt              *moejs.Runtime
+	mu              sync.Mutex // serialises calls into this runtime
+	loading         bool       // true while the entry's top level runs
+	broken          bool       // true when a call wedged and restarts are exhausted; cancellation never sets this
+	restarts        int        // total successful runtime restarts (diagnostics)
+	restartTimes    []time.Time
+	leakedMu        sync.Mutex
+	leaked          int             // abandoned wedged call goroutines still unwinding
+	pendingStop     *leakedCall     // cancelled call still unwinding past interruptGrace
+	restartObserver restartObserver // nil in production; test synchronization hook
+	restartBackoffState
+
+	registry       *Registry
+	tools          []*Tool
+	byName         map[string]*Tool
 	commands       []*Command
 	commandsByName map[string]*Command
-	// Hooks, at most one per event per plugin (see harness.on).
-	hooks map[string]moejs.Value
+	// hooks holds the live JS handlers (guarded by mu); hookSet is the immutable
+	// set of registered event names snapshotted at initial load so hasHook is
+	// lock-free and race-free across runtime restarts.
+	hooks   map[string]moejs.Value
+	hookSet map[string]bool
 }
 
-// Registry is the loaded plugins of one run, indexed by tool name.
+// Registry is the loaded plugins of one run, indexed by tool and command name.
 type Registry struct {
-	plugins   []*Plugin
-	byTool    map[string]*Tool
-	byCommand map[string]*Command
-	// CallTimeout bounds one plugin call (tool, command, or hook)
-	// (0 = DefaultCallTimeout).
-	CallTimeout time.Duration
-	// ModeSetter switches the agent's tool mode; ModeGetter reads
-	// it. app.Setup wires both after Load (the mode lives on the
-	// App, not here); a registry without them reports "default" and
-	// refuses setMode, so standalone uses never panic.
-	ModeSetter func(string) error
-	ModeGetter func() string
-	// SessionGetter identifies the current session for session-owned plugin state.
+	plugins       []*Plugin
+	byTool        map[string]*Tool
+	byCommand     map[string]*Command
+	CallTimeout   time.Duration // 0 = DefaultCallTimeout
+	ModeSetter    func(string) error
+	ModeGetter    func() string
 	SessionGetter func() string
-	// dir is the plugins directory Load read (<root>/.agents/plugins).
-	dir string
-	// infos is the discovery outcome: one entry per plugin directory
-	// found, in directory order (loaded, disabled, or skipped).
-	infos []Info
-	// An investigation uses only the programs admitted by the parent.
-	isolated bool
+	dir           string
+	infos         []Info
+	isolated      bool // investigation uses only parent-admitted programs
 }
 
-// Info is what Load discovered about one plugin directory: a loaded
-// plugin (with the tools the model can actually call), a disabled
-// one, or a skipped one with its reason.
+// Info is what Load discovered about one plugin directory.
 type Info struct {
 	Name        string
 	Version     string
 	Description string
-	// Tools are the plugin's tool names, in registration order.
-	// Only the tools that survived loading are listed (a tool lost
-	// in a cross-plugin name clash is not listed).
-	Tools []string
-	// State is "loaded", "disabled" or "skipped".
-	State string
-	// Reason says why a plugin is disabled or skipped ("" otherwise).
-	Reason string
+	Tools       []string // surviving tools in registration order
+	State       string   // "loaded", "disabled" or "skipped"
+	Reason      string   // why disabled or skipped ("" when loaded)
 }
 
 // Dir returns the plugins directory Load read.
-func (r *Registry) Dir() string { return r.dir }
+func (r *Registry) Dir() string {
+	if r == nil {
+		return ""
+	}
+	return r.dir
+}
 
-// Infos returns the discovery outcome: one entry per plugin
-// directory found, in directory order.
-func (r *Registry) Infos() []Info { return r.infos }
+// Infos returns the discovery outcome in directory order.
+func (r *Registry) Infos() []Info {
+	if r == nil {
+		return nil
+	}
+	return r.infos
+}
 
 // Plugins returns the loaded plugins in directory order.
-func (r *Registry) Plugins() []*Plugin { return r.plugins }
+func (r *Registry) Plugins() []*Plugin {
+	if r == nil {
+		return nil
+	}
+	return r.plugins
+}
 
-// ToolDefs returns the llm.ToolDef for every registered plugin tool,
-// in load order (plugin directory order, then registration order).
-// Tools skipped for a cross-plugin name clash are not listed.
+// ToolDefs returns the llm.ToolDef for every registered plugin tool in load order.
 func (r *Registry) ToolDefs() []llm.ToolDef {
+	if r == nil {
+		return nil
+	}
 	var out []llm.ToolDef
 	for _, p := range r.plugins {
 		for _, t := range p.tools {
@@ -254,24 +202,18 @@ func (r *Registry) ToolDefs() []llm.ToolDef {
 
 // Has reports whether a plugin tool of this name is registered.
 func (r *Registry) Has(name string) bool {
+	if r == nil {
+		return false
+	}
 	_, ok := r.byTool[name]
 	return ok
 }
 
+// HasContextHooks reports whether any loaded plugin registered a "context" hook.
+// Safe on nil *Registry.
+func (r *Registry) HasContextHooks() bool { return r.hasAnyHook("context") }
+
 // Load discovers and loads plugins from <root>/.agents/plugins/.
-// NOOK_PLUGINS=0 (or false) disables loading. A missing plugins
-// directory loads nothing. Each failure is reported, one error per
-// bad plugin, and the bad plugin is skipped; Load never fails the
-// run. Directories are loaded in sorted order, so a tool-name clash
-// between two plugins is resolved deterministically (first wins).
-//
-// disabled names plugins to skip entirely: their manifest is not
-// read for tool purposes, their entry is never compiled, and no
-// runtime is created. They still appear in Registry.Infos as
-// disabled, with the manifest's name/version/description when it
-// parses. A disabled name that matches no plugin directory is
-// reported as an error (a visible warning at load, so a typo is
-// caught), not a load failure.
 func Load(root string, disabled []string) (*Registry, []error) {
 	return Discover(context.Background(), root, disabled, true)
 }
@@ -309,9 +251,9 @@ func Discover(ctx context.Context, root string, disabled []string, trusted bool)
 			continue
 		}
 		seen[name] = true
-		disabled := loadingOff || disabledSet[name]
-		result := loadInitial(ctx, filepath.Join(dir, name), disabled)
-		if disabled {
+		isDisabled := loadingOff || disabledSet[name]
+		result := loadInitial(ctx, filepath.Join(dir, name), isDisabled)
+		if isDisabled {
 			reason := ""
 			if loadingOff {
 				reason = "plugin loading disabled (NOOK_PLUGINS=0)"
@@ -368,8 +310,19 @@ func (m Manifest) info(dirName, state, reason string) Info {
 	return Info{Name: name, Version: m.Version, Description: m.Description, Tools: []string{}, State: state, Reason: reason}
 }
 
+// readPluginFile reads rel confined strictly to dir via os.OpenRoot so symlinks
+// inside the plugin directory cannot escape dir.
+func readPluginFile(dir, rel string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(rel)
+}
+
 func readManifest(dir string) (Manifest, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "plugin.json"))
+	raw, err := readPluginFile(dir, "plugin.json")
 	if err != nil {
 		return Manifest{}, fmt.Errorf("read plugin.json: %w", err)
 	}
@@ -402,9 +355,6 @@ func loadEntry(ctx context.Context, reg *Registry, dir string, m Manifest) (*Plu
 	if err := validateManifest(m); err != nil {
 		return nil, err
 	}
-	// The directory is the plugin's identity (its data dir lives
-	// under it); the manifest must agree, or the error would name a
-	// plugin that is not where the author thinks it is.
 	if filepath.Base(dir) != m.Name {
 		return nil, fmt.Errorf("plugin.json name %q does not match directory %q", m.Name, filepath.Base(dir))
 	}
@@ -416,90 +366,18 @@ func loadEntry(ctx context.Context, reg *Registry, dir string, m Manifest) (*Plu
 	if ext != ".js" && ext != ".ts" {
 		return nil, fmt.Errorf("entry %q must be a .js or .ts file", m.Entry)
 	}
-	src, err := os.ReadFile(filepath.Join(dir, entry))
+	src, err := readPluginFile(dir, entry)
 	if err != nil {
 		return nil, fmt.Errorf("read entry %q: %w", m.Entry, err)
 	}
 	return loadProgram(ctx, reg, dir, HookProgram{Manifest: m, Source: string(src)})
 }
 
-func loadProgram(ctx context.Context, reg *Registry, dir string, program HookProgram) (*Plugin, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m := program.Manifest
-	var mod *moejs.Module
-	var err error
-	if strings.EqualFold(filepath.Ext(m.Entry), ".ts") {
-		// CompileTS strips types only: runtime-only TS (enum,
-		// namespaces, parameter properties) fails here.
-		mod, err = moejs.CompileTS(m.Entry, program.Source)
-	} else {
-		mod, err = moejs.Compile(m.Entry, program.Source)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("compile entry %q: %w", m.Entry, err)
-	}
-	p := &Plugin{
-		Name: m.Name, Description: m.Description, Version: m.Version,
-		Dir: dir, DataDir: filepath.Join(dir, "data"),
-		registry:       reg,
-		byName:         map[string]*Tool{},
-		commandsByName: map[string]*Command{},
-		loading:        true,
-	}
-	p.rt = moejs.NewRuntime(moejs.Options{
-		MemoryLimit:        DefaultMemoryLimit,
-		DisableDynamicCode: true,
-	})
-	loaded := false
-	defer func() {
-		if !loaded {
-			closeRuntime(p.rt)
-		}
-	}()
-	if err := p.installHostAPI(); err != nil {
-		return nil, fmt.Errorf("install host API: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	stopInterrupt := context.AfterFunc(ctx, func() { p.rt.Interrupt(ctx.Err()) })
-	defer stopInterrupt()
-	// Top-level code runs here: that is when registerTool is called.
-	// A throw, or a registration error, fails this plugin's load.
-	if err := p.rt.Load(mod); err != nil {
-		return nil, fmt.Errorf("load entry %q: %w", m.Entry, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	p.loading = false
-	_, tc := p.hooks["tool_call"]
-	_, tr := p.hooks["tool_result"]
-	_, st := p.hooks["stop"]
-	if tc || tr || st {
-		program.ToolCall, program.ToolResult, program.Stop = tc, tr, st
-		p.program = program
-	}
-	loaded = true
-	return p, nil
-}
-
-type callResult struct {
-	res   moejs.Value
-	value any
-	err   error
-}
-
-// Call runs a plugin tool with the model's args JSON and returns the
-// observation text. The handler receives the args as one JS object;
-// its return value becomes the observation (a string as-is, anything
-// else as JSON). An async handler is unwrapped with PromiseResult: a
-// promise that is still pending when the call returns is an error —
-// Phase 1 has no event loop, so an async handler must settle
-// without awaiting anything host-driven.
+// Call runs a plugin tool with the model's args JSON and returns the observation text.
 func (r *Registry) Call(ctx context.Context, name, argsJSON string) (string, error) {
+	if r == nil {
+		return "", fmt.Errorf("unknown plugin tool: %s", name)
+	}
 	t, ok := r.byTool[name]
 	if !ok {
 		return "", fmt.Errorf("unknown plugin tool: %s", name)
@@ -510,9 +388,8 @@ func (r *Registry) Call(ctx context.Context, name, argsJSON string) (string, err
 	return t.plugin.call(ctx, t, argsJSON, r.timeout())
 }
 
-// timeout returns the call timeout for this registry (0 = default).
 func (r *Registry) timeout() time.Duration {
-	if r.CallTimeout > 0 {
+	if r != nil && r.CallTimeout > 0 {
 		return r.CallTimeout
 	}
 	return DefaultCallTimeout
@@ -520,6 +397,9 @@ func (r *Registry) timeout() time.Duration {
 
 // HasCommand reports whether a plugin command of this name is registered.
 func (r *Registry) HasCommand(name string) bool {
+	if r == nil {
+		return false
+	}
 	_, ok := r.byCommand[name]
 	return ok
 }
@@ -537,1051 +417,14 @@ func (r *Registry) CommandNames() []string {
 	return names
 }
 
-// CallCommand runs a plugin command with the raw args string (the
-// text after "/name", unparsed) and returns its output text.
+// CallCommand runs a plugin command with the raw args string and returns its output text.
 func (r *Registry) CallCommand(ctx context.Context, name, args string) (string, error) {
+	if r == nil {
+		return "", fmt.Errorf("unknown plugin command: %s", name)
+	}
 	c, ok := r.byCommand[name]
 	if !ok {
 		return "", fmt.Errorf("unknown plugin command: %s", name)
 	}
 	return c.plugin.callCommand(ctx, c, args, r.timeout())
-}
-
-func (r *Registry) RunToolCallHooks(ctx context.Context, tool, argsJSON string) (string, string) {
-	argsJSON = hookArgsJSON(argsJSON)
-	for _, p := range r.plugins {
-		if !p.hasHook("tool_call") {
-			continue
-		}
-		res, err := p.callHook(ctx, "tool_call", hookCallInput(tool, argsJSON), r.timeout())
-		if err != nil {
-			return argsJSON, fmt.Sprintf("%s: tool_call hook failed: %v", p.Name, err)
-		}
-		deny, rewrite, bad := interpretToolCallResult(res)
-		if bad != "" {
-			return argsJSON, fmt.Sprintf("%s: %s", p.Name, bad)
-		}
-		if deny != "" {
-			return argsJSON, fmt.Sprintf("%s: %s", p.Name, deny)
-		}
-		if rewrite != "" {
-			argsJSON = rewrite
-		}
-	}
-	return argsJSON, ""
-}
-
-func (r *Registry) hasAnyHook(event string) bool {
-	if r == nil {
-		return false
-	}
-	for _, p := range r.plugins {
-		if p.hasHook(event) {
-			return true
-		}
-	}
-	return false
-}
-
-func (r *Registry) RunToolResultHooks(ctx context.Context, tool, argsJSON, result string, toolErr error) string {
-	if !r.hasAnyHook("tool_result") {
-		return result
-	}
-	argsJSON = hookArgsJSON(argsJSON)
-	for _, p := range r.plugins {
-		if !p.hasHook("tool_result") {
-			continue
-		}
-		res, err := p.callHook(ctx, "tool_result", hookResultInput(tool, argsJSON, result, toolErr), r.timeout())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s tool_result hook failed: %v\n", p.Name, err)
-			continue
-		}
-		if s, ok := hookResultString(p, res); ok {
-			result = s
-		}
-	}
-	return result
-}
-
-func (r *Registry) runTextHooks(ctx context.Context, event, input string) []string {
-	var parts []string
-	for _, p := range r.plugins {
-		if !p.hasHook(event) {
-			continue
-		}
-		res, err := p.callHook(ctx, event, input, r.timeout())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s %s hook failed: %v\n", p.Name, event, err)
-			continue
-		}
-		if s, ok := hookTextResult(p, event, res); ok {
-			parts = append(parts, "[plugin "+p.Name+"] "+s)
-		}
-	}
-	return parts
-}
-
-func (r *Registry) runNotifyHooks(ctx context.Context, event, input string) {
-	for _, p := range r.plugins {
-		if !p.hasHook(event) {
-			continue
-		}
-		if _, err := p.callHook(ctx, event, input, r.timeout()); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s %s hook failed: %v\n", p.Name, event, err)
-		}
-	}
-}
-
-func (r *Registry) RunBeforeAgentStartHooks(ctx context.Context, session, mode string) string {
-	if !r.hasAnyHook("before_agent_start") {
-		return ""
-	}
-	return strings.Join(r.runTextHooks(ctx, "before_agent_start", marshalHookInput(struct {
-		Session string `json:"session"`
-		Mode    string `json:"mode"`
-	}{session, mode})), "\n")
-}
-
-func (r *Registry) RunContextHooks(ctx context.Context, session, mode string, msgs []llm.Message) []llm.Message {
-	for _, p := range r.plugins {
-		if !p.hasHook("context") {
-			continue
-		}
-		input, err := hookContextInput(session, mode, msgs)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s context hook input failed: %v\n", p.Name, err)
-			continue
-		}
-		res, err := p.callHook(ctx, "context", input, r.timeout())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s context hook failed: %v\n", p.Name, err)
-			continue
-		}
-		if next, ok := hookMessagesResult(p, res); ok {
-			msgs = rehydrateImages(msgs, next)
-		}
-	}
-	return msgs
-}
-
-func (r *Registry) RunSessionBeforeCompactHooks(ctx context.Context, session string, messageCount int) []string {
-	if !r.hasAnyHook("session_before_compact") {
-		return nil
-	}
-	return r.runTextHooks(ctx, "session_before_compact", marshalHookInput(struct {
-		Session  string `json:"session"`
-		Messages int    `json:"messages"`
-	}{session, messageCount}))
-}
-
-func (r *Registry) RunStopHooks(ctx context.Context, session, lastText string) string {
-	if !r.hasAnyHook("stop") {
-		return ""
-	}
-	input := marshalHookInput(struct {
-		Session  string `json:"session"`
-		LastText string `json:"lastText"`
-	}{session, lastText})
-	for _, p := range r.plugins {
-		if !p.hasHook("stop") {
-			continue
-		}
-		res, err := p.callHook(ctx, "stop", input, r.timeout())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s stop hook failed: %v\n", p.Name, err)
-			continue
-		}
-		if s, ok := hookTextResult(p, "stop", res); ok {
-			return s
-		}
-	}
-	return ""
-}
-
-func (r *Registry) RunSessionStartHooks(ctx context.Context, session string) {
-	if !r.hasAnyHook("session_start") {
-		return
-	}
-	r.runNotifyHooks(ctx, "session_start", marshalHookInput(struct {
-		Session string `json:"session"`
-	}{session}))
-}
-
-func (r *Registry) RunSessionSwitchHooks(ctx context.Context, session, previous string) {
-	if !r.hasAnyHook("session_switch") {
-		return
-	}
-	r.runNotifyHooks(ctx, "session_switch", marshalHookInput(struct {
-		Session  string `json:"session"`
-		Previous string `json:"previous"`
-	}{session, previous}))
-}
-
-func (r *Registry) RunSessionRenameHooks(ctx context.Context, name, previous string) {
-	if !r.hasAnyHook("session_rename") {
-		return
-	}
-	r.runNotifyHooks(ctx, "session_rename", marshalHookInput(struct {
-		Session  string `json:"session"`
-		Previous string `json:"previous"`
-	}{name, previous}))
-}
-
-// hookTextResult reads a text-returning hook's return value:
-// (s, true) is a contribution; ("", false) is none (undefined,
-// empty, or a malformed value, which is warned about).
-func hookTextResult(p *Plugin, event string, res any) (string, bool) {
-	switch v := res.(type) {
-	case nil:
-		return "", false // undefined: no contribution
-	case string:
-		if strings.TrimSpace(v) == "" {
-			return "", false
-		}
-		return v, true
-	default:
-		fmt.Fprintf(os.Stderr, "warning: plugin %s %s hook returned a non-string value; ignoring it\n", p.Name, event)
-		return "", false
-	}
-}
-
-// hookMessagesResult reads a context hook's return value:
-// (list, true) is the rewritten history; (nil, false) keeps the
-// current list (undefined, or an invalid value, which is warned
-// about). Only the roles are validated — deeper checks would reject
-// legitimate rewrites — and a system message is rejected: the
-// harness prepends c.System itself, so a hook must never inject
-// one (it would be a forged system prompt).
-func hookMessagesResult(p *Plugin, res any) ([]llm.Message, bool) {
-	data, _ := res.(json.RawMessage)
-	if data == nil {
-		return nil, false // undefined: keep the current list
-	}
-	var out []llm.Message
-	if err := json.Unmarshal(data, &out); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: plugin %s context hook returned a value that is not a message list; keeping the original history\n", p.Name)
-		return nil, false
-	}
-	for _, m := range out {
-		switch m.Role {
-		case "user", "assistant", "tool":
-		default:
-			// "system" is rejected too: the harness prepends
-			// c.System itself, so a hook must never inject a
-			// system message (a forged system prompt would
-			// override the harness's own instructions).
-			fmt.Fprintf(os.Stderr, "warning: plugin %s context hook returned a message with role %q; keeping the original history\n", p.Name, m.Role)
-			return nil, false
-		}
-	}
-	return out, true
-}
-
-// rehydrateImages restores image bytes on a context hook's rewritten
-// history: hook input JSON carries immutable references (Data is json:"-"),
-// so a verbatim round-trip would silently drop the bytes. Images are
-// matched by origin and digest; an image the hook invented (no matching reference in
-// the original) is dropped — a hook cannot inject image bytes it
-// never had.
-func rehydrateImages(orig, rewritten []llm.Message) []llm.Message {
-	type key struct{ path, digest string }
-	byImage := map[key]llm.Image{}
-	for _, m := range orig {
-		for _, img := range m.Images {
-			byImage[key{img.Path, img.Digest}] = img
-		}
-	}
-	for i := range rewritten {
-		if len(rewritten[i].Images) == 0 {
-			continue
-		}
-		kept := rewritten[i].Images[:0]
-		for _, img := range rewritten[i].Images {
-			if src, ok := byImage[key{img.Path, img.Digest}]; ok {
-				kept = append(kept, src)
-			}
-		}
-		rewritten[i].Images = kept
-	}
-	return rewritten
-}
-
-func marshalHookInput(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-func (p *Plugin) hasHook(event string) bool {
-	_, ok := p.hooks[event]
-	return ok
-}
-
-// hookContextInput builds the {session, mode, messages} input for
-// the context hook: the turn's starting history, system message
-// excluded (Run prepends c.System itself, so the hook never sees
-// or changes it).
-func hookContextInput(session, mode string, msgs []llm.Message) (string, error) {
-	b, err := json.Marshal(struct {
-		Session  string        `json:"session"`
-		Mode     string        `json:"mode"`
-		Messages []llm.Message `json:"messages"`
-	}{Session: session, Mode: mode, Messages: msgs})
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-
-// hookArgsJSON is the args object a hook sees: the call's args JSON,
-// or {} when it is empty or does not parse (the original args still
-// go to Dispatch if the call is allowed, where the parse error
-// surfaces properly).
-func hookArgsJSON(argsJSON string) string {
-	if strings.TrimSpace(argsJSON) == "" {
-		return "{}"
-	}
-	var v any
-	if json.Unmarshal([]byte(argsJSON), &v) != nil {
-		return "{}"
-	}
-	return argsJSON
-}
-
-// hookCallInput builds the tool_call hook input: {tool, args}.
-func hookCallInput(tool, argsJSON string) string {
-	name, _ := json.Marshal(tool)
-	return `{"tool":` + string(name) + `,"args":` + argsJSON + `}`
-}
-
-// hookResultInput builds the tool_result hook input:
-// {tool, args, result, error} (error is null when the call succeeded).
-func hookResultInput(tool, argsJSON, result string, toolErr error) string {
-	name, _ := json.Marshal(tool)
-	text, _ := json.Marshal(result)
-	errJSON := "null"
-	if toolErr != nil {
-		b, _ := json.Marshal(toolErr.Error())
-		errJSON = string(b)
-	}
-	return `{"tool":` + string(name) + `,"args":` + argsJSON + `,"result":` + string(text) + `,"error":` + errJSON + `}`
-}
-
-// interpretToolCallResult reads a tool_call hook's return value:
-// (deny, rewrite, bad) — deny and rewrite are mutually exclusive,
-// deny wins; bad is a malformed return, which denies too.
-func interpretToolCallResult(res any) (deny, rewrite, bad string) {
-	switch v := res.(type) {
-	case nil:
-		return "", "", "" // undefined: allow
-	case bool:
-		if v {
-			return "", "", ""
-		}
-		return "", "", "tool_call hook returned false"
-	case map[string]any:
-		if d, ok := v["deny"]; ok {
-			s, ok := d.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				return "", "", "tool_call hook denied the call without a reason"
-			}
-			return s, "", ""
-		}
-		if a, ok := v["args"]; ok {
-			m, ok := a.(map[string]any)
-			if !ok {
-				return "", "", "tool_call hook returned args that is not an object"
-			}
-			b, err := json.Marshal(m)
-			if err != nil {
-				return "", "", fmt.Sprintf("tool_call hook returned args that are not JSON: %v", err)
-			}
-			return "", string(b), ""
-		}
-		return "", "", ""
-	default:
-		return "", "", "tool_call hook returned an unexpected value"
-	}
-}
-
-// hookResultString reads a tool_result hook's return value: (s, true)
-// replaces the observation with s; ("", false) keeps the current
-// result (undefined, or a malformed value, which is warned about).
-func hookResultString(p *Plugin, res any) (string, bool) {
-	switch v := res.(type) {
-	case nil:
-		return "", false // undefined: keep the current result
-	case string:
-		return v, true
-	default:
-		fmt.Fprintf(os.Stderr, "warning: plugin %s tool_result hook returned a non-string value; keeping the original result\n", p.Name)
-		return "", false
-	}
-}
-
-func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
-	if p.pendingStop != nil {
-		select {
-		case <-p.pendingStop.done:
-			// The cancelled call finished unwinding: reset and reuse its runtime.
-			// Preserve any active failed-load backoff until a rebuild actually installs.
-			p.rt.ClearInterrupt()
-			p.rt.ResetAllocation()
-			p.pendingStop = nil
-		default:
-			if err := p.restartLocked(ctx); err != nil {
-				return err
-			}
-			p.retirePendingStopLocked()
-		}
-	}
-	if !p.broken {
-		return nil
-	}
-	if err := p.restartLocked(ctx); err != nil {
-		return err
-	}
-	p.broken = false
-	return nil
-}
-
-func (p *Plugin) retirePendingStopLocked() {
-	if p.pendingStop == nil {
-		return
-	}
-	lc := p.pendingStop
-	p.pendingStop = nil
-	lc.mu.Lock()
-	alreadyFinished := lc.finished
-	if !alreadyFinished {
-		lc.abandoned = true
-	}
-	lc.mu.Unlock()
-	if alreadyFinished {
-		closeRuntime(lc.rt)
-	}
-}
-
-// errPluginCancelled is a responsive user or harness cancellation. It is not
-// evidence that the runtime is wedged, so it must not mark the plugin broken.
-var errPluginCancelled = errors.New("plugin call cancelled")
-
-func (p *Plugin) call(ctx context.Context, t *Tool, argsJSON string, timeout time.Duration) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.ensureReadyLocked(ctx); err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(argsJSON) == "" {
-		argsJSON = "{}"
-	}
-	argVal, err := p.rt.ParseJSONString(argsJSON)
-	if err != nil {
-		return "", fmt.Errorf("plugin %s tool %s: bad args JSON: %w", p.Name, t.Name, err)
-	}
-	handler := t.handler
-	rt := p.rt
-	cr, err := p.runWithTimeout(ctx, timeout, func() callResult {
-		res, err := rt.CallFunction(handler, moejs.Undefined(), argVal)
-		res, err = unwrapAsync(rt, res, err)
-		return callResult{res: res, err: err}
-	})
-	if err != nil {
-		return "", fmt.Errorf("plugin %s tool %s: %w", p.Name, t.Name, err)
-	}
-	if cr.err != nil {
-		return "", fmt.Errorf("plugin %s tool %s: %w", p.Name, t.Name, cr.err)
-	}
-	// Tool handlers may return an explicit result envelope. Ordinary strings,
-	// including text beginning with "Error:", are never interpreted as status.
-	if g, convErr := p.rt.ToGo(cr.res); convErr == nil {
-		if obj, ok := g.(map[string]any); ok {
-			if failed, ok := obj["isError"].(bool); ok {
-				text, ok := obj["text"].(string)
-				if !ok {
-					return "", fmt.Errorf("plugin result with isError requires text")
-				}
-				text = capObservation(text)
-				if failed {
-					return text, fmt.Errorf("plugin %s tool %s: %s", p.Name, t.Name, text)
-				}
-				return text, nil
-			}
-		}
-	}
-	return resultString(rt, cr.res)
-}
-
-// callCommand runs one command handler with the raw args string.
-func (p *Plugin) callCommand(ctx context.Context, c *Command, args string, timeout time.Duration) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.ensureReadyLocked(ctx); err != nil {
-		return "", err
-	}
-	argVal := moejs.String(args)
-	handler := c.handler
-	rt := p.rt
-	cr, err := p.runWithTimeout(ctx, timeout, func() callResult {
-		res, err := rt.CallFunction(handler, moejs.Undefined(), argVal)
-		res, err = unwrapAsync(rt, res, err)
-		return callResult{res: res, err: err}
-	})
-	if err != nil {
-		return "", fmt.Errorf("plugin %s command %s: %w", p.Name, c.Name, err)
-	}
-	if cr.err != nil {
-		return "", fmt.Errorf("plugin %s command %s: %w", p.Name, c.Name, cr.err)
-	}
-	return resultString(rt, cr.res)
-}
-
-// callHook converts the handler's result before releasing the runtime lock.
-func (p *Plugin) callHook(ctx context.Context, event, inputJSON string, timeout time.Duration) (any, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.ensureReadyLocked(ctx); err != nil {
-		return nil, err
-	}
-	rt, handler := p.rt, p.hooks[event]
-	asJSON := event == "context"
-	argVal, err := rt.ParseJSONString(inputJSON)
-	if err != nil {
-		return nil, fmt.Errorf("bad hook input JSON: %w", err)
-	}
-	cr, err := p.runWithTimeout(ctx, timeout, func() callResult {
-		res, err := rt.CallFunction(handler, moejs.Undefined(), argVal)
-		res, err = unwrapAsync(rt, res, err)
-		if err != nil {
-			return callResult{err: err}
-		}
-		value, err := rt.ToGo(res)
-		if err != nil || value == nil || !asJSON {
-			return callResult{value: value, err: err}
-		}
-		data, err := rt.AppendJSON(nil, res)
-		return callResult{value: json.RawMessage(data), err: err}
-	})
-	if err != nil {
-		return nil, err
-	}
-	return cr.value, cr.err
-}
-
-// runWithTimeout runs fn (a JS call on this runtime's goroutine) and
-// waits for it, the context, or the timeout. The caller holds p.mu.
-// A memory-limit or interrupt error resets the runtime
-// (ClearInterrupt + ResetAllocation) so the next call does not fail
-// with the stale interrupt (spike finding 1).
-func (p *Plugin) runWithTimeout(ctx context.Context, timeout time.Duration, run func() callResult) (callResult, error) {
-	done := make(chan callResult, 1)
-	go func() { done <- run() }()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case cr := <-done:
-		if cr.err != nil {
-			var ie *moejs.InterruptedError
-			if errors.Is(cr.err, moejs.ErrMemoryLimit) || errors.As(cr.err, &ie) {
-				p.rt.ClearInterrupt()
-				p.rt.ResetAllocation()
-			}
-		}
-		return cr, nil
-	case <-ctx.Done():
-		// The turn was aborted (or the harness is shutting down):
-		// stop the call the same way a timeout does, but a responsive
-		// stop is cancellation, not a wedged runtime.
-		p.interruptAndWait(ctx, done, errPluginCancelled)
-		return callResult{}, ctx.Err()
-	case <-timer.C:
-		p.interruptAndWait(ctx, done, errors.New("plugin call timed out"))
-		return callResult{}, fmt.Errorf("timed out after %s", timeout)
-	}
-}
-
-// unwrapAsync unwraps an async handler's Promise: a promise that is
-// still pending when the call returns is an error — Phase 1 has no
-// event loop, so an async handler must settle without awaiting
-// anything host-driven.
-func unwrapAsync(rt *moejs.Runtime, res moejs.Value, err error) (moejs.Value, error) {
-	if err != nil {
-		return res, err
-	}
-	if state, val, ok := moejs.PromiseResult(res); ok {
-		if state != moejs.PromiseFulfilled {
-			err = fmt.Errorf("async handler returned a %s promise; async handlers must settle without awaiting", promiseStateName(state))
-			if s, convErr := resultString(rt, val); convErr == nil && s != "" {
-				err = fmt.Errorf("async handler rejected: %s", s)
-			}
-		} else {
-			res = val
-		}
-	}
-	return res, err
-}
-
-func promiseStateName(state moejs.PromiseState) string {
-	switch state {
-	case moejs.PromisePending:
-		return "pending"
-	case moejs.PromiseFulfilled:
-		return "fulfilled"
-	case moejs.PromiseRejected:
-		return "rejected"
-	}
-	return "unknown"
-}
-
-// closeRuntime releases a runtime when the pinned build grows a Close
-// method. Today's runtime has none, so an abandoned runtime is reclaimed
-// by the garbage collector once its call returns; this still drops the
-// reference the recovery goroutine was holding.
-func closeRuntime(rt any) {
-	switch c := rt.(type) {
-	case interface{ Close() error }:
-		_ = c.Close()
-	case interface{ Close() }:
-		c.Close()
-	}
-}
-
-func (p *Plugin) leakedCount() int {
-	p.leakedMu.Lock()
-	n := p.leaked
-	p.leakedMu.Unlock()
-	return n
-}
-
-// leakedCall tracks a cancelled call that did not stop within interruptGrace.
-// If it finishes before the next call needs the runtime, that runtime is reused;
-// otherwise the next call replaces it and marks abandoned so the background
-// waiter closes it on unwind.
-type leakedCall struct {
-	rt        *moejs.Runtime
-	done      chan struct{}
-	mu        sync.Mutex
-	finished  bool
-	abandoned bool
-}
-
-func (p *Plugin) trackLeaked(wait func() *moejs.Runtime) {
-	p.leakedMu.Lock()
-	p.leaked++
-	p.leakedMu.Unlock()
-	go func() {
-		if rt := wait(); rt != nil {
-			closeRuntime(rt)
-		}
-		p.leakedMu.Lock()
-		p.leaked--
-		p.leakedMu.Unlock()
-		p.publishRestart(restartLeakedFreed)
-	}()
-}
-
-// noteLeaked tracks an abandoned call until it unwinds. The count dropping
-// below the cap is what lets the next call rebuild: nothing retries on its
-// own when the goroutine finishes, including after pluginRestartWindow has
-// elapsed. The caller holds p.mu, so the goroutine must not take it.
-func (p *Plugin) noteLeaked(rt *moejs.Runtime, done chan callResult) {
-	p.trackLeaked(func() *moejs.Runtime {
-		<-done
-		return rt
-	})
-}
-
-func (p *Plugin) noteLeakedReusable(rt *moejs.Runtime, done chan callResult) *leakedCall {
-	lc := &leakedCall{rt: rt, done: make(chan struct{})}
-	p.trackLeaked(func() *moejs.Runtime {
-		<-done
-		lc.mu.Lock()
-		lc.finished = true
-		closeRT := lc.abandoned
-		lc.mu.Unlock()
-		close(lc.done)
-		if closeRT {
-			return rt
-		}
-		return nil
-	})
-	return lc
-}
-
-func (p *Plugin) noteLeakedReload(done <-chan loadResult) {
-	p.trackLeaked(func() *moejs.Runtime {
-		res := <-done
-		if res.plugin != nil {
-			return res.plugin.rt
-		}
-		return nil
-	})
-}
-
-// interruptAndWait stops a runaway call, then waits for it to
-// actually stop. The runtime is only reused once the call has
-// returned: a limit hit or an interrupt leaves a pending interrupt
-// and spent accounting on the realm (spike finding 1), so both are
-// cleared here. If the call never stops, the runtime is wedged.
-// A responsive cancellation (the call stops inside interruptGrace)
-// is not a wedge: the runtime is cleared and reused, and the plugin
-// is not marked broken. Cancellation never sets broken even if the
-// call stops after interruptGrace: the runtime is parked in pendingStop
-// so the next call can reuse or replace it.
-func (p *Plugin) interruptAndWait(ctx context.Context, done chan callResult, cause error) {
-	oldRT := p.rt
-	oldRT.Interrupt(cause)
-	timer := time.NewTimer(interruptGrace)
-	defer timer.Stop()
-	select {
-	case <-done:
-		oldRT.ClearInterrupt()
-		oldRT.ResetAllocation()
-	case <-timer.C:
-		if errors.Is(cause, errPluginCancelled) || ctx.Err() != nil {
-			p.pendingStop = p.noteLeakedReusable(oldRT, done)
-			return
-		}
-		// Still running after the grace period: the runtime is wedged.
-		p.noteLeaked(oldRT, done)
-		if err := p.restartLocked(ctx); err != nil {
-			p.broken = true
-		}
-	}
-}
-
-// restartKind is the outcome of one rebuild attempt or one abandoned call
-// unwinding.
-type restartKind int
-
-const (
-	restartFailed restartKind = iota
-	restartInstalled
-	restartDiscarded
-	restartLeakedFreed
-)
-
-type restartObserver interface {
-	beforeLoad()
-	beforeInstall()
-	onEvent(kind restartKind)
-}
-
-func (p *Plugin) publishRestart(kind restartKind) {
-	if p.restartObserver != nil {
-		p.restartObserver.onEvent(kind)
-	}
-}
-
-// restartLocked abandons a wedged runtime and rebuilds a fresh instance.
-// Only a rebuild that installs a runtime consumes the successful-restart
-// allowance (maxPluginRestarts within pluginRestartWindow). Compile, load,
-// registration, and timeout failures do not consume that allowance, and instead
-// trigger exponential backoff in ensureReadyLocked. A cancelled attempt returns
-// without consuming it either; its goroutine is still joined and a late success
-// is discarded instead of installed after the caller has moved on.
-// The caller holds p.mu.
-func (p *Plugin) restartLocked(ctx context.Context) error {
-	if p.registry != nil && p.registry.isolated {
-		return fmt.Errorf("cannot reload an investigation plugin from the workspace")
-	}
-	// An already-cancelled caller has nothing to race against. Starting a
-	// load here would only add a goroutine that the caller cannot use.
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if p.Dir == "" {
-		return fmt.Errorf("plugin %s is unusable (no plugin directory to rebuild); restart the harness", p.Name)
-	}
-	if p.detachBusy() {
-		return fmt.Errorf("plugin %s runtime rebuild in progress; retry", p.Name)
-	}
-	if nextAt, lastErr, limited := p.restartBackoff(time.Now()); limited {
-		return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, lastErr, formatRetryWait(time.Until(nextAt)))
-	}
-	if n := p.leakedCount(); n >= maxLeakedRuntimes {
-		return fmt.Errorf("plugin %s runtime has %d wedged calls unwinding; retry", p.Name, n)
-	}
-	now := time.Now()
-	cutoff := now.Add(-pluginRestartWindow)
-	kept := p.restartTimes[:0]
-	for _, ts := range p.restartTimes {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
-		}
-	}
-	p.restartTimes = kept
-	if len(p.restartTimes) >= maxPluginRestarts {
-		wait := formatRetryWait(p.restartTimes[0].Add(pluginRestartWindow).Sub(now))
-		return fmt.Errorf("plugin %s runtime rebuild limit reached (%d/%d in %s); retry in %s", p.Name, maxPluginRestarts, maxPluginRestarts, pluginRestartWindow, wait)
-	}
-	// The load has its own deadline. It does not inherit the caller's
-	// context: a caller that is already cancelled, or that cancels while
-	// the load is in flight, still lets the load finish so a late success
-	// can be joined and discarded instead of installed. Once loadCtx expires,
-	// we wait at most reloadStopGrace so a blocking host call cannot hang a
-	// caller without a deadline or pin the detached-rebuild window forever.
-	loadCtx, cancel := context.WithTimeout(context.Background(), interruptGrace)
-	done := make(chan loadResult, 1)
-	reg, dir := p.registry, p.Dir
-	obs := p.restartObserver
-	go func() {
-		if obs != nil {
-			obs.beforeLoad()
-		}
-		done <- loadOne(loadCtx, reg, dir)
-	}()
-	var result loadResult
-	select {
-	case result = <-done:
-		cancel()
-	case <-loadCtx.Done():
-		cancel()
-		stopDeadline := time.Now().Add(reloadStopGrace)
-		grace := time.NewTimer(reloadStopGrace)
-		select {
-		case result = <-done:
-			grace.Stop()
-		case <-ctx.Done():
-			grace.Stop()
-			fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart stopped: %v\n", p.Name, ctx.Err())
-			p.setDetach()
-			go p.finishRestart(done, cancel, loadCtx, stopDeadline)
-			return ctx.Err()
-		case <-grace.C:
-			p.noteLeakedReload(done)
-			return p.recordAndFailRestart(fmt.Errorf("load timed out after %s", interruptGrace))
-		}
-	case <-ctx.Done():
-		// The caller left while this load was in flight. Join it without
-		// installing it. Cancel only once its own deadline passes, so a
-		// success that lands before then is discarded intact instead of
-		// being turned into an interrupt. Only one such load may be in
-		// flight; the caller holds p.mu, so the flag set here is the one
-		// the next attempt observes.
-		fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart stopped: %v\n", p.Name, ctx.Err())
-		p.setDetach()
-		go p.finishRestart(done, cancel, loadCtx, time.Time{})
-		return ctx.Err()
-	}
-	if result.err != nil {
-		return p.recordAndFailRestart(result.err)
-	}
-	fresh := result.plugin
-	if obs != nil {
-		obs.beforeInstall()
-	}
-	if !p.sameRegistrations(fresh) {
-		closeRuntime(fresh.rt)
-		return p.recordAndFailRestart(errors.New("registrations changed"))
-	}
-	if err := ctx.Err(); err != nil {
-		// Completed in the same instant the caller cancelled. Installing now
-		// would race the caller's view of failure, so discard it.
-		p.discardRestart(fresh)
-		return err
-	}
-	p.installRestartLocked(fresh, now)
-	p.clearRestartFailure()
-	p.publishRestart(restartInstalled)
-	return nil
-}
-
-func (p *Plugin) recordAndFailRestart(err error) error {
-	backoff := p.recordRestartFailure(time.Now(), err)
-	p.failRestart(err)
-	return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, err, formatRetryWait(backoff))
-}
-
-func (p *Plugin) failRestart(err error) {
-	p.publishRestart(restartFailed)
-	fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart failed: %v\n", p.Name, err)
-}
-
-func (p *Plugin) discardRestart(fresh *Plugin) {
-	if fresh != nil {
-		closeRuntime(fresh.rt)
-	}
-	p.publishRestart(restartDiscarded)
-	fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart discarded after cancellation\n", p.Name)
-}
-
-func (p *Plugin) detachBusy() bool {
-	p.detachMu.Lock()
-	defer p.detachMu.Unlock()
-	return p.detachInFlight
-}
-
-func (p *Plugin) setDetach() {
-	p.detachMu.Lock()
-	p.detachInFlight = true
-	p.detachMu.Unlock()
-}
-
-func (p *Plugin) clearDetach() {
-	p.detachMu.Lock()
-	p.detachInFlight = false
-	p.detachMu.Unlock()
-}
-
-func (p *Plugin) recordRestartFailure(now time.Time, err error) time.Duration {
-	p.detachMu.Lock()
-	defer p.detachMu.Unlock()
-	p.failedRestarts++
-	backoff := failedRestartBackoff(p.failedRestarts)
-	p.nextRestartAt = now.Add(backoff)
-	p.lastRestartErr = err
-	return backoff
-}
-
-func (p *Plugin) clearRestartFailure() {
-	p.detachMu.Lock()
-	p.failedRestarts = 0
-	p.nextRestartAt = time.Time{}
-	p.lastRestartErr = nil
-	p.detachMu.Unlock()
-}
-
-func (p *Plugin) restartBackoff(now time.Time) (time.Time, error, bool) {
-	p.detachMu.Lock()
-	defer p.detachMu.Unlock()
-	if p.nextRestartAt.IsZero() || !now.Before(p.nextRestartAt) {
-		return time.Time{}, nil, false
-	}
-	return p.nextRestartAt, p.lastRestartErr, true
-}
-
-func failedRestartBackoff(failures int) time.Duration {
-	if failures <= 1 {
-		return failedRestartBaseBackoff
-	}
-	d := failedRestartBaseBackoff
-	for range failures - 1 {
-		d *= 2
-		if d >= failedRestartMaxBackoff {
-			return failedRestartMaxBackoff
-		}
-	}
-	return d
-}
-
-func formatRetryWait(d time.Duration) string {
-	if d <= time.Second {
-		return time.Second.String()
-	}
-	return d.Round(time.Second).String()
-}
-
-// finishRestart joins a rebuild whose caller already returned. A result that
-// arrives before loadCtx's deadline (plus reloadStopGrace) is dropped as-is,
-// including a success, which is not installed. If the load still has not
-// returned after reloadStopGrace, it is tracked as leaked, the single-flight
-// flag is cleared, and the outcome is published.
-func (p *Plugin) finishRestart(done <-chan loadResult, cancel context.CancelFunc, loadCtx context.Context, stopDeadline time.Time) {
-	var result loadResult
-	var timedOut bool
-	select {
-	case result = <-done:
-	case <-loadCtx.Done():
-		cancel()
-		wait := reloadStopGrace
-		if !stopDeadline.IsZero() {
-			wait = max(time.Until(stopDeadline), 0)
-		}
-		grace := time.NewTimer(wait)
-		select {
-		case result = <-done:
-			grace.Stop()
-		case <-grace.C:
-			timedOut = true
-		}
-	}
-	cancel()
-	if timedOut {
-		err := fmt.Errorf("load timed out after %s", interruptGrace)
-		p.noteLeakedReload(done)
-		p.recordRestartFailure(time.Now(), err)
-		p.clearDetach()
-		p.failRestart(err)
-		return
-	}
-	if result.err != nil {
-		p.recordRestartFailure(time.Now(), result.err)
-	}
-	p.clearDetach()
-	if result.err != nil {
-		p.failRestart(result.err)
-		return
-	}
-	p.discardRestart(result.plugin)
-}
-
-func (p *Plugin) installRestartLocked(fresh *Plugin, now time.Time) {
-	p.program = fresh.program
-	p.restartTimes = append(p.restartTimes, now)
-	p.restarts++
-	p.rt = fresh.rt
-	for _, t := range p.tools {
-		t.handler = fresh.byName[t.Name].handler
-	}
-	for _, c := range p.commands {
-		c.handler = fresh.commandsByName[c.Name].handler
-	}
-	p.hooks = fresh.hooks
-	fmt.Fprintf(os.Stderr, "warning: plugin %s wedged; restarted runtime (%d/%d in %s)\n", p.Name, len(p.restartTimes), maxPluginRestarts, pluginRestartWindow)
-}
-
-func (p *Plugin) sameRegistrations(fresh *Plugin) bool {
-	if len(p.byName) != len(fresh.byName) || len(p.commandsByName) != len(fresh.commandsByName) || len(p.hooks) != len(fresh.hooks) {
-		return false
-	}
-	for _, t := range p.tools {
-		other := fresh.byName[t.Name]
-		if other == nil || t.Description != other.Description || !bytes.Equal(t.Parameters, other.Parameters) {
-			return false
-		}
-	}
-	for _, c := range p.commands {
-		other := fresh.commandsByName[c.Name]
-		if other == nil || c.Description != other.Description {
-			return false
-		}
-	}
-	for ev := range p.hooks {
-		if _, ok := fresh.hooks[ev]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func resultString(rt *moejs.Runtime, v moejs.Value) (string, error) {
-	g, err := rt.ToGo(v)
-	if err != nil {
-		return "", err
-	}
-	var s string
-	switch t := g.(type) {
-	case nil:
-		s = ""
-	case string:
-		s = t
-	default:
-		b, err := rt.AppendJSON(nil, v)
-		if err != nil {
-			return "", err
-		}
-		s = string(b)
-	}
-	return capObservation(s), nil
-}
-
-// capObservation truncates a plugin observation to the display cap
-// (the loop truncates tool results for the LLM anyway, but the full
-// text would otherwise land in the session file unbounded).
-func capObservation(s string) string {
-	if len([]rune(s)) <= MaxObservationRunes {
-		return s
-	}
-	return string([]rune(s)[:MaxObservationRunes]) + "\n[… truncated: plugin output continues, first 32 KiB shown]"
 }

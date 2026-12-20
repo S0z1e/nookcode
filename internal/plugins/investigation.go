@@ -24,6 +24,9 @@ type InvestigationHooks struct {
 
 func (r *Registry) InvestigationHooks() (InvestigationHooks, error) {
 	hooks := InvestigationHooks{Timeout: r.timeout(), Mode: "default"}
+	if r == nil {
+		return hooks, nil
+	}
 	for _, p := range r.plugins {
 		if !p.hasHook("tool_call") && !p.hasHook("tool_result") && !p.hasHook("stop") {
 			continue
