@@ -5,10 +5,38 @@ import (
 	"slices"
 
 	"nook/internal/llm"
+	"nook/internal/session"
 	"nook/internal/tools"
 )
 
-const maxFilesPerMessage = 10
+const (
+	maxFilesPerMessage   = 10
+	maxImageCacheEntries = 256
+)
+
+type imageCacheKey struct {
+	path   string
+	digest string
+}
+
+type cachedImage struct {
+	data  string
+	bytes int
+}
+
+// AttachImage loads one image file and queues it for the next turn.
+// At most MaxImagesPerMessage wait for a turn.
+func (a *App) AttachImage(path string) (llm.Image, error) {
+	if len(a.PendingImages) >= tools.MaxImagesPerMessage {
+		return llm.Image{}, fmt.Errorf("at most %d images per message", tools.MaxImagesPerMessage)
+	}
+	img, err := a.Cfg.Exec.LoadImage(path)
+	if err != nil {
+		return llm.Image{}, err
+	}
+	a.PendingImages = append(a.PendingImages, img)
+	return img, nil
+}
 
 // AttachFile queues a snapshot of a text file for the next task.
 func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
@@ -39,6 +67,90 @@ func (a *App) checkAttachmentContext(task llm.Message) error {
 		return fmt.Errorf("text attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
 	}
 	return nil
+}
+
+func (a *App) clearImageCache() {
+	if a == nil {
+		return
+	}
+	a.imageCache = nil
+}
+
+// hydrateImages restores immutable image blobs, reusing cached (Path, Digest)
+// entries so unchanged images are never re-read from disk across turns.
+func (a *App) hydrateImages(msgs []llm.Message) {
+	if len(msgs) == 0 {
+		return
+	}
+	needsDisk := false
+	for i := range msgs {
+		for j := range msgs[i].Images {
+			img := &msgs[i].Images[j]
+			if img.Data != "" {
+				if a != nil && img.Digest != "" {
+					a.cacheImage(img.Path, img.Digest, img.Data, img.Bytes)
+				}
+				continue
+			}
+			if a != nil && img.Digest != "" {
+				if c, ok := a.imageCache[imageCacheKey{path: img.Path, digest: img.Digest}]; ok {
+					img.Data = c.data
+					img.Bytes = c.bytes
+					img.Unavailable = ""
+					continue
+				}
+			}
+			needsDisk = true
+		}
+	}
+	if !needsDisk {
+		return
+	}
+	session.HydrateImages(msgs)
+	if a == nil {
+		return
+	}
+	for i := range msgs {
+		for j := range msgs[i].Images {
+			img := &msgs[i].Images[j]
+			if img.Data != "" && img.Digest != "" {
+				a.cacheImage(img.Path, img.Digest, img.Data, img.Bytes)
+			}
+		}
+	}
+}
+
+func (a *App) cacheImage(path, digest, data string, size int) {
+	if a.imageCache == nil {
+		a.imageCache = make(map[imageCacheKey]cachedImage)
+	}
+	key := imageCacheKey{path: path, digest: digest}
+	if _, exists := a.imageCache[key]; exists {
+		return
+	}
+	if len(a.imageCache) >= maxImageCacheEntries {
+		clear(a.imageCache)
+	}
+	a.imageCache[key] = cachedImage{data: data, bytes: size}
+}
+
+func (r *Runner) handleImage(arg string) {
+	if arg == "" {
+		if len(r.App.PendingImages) == 0 {
+			r.Print("No images attached. Usage: /image <path> (png, jpg, gif, webp).")
+			return
+		}
+		for _, img := range r.App.PendingImages {
+			r.Print("Attached: %s", img.Describe())
+		}
+		return
+	}
+	img, err := r.App.AttachImage(arg)
+	if err != nil {
+		r.Print("[error] %v", err)
+		return
+	}
+	r.Print("Attached %s — will be sent with your next message.", img.Describe())
 }
 
 func (r *Runner) handleAttach(arg string) {
