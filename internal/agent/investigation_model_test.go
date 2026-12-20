@@ -89,7 +89,7 @@ func globalConfig(active, other string) string {
 }
 
 type scriptedRequest struct {
-	ctx                    context.Context
+	ctx                     context.Context
 	path, body, model, auth string
 }
 

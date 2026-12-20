@@ -591,14 +591,14 @@ func TestPropertyMergeUnboundedInPlaceErrorAtomicity(t *testing.T) {
 	baseTime := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
 
 	seed := State{
-		Version:      Version,
-		ActiveTask:   &active,
-		Constraints:  []Text{active, {Source: "con:1", Content: "constraint one"}},
-		Decisions:    []Text{{Source: "dec:1", Content: "decision one"}},
-		Failures:     []Failure{{Fingerprint: "fp:1", Source: "fsrc:1", Tool: "bash", Output: ex, Seq: 1}},
-		Pending:      []PendingCall{{ID: "call:1", Tool: "read", ArgumentsSHA256: shaA}},
-		Jobs:         []Job{{ID: "job:1", Started: baseTime, Command: "make", Status: Running}},
-		Artifacts:    []Artifact{{Kind: "workspace_path", Path: "a.go", Source: "art:1"}},
+		Version:     Version,
+		ActiveTask:  &active,
+		Constraints: []Text{active, {Source: "con:1", Content: "constraint one"}},
+		Decisions:   []Text{{Source: "dec:1", Content: "decision one"}},
+		Failures:    []Failure{{Fingerprint: "fp:1", Source: "fsrc:1", Tool: "bash", Output: ex, Seq: 1}},
+		Pending:     []PendingCall{{ID: "call:1", Tool: "read", ArgumentsSHA256: shaA}},
+		Jobs:        []Job{{ID: "job:1", Started: baseTime, Command: "make", Status: Running}},
+		Artifacts:   []Artifact{{Kind: "workspace_path", Path: "a.go", Source: "art:1"}},
 	}
 
 	conflictCases := []struct {

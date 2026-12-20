@@ -19,21 +19,21 @@ import (
 
 // taskRun holds the mutable per-turn state for one (*Config).runTask execution.
 type taskRun struct {
-	c              *Config
-	ctx            context.Context
-	reviewIntent   approvalIntent
-	guidance       *guidanceTurn
-	msgs           []llm.Message
-	viewCache      promptViewCache
-	eagerSchemas   map[string]json.RawMessage
+	c               *Config
+	ctx             context.Context
+	reviewIntent    approvalIntent
+	guidance        *guidanceTurn
+	msgs            []llm.Message
+	viewCache       promptViewCache
+	eagerSchemas    map[string]json.RawMessage
 	deferredSchemas map[string]json.RawMessage
-	eagerCount     int
-	deferredCount  int
-	pending        []pendingJob
-	total          llm.Usage
-	lastText       string
-	stopBlocks     int
-	warnOnDoomLoop bool
+	eagerCount      int
+	deferredCount   int
+	pending         []pendingJob
+	total           llm.Usage
+	lastText        string
+	stopBlocks      int
+	warnOnDoomLoop  bool
 }
 
 type toolCallAction int

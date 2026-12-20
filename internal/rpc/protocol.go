@@ -220,23 +220,68 @@ type Event struct {
 
 // Typed RPC response payloads.
 type (
-	okResponse          struct{ OK bool `json:"ok"` }
-	modeResponse        struct{ Mode string `json:"mode"` }
-	abortResponse       struct{ Aborted bool `json:"aborted"` }
-	clearQueueResponse  struct{ Cleared int `json:"cleared"` }
-	subtasksResponse    struct{ Subtasks any `json:"subtasks"` }
-	cancelSubResponse   struct{ Cancelled bool `json:"cancelled"` }
-	pruneResponse       struct{ DeletedBlobs int `json:"deleted_blobs"`; ReclaimedBytes int64 `json:"reclaimed_bytes"` }
-	undoResponse        struct{ Restored []string `json:"restored"` }
-	sessionIDResponse   struct{ Session string `json:"session"` }
-	skillLoadedResponse struct{ Loaded bool `json:"loaded"`; Bytes int `json:"bytes"` }
-	setModelResponse    struct{ Provider string `json:"provider"`; Model string `json:"model"`; API string `json:"api"` }
-	renameResponse      struct{ Renamed bool `json:"renamed"`; From string `json:"from"`; To string `json:"to"` }
-	resumeResponse      struct{ Session string `json:"session"`; Messages int `json:"messages"`; ResumedMessage string `json:"resumed_message"` }
-	deleteResponse      struct{ Deleted bool `json:"deleted"`; Session string `json:"session"` }
-	toolModeResponse    struct{ ToolMode string `json:"tool_mode"` }
-	exportResponse      struct{ Exported bool `json:"exported"`; Path string `json:"path"` }
-	commandResponse     struct{ OK bool `json:"ok"`; Output string `json:"output"` }
+	okResponse struct {
+		OK bool `json:"ok"`
+	}
+	modeResponse struct {
+		Mode string `json:"mode"`
+	}
+	abortResponse struct {
+		Aborted bool `json:"aborted"`
+	}
+	clearQueueResponse struct {
+		Cleared int `json:"cleared"`
+	}
+	subtasksResponse struct {
+		Subtasks any `json:"subtasks"`
+	}
+	cancelSubResponse struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	pruneResponse struct {
+		DeletedBlobs   int   `json:"deleted_blobs"`
+		ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	}
+	undoResponse struct {
+		Restored []string `json:"restored"`
+	}
+	sessionIDResponse struct {
+		Session string `json:"session"`
+	}
+	skillLoadedResponse struct {
+		Loaded bool `json:"loaded"`
+		Bytes  int  `json:"bytes"`
+	}
+	setModelResponse struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		API      string `json:"api"`
+	}
+	renameResponse struct {
+		Renamed bool   `json:"renamed"`
+		From    string `json:"from"`
+		To      string `json:"to"`
+	}
+	resumeResponse struct {
+		Session        string `json:"session"`
+		Messages       int    `json:"messages"`
+		ResumedMessage string `json:"resumed_message"`
+	}
+	deleteResponse struct {
+		Deleted bool   `json:"deleted"`
+		Session string `json:"session"`
+	}
+	toolModeResponse struct {
+		ToolMode string `json:"tool_mode"`
+	}
+	exportResponse struct {
+		Exported bool   `json:"exported"`
+		Path     string `json:"path"`
+	}
+	commandResponse struct {
+		OK     bool   `json:"ok"`
+		Output string `json:"output"`
+	}
 )
 
 type promptAcceptResponse struct {

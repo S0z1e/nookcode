@@ -68,8 +68,8 @@ func TestPropertyConfigMergeAndMaxStepsInvariants(t *testing.T) {
 	}
 }
 
-func intPtr(v int) *int          { return &v }
-func boolPtr(v bool) *bool       { return &v }
+func intPtr(v int) *int           { return &v }
+func boolPtr(v bool) *bool        { return &v }
 func floatPtr(v float64) *float64 { return &v }
 
 func makePopulatedFile(rng *rand.Rand, tag string) *File {

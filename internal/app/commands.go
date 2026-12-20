@@ -26,24 +26,24 @@ const (
 // SlashCommandSpec declares one built-in slash command (single source of truth for
 // help text generation, REPL dispatch, and RPC prompt->command routing).
 type SlashCommandSpec struct {
-	Name        string           // primary command including "/", e.g. "/model"
-	Aliases     []string         // e.g. ["/exit"] for "/quit", ["/todos"] for "/todo"
-	Usage       string           // help column, e.g. "/model [prov/model]"
-	Description string           // help description
-	Subcommands []string         // e.g. ["search"] for "/sessions", ["stop", "kill"] for "/jobs"
-	TakesArg    bool             // true if an argument (optional or required) is accepted
-	RPCType     string           // default RPC request type when parsed (may vary by arg presence)
+	Name        string   // primary command including "/", e.g. "/model"
+	Aliases     []string // e.g. ["/exit"] for "/quit", ["/todos"] for "/todo"
+	Usage       string   // help column, e.g. "/model [prov/model]"
+	Description string   // help description
+	Subcommands []string // e.g. ["search"] for "/sessions", ["stop", "kill"] for "/jobs"
+	TakesArg    bool     // true if an argument (optional or required) is accepted
+	RPCType     string   // default RPC request type when parsed (may vary by arg presence)
 	Kind        SlashCommandKind
 }
 
 // SlashCommand is the parsed representation of a built-in slash command line.
 type SlashCommand struct {
-	Name       string           // canonical primary command name, e.g. "/model", "/sessions", "/skill"
-	Subcommand string           // e.g. "search", "stop" (normalized from "kill"), or ""
-	Arg        string           // trimmed argument (or skill name for /skill:<name>)
-	RPCType    string           // canonical RPC request type
+	Name       string // canonical primary command name, e.g. "/model", "/sessions", "/skill"
+	Subcommand string // e.g. "search", "stop" (normalized from "kill"), or ""
+	Arg        string // trimmed argument (or skill name for /skill:<name>)
+	RPCType    string // canonical RPC request type
 	Kind       SlashCommandKind
-	UsageErr   string           // non-empty if the command matched syntactically but is missing/has invalid arg
+	UsageErr   string // non-empty if the command matched syntactically but is missing/has invalid arg
 }
 
 var builtinSlashCommands = []SlashCommandSpec{
