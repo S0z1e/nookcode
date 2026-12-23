@@ -354,6 +354,10 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		`{"providers": {"x": {"api": "soap"}}}`,
 		`{"mode": "yolo"}`,
 		`{"bashTimeoutSeconds": 0}`,
+		`{"bashOutputInlineMaxBytes": 512}`,
+		`{"bashOutputInlineMaxBytes": 70000}`,
+		`{"bashOutputHeadLines": 0}`,
+		`{"bashOutputTailLines": 250}`,
 		`{"bgThresholdSeconds": -1}`,
 		`{"backgroundMaxLifetimeSeconds": -1}`,
 		`{"tuiTheme": "neon"}`,
@@ -408,14 +412,25 @@ func TestMergeProjectOverGlobal(t *testing.T) {
 		Mode: "suggest",
 	}
 	ten := 10
+	maxOut := 4096
+	headLines := 5
+	tailLines := 25
 	project := &File{
-		DefaultProvider:    "discovery",
-		BgThresholdSeconds: &ten,
+		DefaultProvider:          "discovery",
+		BgThresholdSeconds:       &ten,
+		BashOutputInlineMaxBytes: &maxOut,
+		BashOutputHeadLines:      &headLines,
+		BashOutputTailLines:      &tailLines,
 		Providers: map[string]Provider{
 			"discovery": {Model: "Agents-A1-turbo", InvestigationModel: "reader"},
 		},
 	}
 	Merge(global, project)
+	if global.BashOutputInlineMaxBytes == nil || *global.BashOutputInlineMaxBytes != 4096 ||
+		global.BashOutputHeadLines == nil || *global.BashOutputHeadLines != 5 ||
+		global.BashOutputTailLines == nil || *global.BashOutputTailLines != 25 {
+		t.Fatalf("bash output fields not merged: max=%v head=%v tail=%v", global.BashOutputInlineMaxBytes, global.BashOutputHeadLines, global.BashOutputTailLines)
+	}
 	if global.DefaultProvider != "discovery" {
 		t.Fatalf("defaultProvider = %q", global.DefaultProvider)
 	}

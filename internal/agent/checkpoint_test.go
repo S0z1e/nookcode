@@ -562,3 +562,78 @@ func TestPruneCheckpointPreservesProtectedOutputsAndRequiresChange(t *testing.T)
 		t.Fatal("pruneCheckpoint returned true when neither receipts nor tool outputs changed")
 	}
 }
+
+func TestPruneCheckpointPreservesOutputFilePointer(t *testing.T) {
+	cfg := &Config{ContextLimit: 20000}
+	outFile := "/tmp/session/bash-output/bash-123.log"
+	msgs := []llm.Message{
+		{Role: "user", Kind: "task", Content: "check logs"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "b1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"go test ./..."}`}}}},
+		{Role: "tool", ToolCallID: "b1", Content: strings.Repeat("x", 32000), Observation: &llm.ToolObservation{Tool: "bash", OutputFile: outFile}},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "b2", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"echo ok"}`}}}},
+		{Role: "tool", ToolCallID: "b2", Content: "ok", Observation: &llm.ToolObservation{Tool: "bash", OutputFile: outFile}},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "last", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "last", Content: strings.Repeat("y", 12000)},
+	}
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, ok := cfg.pruneCheckpoint(msgs, cfg.Tools)
+	if !ok {
+		t.Fatal("expected pruneCheckpoint to succeed")
+	}
+	if !strings.Contains(out[2].Content, outFile) || !strings.Contains(out[2].Content, "bash") {
+		t.Fatalf("pruned bash placeholder lost output pointer: %q", out[2].Content)
+	}
+	if out[4].Content != "ok" {
+		t.Fatalf("short message should never grow to placeholder: %q", out[4].Content)
+	}
+	// Pathological >320B path falls back to the plain placeholder.
+	longMsg := llm.Message{Role: "tool", Observation: &llm.ToolObservation{Tool: "bash", OutputFile: "/" + strings.Repeat("a", 400)}}
+	if got := prunedToolPlaceholder(longMsg, false); got != prunedToolResultPlaceholder {
+		t.Fatalf("long OutputFile fallback = %q, want %q", got, prunedToolResultPlaceholder)
+	}
+}
+
+func TestPruneCheckpointPrunesResolvedFailuresOnly(t *testing.T) {
+	cfg := &Config{ContextLimit: 35000}
+	fpResolved := factDigest("bash:test-a")
+	fpUnresolved := factDigest("bash:test-b")
+	fpRelapsed := factDigest("bash:test-c")
+	msgs := []llm.Message{
+		{Role: "user", Kind: "task", Content: "fix tests"},
+		// Resolved failure (later succeeded at index 4).
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "f1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"test-a"}`}}}},
+		{Role: "tool", ToolCallID: "f1", ToolError: true, Content: strings.Repeat("A", 32000), Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fpResolved, OutputFile: "/s/bash-a.log"}},
+		// Success resolving test-a.
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "s1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"test-a"}`}}}},
+		{Role: "tool", ToolCallID: "s1", Content: "PASS", Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fpResolved}},
+		// Unresolved failure.
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "f2", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"test-b"}`}}}},
+		{Role: "tool", ToolCallID: "f2", ToolError: true, Content: strings.Repeat("B", 30000), Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fpUnresolved, OutputFile: "/s/bash-b.log"}},
+		// Earlier success followed by a later failure of test-c (must NOT prune the later failure).
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "s3", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"test-c"}`}}}},
+		{Role: "tool", ToolCallID: "s3", Content: "PASS", Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fpRelapsed}},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "f3", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"test-c"}`}}}},
+		{Role: "tool", ToolCallID: "f3", ToolError: true, Content: strings.Repeat("C", 12000), Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fpRelapsed, OutputFile: "/s/bash-c.log"}},
+		// Newest batch.
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "last", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "last", Content: "ok"},
+	}
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, ok := cfg.pruneCheckpoint(msgs, cfg.Tools)
+	if !ok {
+		t.Fatal("expected Pass 2 to prune resolved failure and avoid summary compaction")
+	}
+	if !strings.Contains(out[2].Content, "later resolved") || !strings.Contains(out[2].Content, "/s/bash-a.log") {
+		t.Fatalf("resolved failure was not pruned with pointer: %q", out[2].Content)
+	}
+	if out[6].Content != msgs[6].Content {
+		t.Fatalf("unresolved failure must remain intact, got %q", out[6].Content)
+	}
+	if out[10].Content != msgs[10].Content {
+		t.Fatalf("relapsed failure after earlier success must remain intact, got %q", out[10].Content)
+	}
+}

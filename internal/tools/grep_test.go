@@ -199,3 +199,53 @@ func TestParseGrepFallbackLine(t *testing.T) {
 		t.Fatalf("context parse = (%q, %d, %q, %v, %v)", path, lineNo, text, isCtx, ok)
 	}
 }
+
+func TestGrepOutputDirExceptionIsNarrow(t *testing.T) {
+	root := t.TempDir()
+	outDir := t.TempDir()
+	e := &Executor{Root: root, OutputDir: outDir}
+	logPath := filepath.Join(outDir, "bash-abc.log")
+	longMatch := "FAIL " + strings.Repeat("x", maxOutputFileGrepLineBytes+500)
+	if err := os.WriteFile(logPath, []byte("ok line\n"+longMatch+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Public Grep (uses rg when installed, fallback otherwise) reads the single log file
+	// with a clean absolute path and truncates huge single-line hits.
+	out, count, err := e.Grep(context.Background(), GrepArgs{Pattern: "FAIL", Path: logPath})
+	if err != nil {
+		t.Fatalf("grep on output log failed: %v", err)
+	}
+	if count != 1 || !strings.Contains(out, logPath+":2:") || strings.Contains(out, "..") || !strings.Contains(out, "… [line truncated]") {
+		t.Fatalf("unexpected output log grep result: count=%d out=%q", count, out)
+	}
+	// Verify fallback path directly too.
+	if _, err := exec.LookPath("grep"); err == nil {
+		res, ferr := e.grepFallbackMode(context.Background(), logPath, GrepArgs{Pattern: "FAIL", Path: logPath}, 10, 0, true)
+		if ferr != nil || res.Count != 1 || !strings.Contains(res.Text, logPath+":2:") || !strings.Contains(res.Text, "… [line truncated]") {
+			t.Fatalf("fallback output log grep failed: res=%+v err=%v", res, ferr)
+		}
+	}
+	// Directory under OutputDir is refused.
+	if _, _, err := e.Grep(context.Background(), GrepArgs{Pattern: "FAIL", Path: outDir}); err == nil {
+		t.Fatal("grep on OutputDir directory should fail")
+	}
+	// Relative path must not resolve into OutputDir.
+	if _, _, err := e.Grep(context.Background(), GrepArgs{Pattern: "FAIL", Path: "bash-abc.log"}); err == nil {
+		t.Fatal("relative path must not resolve into OutputDir")
+	}
+	// Outside both Root and OutputDir fails.
+	outside := filepath.Join(t.TempDir(), "secret.log")
+	if err := os.WriteFile(outside, []byte("FAIL secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Grep(context.Background(), GrepArgs{Pattern: "FAIL", Path: outside}); err == nil {
+		t.Fatal("grep outside Root and OutputDir should fail")
+	}
+	// Symlink inside OutputDir pointing outside must be refused.
+	linkPath := filepath.Join(outDir, "escape.log")
+	if err := os.Symlink(outside, linkPath); err == nil {
+		if _, _, err := e.Grep(context.Background(), GrepArgs{Pattern: "FAIL", Path: linkPath}); err == nil {
+			t.Fatal("symlink escaping OutputDir should fail")
+		}
+	}
+}

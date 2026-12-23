@@ -128,10 +128,10 @@ func TestBashOutputSinkLineAccounting(t *testing.T) {
 	if capped {
 		t.Fatal("capped should be false for a small file")
 	}
-	if len(head) != 30 || head[0] != "line 1" || head[29] != "line 30" {
+	if len(head) != BashOutputHeadLines || head[0] != "line 1" || head[BashOutputHeadLines-1] != fmt.Sprintf("line %d", BashOutputHeadLines) {
 		t.Fatalf("head = %v", head)
 	}
-	if len(tail) != 30 || tail[0] != "line 72" || tail[29] != "partial" {
+	if len(tail) != BashOutputTailLines || tail[0] != fmt.Sprintf("line %d", 101-BashOutputTailLines+1) || tail[BashOutputTailLines-1] != "partial" {
 		t.Fatalf("tail = %v", tail)
 	}
 }
@@ -323,8 +323,8 @@ func TestBashOutputSinkBoundsUnterminatedLine(t *testing.T) {
 		if _, err := sink.Write(chunk); err != nil {
 			t.Fatal(err)
 		}
-		if len(sink.pending) > bashOutputMaxLineChars+4 {
-			t.Fatalf("pending line retained %d bytes", len(sink.pending))
+		if len(sink.pending) > bashOutputPendingMaxBytes {
+			t.Fatalf("pending line retained %d bytes (limit %d)", len(sink.pending), bashOutputPendingMaxBytes)
 		}
 	}
 	_, _ = sink.Write([]byte("\nlast\n"))
@@ -353,5 +353,140 @@ func TestBashOutputSinkCapsLineAcrossUTF8Chunks(t *testing.T) {
 	}
 	if !utf8.ValidString(head[0]) || !strings.HasSuffix(head[0], "… [line truncated]") || head[1] != "next" {
 		t.Fatalf("invalid or misplaced line cap: head lengths %d/%d", len(head[0]), len(head[1]))
+	}
+}
+
+func TestBashOutputSinkScrubsANSIAndCarriageReturns(t *testing.T) {
+	sink := newBashOutputSink()
+	// Split ANSI CSI and OSC sequences across chunk boundaries.
+	chunks := []string{
+		"\x1b", "[31mERR", "\x1b[0m plain\n",
+		"\x1b]8;;https://example.com\x07link\x1b]8;;\x07\n",
+		"dl 10%\rdl 50%\rdl 100%\r\n",
+		"trailing\r\n",
+		"\r\r\n",
+	}
+	for _, c := range chunks {
+		if _, err := sink.Write([]byte(c)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = sink.Close()
+	lines, _, _, head, _ := sink.snapshot()
+	if lines != 5 {
+		t.Fatalf("lines = %d, want 5", lines)
+	}
+	want := []string{"ERR plain", "link", "dl 100%", "trailing", ""}
+	for i := range want {
+		if head[i] != want[i] {
+			t.Fatalf("head[%d] = %q, want %q", i, head[i], want[i])
+		}
+	}
+
+	// Huge progress-bar line with embedded \r retains the final frame.
+	barSink := newBashOutputSink()
+	for i := range 2000 {
+		fmt.Fprintf(barSink, "progress %04d/2000 [====]\r", i+1)
+	}
+	_, _ = barSink.Write([]byte("progress 2000/2000 [DONE]\n"))
+	_ = barSink.Close()
+	_, _, _, barHead, _ := barSink.snapshot()
+	if len(barHead) != 1 || barHead[0] != "progress 2000/2000 [DONE]" {
+		t.Fatalf("barHead = %v, want final progress frame", barHead)
+	}
+}
+
+func TestFormatBashOutputCollapsesRepeatedLines(t *testing.T) {
+	head := []string{"start", "dup", "dup", "keep", "wait", "wait", "wait", "wait", "end"}
+	got := FormatBashOutput(len(head), 64, false, head, head, "/p.log", "/work")
+	if strings.Count(got, "dup\n") != 2 {
+		t.Fatalf("run of 2 should stay intact:\n%s", got)
+	}
+	if !strings.Contains(got, "wait\n... [previous line repeated 3 times] ...\nend") {
+		t.Fatalf("run of 4 should collapse:\n%s", got)
+	}
+}
+
+func TestFormatBashOutputTailPriorityAndAccurateMarker(t *testing.T) {
+	head := make([]string, 10)
+	for i := range head {
+		head[i] = fmt.Sprintf("H%d:%s", i+1, strings.Repeat("h", 400))
+	}
+	tail := make([]string, 20)
+	for i := range tail {
+		tail[i] = fmt.Sprintf("T%d:tail-line", i+1)
+	}
+	opts := BashOutputOptions{MaxChars: 2048, HeadLines: 10, TailLines: 20}
+	got := FormatBashOutputWithOptions(500, 50000, false, head, tail, nil, false, opts, "/p.log", "/work")
+	if len(got) > opts.MaxChars+64 {
+		t.Fatalf("inline output = %d bytes, want <= %d", len(got), opts.MaxChars)
+	}
+	if !strings.Contains(got, "T20:tail-line") || !strings.Contains(got, "T10:tail-line") {
+		t.Fatalf("tail lines should be prioritized over wide head:\n%s", got)
+	}
+	if strings.Contains(got, "showing first 10 and last 20") {
+		t.Fatalf("marker should report actual shown line counts:\n%s", got)
+	}
+	if !strings.Contains(got, "showing first 1 and last 20 of 500 lines") &&
+		!strings.Contains(got, "showing first 0 and last 20 of 500 lines") &&
+		!strings.Contains(got, "of 500 lines] ...") {
+		t.Fatalf("marker missing accurate format:\n%s", got)
+	}
+}
+
+func TestFormatBashOutputErrorExcerpts(t *testing.T) {
+	sink := newBashOutputSink()
+	var buf strings.Builder
+	for i := 1; i <= 100; i++ {
+		switch i {
+		case 42:
+			buf.WriteString("FAIL TestMiddleBoom (0.01s)\n")
+		case 55:
+			buf.WriteString("Error: connection refused at db.go:12\n")
+		default:
+			fmt.Fprintf(&buf, "info log line %d payload ok\n", i)
+		}
+	}
+	// Feed in chunks that split across the 1024-byte fast-path threshold.
+	raw := buf.String()
+	for i := 0; i < len(raw); i += 1500 {
+		end := min(i+1500, len(raw))
+		_, _ = sink.Write([]byte(raw[i:end]))
+	}
+	_ = sink.Close()
+	lines, bytesCount, capped, head, tail, anchors := sink.snapshotWithAnchors()
+	opts := defaultBashOutputOptions()
+
+	okOut := FormatBashOutputWithOptions(lines, bytesCount, capped, head, tail, anchors, false, opts, "/p.log", "/work")
+	if strings.Contains(okOut, "error excerpts") {
+		t.Fatalf("successful output must not include error excerpts:\n%s", okOut)
+	}
+	failOut := FormatBashOutputWithOptions(lines, bytesCount, capped, head, tail, anchors, true, opts, "/p.log", "/work")
+	if !strings.Contains(failOut, "error excerpts") ||
+		!strings.Contains(failOut, "L42: FAIL TestMiddleBoom") ||
+		!strings.Contains(failOut, "L55: Error: connection refused") {
+		t.Fatalf("failed truncated output missing middle error excerpts:\n%s", failOut)
+	}
+}
+
+func TestBashOutputCustomOptions(t *testing.T) {
+	root := t.TempDir()
+	outDir := t.TempDir()
+	e := &Executor{
+		Root:                     root,
+		OutputDir:                outDir,
+		BashOutputInlineMaxBytes: 1024,
+		BashOutputHeadLines:      3,
+		BashOutputTailLines:      5,
+	}
+	out, err := e.Bash(context.Background(), BashArgs{Command: "seq 1 50"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "showing first 3 and last 5 of 50 lines") {
+		t.Fatalf("custom head/tail not applied:\n%s", out)
+	}
+	if len(out) > 1024 {
+		t.Fatalf("custom max bytes not applied: len=%d", len(out))
 	}
 }

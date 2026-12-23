@@ -647,7 +647,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 		}
 	}
 
-	summary := newBashOutputSink()
+	summary := newBashOutputSinkWithOptions(e.bashOutputConfig())
 	capture := &bashOutputCapture{
 		file:    output.file,
 		summary: summary,
@@ -736,6 +736,7 @@ func (e *Executor) waitStartedBashCmd(ctx context.Context, proc *startedBashProc
 		capBytes  int64
 		prevValue BashOutputPreview
 	)
+	opts := e.bashOutputConfig()
 	if output.legacy {
 		data, _ := readFileHead(output.path, MaxOutBytes)
 		s = truncate(string(data), MaxOutBytes)
@@ -745,10 +746,11 @@ func (e *Executor) waitStartedBashCmd(ctx context.Context, proc *startedBashProc
 			s += closureNotice
 		}
 	} else {
-		lines, bytes, fileCapped, head, tail := proc.capture.summary.snapshot()
+		lines, bytes, fileCapped, head, tail, anchors := proc.capture.summary.snapshotWithAnchors()
 		capBytes = bytes
+		failed := runErr != nil || processContextErr != nil || exitCode != 0
 		prevValue = bashPreview(head, tail, lines <= len(head))
-		s = FormatBashOutput(lines, bytes, fileCapped || proc.capture.capped, head, tail, output.path, dir)
+		s = FormatBashOutputWithOptions(lines, bytes, fileCapped || proc.capture.capped, head, tail, anchors, failed, opts, output.path, dir)
 		if captureClosed {
 			s += closureNotice + "\n[Use background:true with a foreground server command for a long-lived service.]"
 		}

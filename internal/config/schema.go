@@ -172,6 +172,9 @@ type File struct {
 	MaxSteps                     *int                 `json:"maxSteps"`
 	MaxFailedFixAttempts         *int                 `json:"maxFailedFixAttempts"`
 	BashTimeoutSeconds           *int                 `json:"bashTimeoutSeconds"`
+	BashOutputInlineMaxBytes     *int                 `json:"bashOutputInlineMaxBytes,omitempty"`
+	BashOutputHeadLines          *int                 `json:"bashOutputHeadLines,omitempty"`
+	BashOutputTailLines          *int                 `json:"bashOutputTailLines,omitempty"`
 	ApprovalTimeoutSeconds       *int                 `json:"approvalTimeoutSeconds"`
 	BashEnv                      []string             `json:"bashEnv"`
 	Verification                 *verification.Policy `json:"verification"`
