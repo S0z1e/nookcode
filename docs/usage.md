@@ -409,11 +409,17 @@
   failure coverage) are preserved; if they—or preserved constraints in summary
   input—still exceed the byte, entry, or context limits, compaction fails
   without replacing history.
-- Context checkpoints: normal requests use one fixed 32 KiB cap per tool
-  result and never prune by age. At the compaction boundary, the harness first
-  tries replacing older successful tool outputs with a fixed placeholder, keeping
-  failed observations and the latest tool batch. It commits that view only if it brings estimated/projected
-  input below 60% of the trigger budget; otherwise it generates a summary.
+- Context checkpoints: normal requests use one fixed cap per tool
+  result (`8 KiB` by default for `bash` via `bashOutputInlineMaxBytes`,
+  `32 KiB` for other tools) and never prune by age. At the compaction
+  boundary, the harness first tries replacing older successful tool
+  outputs with a compact placeholder (preserving the tool name and
+  `bash-output` log path when available), keeping failed observations
+  and the latest tool batch. If that is still not enough, it also
+  prunes older failed tool outputs that were later resolved by a
+  confirmed success for the same invocation. It commits that view only
+  if it brings estimated/projected input below 60% of the trigger
+  budget; otherwise it generates a summary.
   Both paths archive the full transcript and persist the replacement atomically,
   so resume retains the checkpoint. This trades larger input between checkpoints
   for fewer prefix rewrites; it does not guarantee lower token cost or cache hits.
@@ -520,9 +526,14 @@
   tool error. Every bash result header names the directory the call
   ran in (`cwd: ...`), so a wrong-directory run is visible at once.
   Every bash call writes its full stdout+stderr to a per-call file under
-  the session's `bash-output/` directory; the result shows only the
-  first and last 30 lines plus the path. Read the file to see the
-  middle, or the partial output of a job that is still running. A
+  the session's `bash-output/` directory; by default the inline result
+  is scrubbed of ANSI escapes and `\r` progress updates, collapses runs
+  of 3+ identical lines, caps at 8 KiB (`bashOutputInlineMaxBytes`), and
+  shows only the first 10 and last 30 lines (`bashOutputHeadLines` /
+  `bashOutputTailLines`) plus optional error excerpts on failed
+  truncated runs and the file path. Use `read` or single-file `grep` on
+  the log file to see the middle, or the partial output of a job that is
+  still running. A
   job that never finishes never blocks the turn from ending: after
   a 30s drain the turn ends with the job still running, the turn
   message gives the output file path so you can read its partial

@@ -162,7 +162,10 @@ the `providers` map. The `mode` field accepts `ask-for-approval`,
 [`maxSteps`](#per-turn-step-limit) (per-turn agent step limit),
 [`maxFailedFixAttempts`](#failed-fix-attempt-limit) (consecutive failed
 tool attempts before the turn is blocked; default 3),
-`bashTimeoutSeconds`, `approvalTimeoutSeconds` (RPC dialogs only:
+`bashTimeoutSeconds`,
+[`bashOutputInlineMaxBytes` / `bashOutputHeadLines` / `bashOutputTailLines`](#bash-output-limits)
+(inline `bash` result cap and head/tail line counts; defaults `8192` / `10` / `30`),
+`approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by
 `turnBudget.maxDurationSeconds`, so an unbounded wait requires
@@ -225,6 +228,39 @@ invocation. Once the count reaches the limit, the turn is blocked
 (after one grace call). The default is 3 and the value must be at
 least 1. In Go, a zero `agent.Config.MaxFailedFixAttempts` selects the
 default.
+
+## Bash output limits
+
+Control how much `bash` output is returned inline to the model (the
+full raw stdout+stderr is always saved to the session's `bash-output/`
+log file):
+
+```json
+{
+  "bashOutputInlineMaxBytes": 8192,
+  "bashOutputHeadLines": 10,
+  "bashOutputTailLines": 30
+}
+```
+
+- **`bashOutputInlineMaxBytes`** (default `8192`, range `1024`–`65536`):
+  bounds the inline `bash` result (header, head/tail lines, and optional
+  error excerpts). It does not change the 64 MiB per-file on-disk
+  capture limit, the 32 KiB stopped-job reconciliation preview, or the
+  32 KiB RPC `tool_end` display cap.
+- **`bashOutputHeadLines`** (default `10`, range `1`–`100`): leading
+  lines retained in a truncated inline `bash` result.
+- **`bashOutputTailLines`** (default `30`, range `1`–`200`): trailing
+  lines retained in a truncated inline `bash` result.
+
+Inline previews strip ANSI escape sequences, collapse `\r` progress
+updates and runs of 3+ identical lines, prioritize tail lines when
+space is tight, and include middle error excerpts when a truncated
+command fails. Saved `bash-output/*.log` files can be inspected with
+`read` or single-file `grep`. As with other top-level knobs, project
+overrides require workspace trust, omitted or `null` values inherit
+from the global file or default, and validation runs on the merged
+configuration.
 
 ## Declarative Shell Hooks
 
