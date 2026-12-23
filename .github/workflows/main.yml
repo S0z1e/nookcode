@@ -73,7 +73,7 @@ jobs:
       # Shell/process integration is covered by Linux/macOS. Windows supports
       # native file/session/provider paths; bash requires a separate installation.
       - name: Portable native race suite
-        run: go test -race ./internal/checkpoint ./internal/config ./internal/endpoint ./internal/failureguard ./internal/input ./internal/llm ./internal/memory ./internal/release ./internal/session ./internal/textutil ./internal/toolargs -timeout=180s
+        run: go test -race ./internal/checkpoint ./internal/config ./internal/endpoint ./internal/failureguard ./internal/filelock ./internal/input ./internal/llm ./internal/memory ./internal/release ./internal/session ./internal/textutil ./internal/toolargs -timeout=180s
       - name: Build and launch native archive
         shell: pwsh
         run: |

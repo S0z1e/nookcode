@@ -2,7 +2,13 @@ package memory_test
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,5 +226,300 @@ func TestPromptIndexDeterministicAcrossUpdatedAtOrder(t *testing.T) {
 	}
 	if got := storeA.PromptIndex(smallBudget); got != truncA {
 		t.Fatalf("truncated PromptIndex changed after touching omitted entry:\n--- before ---\n%s\n--- after ---\n%s", truncA, got)
+	}
+}
+
+func TestConcurrentStoresPreserveAllSaves(t *testing.T) {
+	base := t.TempDir()
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+
+	// Issue #117 repro: two Store instances for the same workspace concurrently
+	// saving 300 distinct project keys each must retain all 600 entries.
+	const perWriter = 300
+	s1 := memory.OpenAt(base, wsA)
+	s2 := memory.OpenAt(base, wsA)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	runSaves := func(s *memory.Store, scope, prefix string, n int) {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			key := fmt.Sprintf("%s-%03d", prefix, i)
+			content := fmt.Sprintf("value-%s-%03d", prefix, i)
+			if _, err := s.Save(scope, key, content, []string{prefix}); err != nil {
+				errCh <- fmt.Errorf("Save(%s, %s): %w", scope, key, err)
+				return
+			}
+		}
+	}
+
+	wg.Add(2)
+	go runSaves(s1, memory.ScopeProject, "a", perWriter)
+	go runSaves(s2, memory.ScopeProject, "b", perWriter)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	projectEntries, err := s1.List(memory.ScopeProject)
+	if err != nil {
+		t.Fatalf("List(project): %v", err)
+	}
+	if len(projectEntries) != 2*perWriter {
+		t.Fatalf("project entries = %d, want %d", len(projectEntries), 2*perWriter)
+	}
+
+	// Global scope shared across distinct workspaces must also retain every save.
+	const globalPerWriter = 150
+	otherWS := memory.OpenAt(base, wsB)
+	errCh = make(chan error, 2)
+	wg.Add(2)
+	go runSaves(s1, memory.ScopeGlobal, "ga", globalPerWriter)
+	go runSaves(otherWS, memory.ScopeGlobal, "gb", globalPerWriter)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	globalEntries, err := otherWS.List(memory.ScopeGlobal)
+	if err != nil {
+		t.Fatalf("List(global): %v", err)
+	}
+	if len(globalEntries) != 2*globalPerWriter {
+		t.Fatalf("global entries = %d, want %d", len(globalEntries), 2*globalPerWriter)
+	}
+}
+
+func TestConcurrentStoresSaveDeleteAndRead(t *testing.T) {
+	base := t.TempDir()
+	ws := t.TempDir()
+	s1 := memory.OpenAt(base, ws)
+	s2 := memory.OpenAt(base, ws)
+
+	const count = 100
+	for i := 0; i < count; i++ {
+		if _, err := s1.Save(memory.ScopeProject, fmt.Sprintf("del-%03d", i), "seed", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		wg           sync.WaitGroup
+		totalDeleted atomic.Int64
+		doneWriting  atomic.Bool
+		errCh        = make(chan error, 8)
+	)
+	recordErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	for _, pair := range []struct {
+		s      *memory.Store
+		prefix string
+	}{{s1, "new-a"}, {s2, "new-b"}} {
+		wg.Add(1)
+		go func(s *memory.Store, prefix string) {
+			defer wg.Done()
+			for i := 0; i < count; i++ {
+				if _, err := s.Save(memory.ScopeProject, fmt.Sprintf("%s-%03d", prefix, i), "val", nil); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}(pair.s, pair.prefix)
+	}
+
+	// Both stores race to delete the same seeded keys; each key must be deleted exactly once.
+	for _, s := range []*memory.Store{s1, s2} {
+		wg.Add(1)
+		go func(s *memory.Store) {
+			defer wg.Done()
+			for i := 0; i < count; i++ {
+				deleted, err := s.Delete(memory.ScopeProject, fmt.Sprintf("del-%03d", i))
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				if deleted {
+					totalDeleted.Add(1)
+				}
+			}
+		}(s)
+	}
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for !doneWriting.Load() {
+			if _, err := s1.List(memory.ScopeProject); err != nil {
+				recordErr(err)
+				return
+			}
+			if _, _, err := s2.Get(memory.ScopeProject, "new-a-000"); err != nil {
+				recordErr(err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	doneWriting.Store(true)
+	<-readDone
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if got := totalDeleted.Load(); got != count {
+		t.Fatalf("total deleted = %d, want %d", got, count)
+	}
+	entries, err := s1.List(memory.ScopeProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2*count {
+		t.Fatalf("remaining entries = %d, want %d", len(entries), 2*count)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Key, "del-") {
+			t.Fatalf("deleted entry survived: %s", e.Key)
+		}
+	}
+}
+
+func TestConcurrentProcessesPreserveAllSaves(t *testing.T) {
+	base := t.TempDir()
+	ws := t.TempDir()
+	const count = 150
+
+	type result struct {
+		prefix string
+		out    []byte
+		err    error
+	}
+	prefixes := []string{"p1", "p2"}
+	results := make(chan result, len(prefixes))
+	for _, prefix := range prefixes {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMemoryStoreHelper$")
+		cmd.Env = append(os.Environ(),
+			"NOOK_MEMORY_HELPER=1",
+			"NOOK_MEMORY_BASE="+base,
+			"NOOK_MEMORY_WS="+ws,
+			"NOOK_MEMORY_PREFIX="+prefix,
+			fmt.Sprintf("NOOK_MEMORY_COUNT=%d", count),
+		)
+		go func(prefix string, cmd *exec.Cmd) {
+			out, err := cmd.CombinedOutput()
+			results <- result{prefix: prefix, out: out, err: err}
+		}(prefix, cmd)
+	}
+	for range prefixes {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("helper %s failed: %v\n%s", r.prefix, r.err, r.out)
+		}
+	}
+
+	store := memory.OpenAt(base, ws)
+	for _, scope := range []string{memory.ScopeProject, memory.ScopeGlobal} {
+		entries, err := store.List(scope)
+		if err != nil {
+			t.Fatalf("List(%s): %v", scope, err)
+		}
+		if len(entries) != len(prefixes)*count {
+			t.Fatalf("%s entries = %d, want %d", scope, len(entries), len(prefixes)*count)
+		}
+		byKey := make(map[string]memory.Entry, len(entries))
+		for _, e := range entries {
+			byKey[e.Key] = e
+		}
+		for _, prefix := range prefixes {
+			for i := 0; i < count; i++ {
+				key := fmt.Sprintf("%s-%03d", prefix, i)
+				want := fmt.Sprintf("val-%s-%s-%03d", scope, prefix, i)
+				if got, ok := byKey[key]; !ok || got.Content != want {
+					t.Fatalf("%s key %q = %+v (ok=%v), want content %q", scope, key, got, ok, want)
+				}
+			}
+		}
+	}
+}
+
+func TestMemoryStoreHelper(t *testing.T) {
+	if os.Getenv("NOOK_MEMORY_HELPER") != "1" {
+		return
+	}
+	base := os.Getenv("NOOK_MEMORY_BASE")
+	ws := os.Getenv("NOOK_MEMORY_WS")
+	prefix := os.Getenv("NOOK_MEMORY_PREFIX")
+	var count int
+	if _, err := fmt.Sscanf(os.Getenv("NOOK_MEMORY_COUNT"), "%d", &count); err != nil {
+		t.Fatalf("bad count: %v", err)
+	}
+	store := memory.OpenAt(base, ws)
+	for i := 0; i < count; i++ {
+		key := fmt.Sprintf("%s-%03d", prefix, i)
+		for _, scope := range []string{memory.ScopeProject, memory.ScopeGlobal} {
+			content := fmt.Sprintf("val-%s-%s-%03d", scope, prefix, i)
+			if _, err := store.Save(scope, key, content, nil); err != nil {
+				t.Fatalf("Save(%s, %s): %v", scope, key, err)
+			}
+		}
+	}
+}
+
+func TestReadAndDeleteDoNotCreateLockFiles(t *testing.T) {
+	base := t.TempDir()
+	ws := t.TempDir()
+	store := memory.OpenAt(base, ws)
+
+	if _, ok, err := store.Get(memory.ScopeAll, "missing"); err != nil || ok {
+		t.Fatalf("Get = ok=%v err=%v", ok, err)
+	}
+	if entries, err := store.List(memory.ScopeAll); err != nil || len(entries) != 0 {
+		t.Fatalf("List = %v err=%v", entries, err)
+	}
+	if idx := store.PromptIndex(1024); idx != "" {
+		t.Fatalf("PromptIndex = %q", idx)
+	}
+	if deleted, err := store.Delete(memory.ScopeProject, "missing"); err != nil || deleted {
+		t.Fatalf("Delete(project) = %v err=%v", deleted, err)
+	}
+	if deleted, err := store.Delete(memory.ScopeGlobal, "missing"); err != nil || deleted {
+		t.Fatalf("Delete(global) = %v err=%v", deleted, err)
+	}
+	dirEntries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirEntries) != 0 {
+		t.Fatalf("expected empty base dir, got %v", dirEntries)
+	}
+
+	// Legacy store with memories.json and no sidecar lock file still works.
+	globalDir := filepath.Join(base, "global")
+	if err := os.MkdirAll(globalDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"entries":{"old":{"key":"old","content":"legacy","scope":"global"}}}`
+	if err := os.WriteFile(filepath.Join(globalDir, "memories.json"), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e, ok, err := store.Get(memory.ScopeGlobal, "old")
+	if err != nil || !ok || e.Content != "legacy" {
+		t.Fatalf("legacy Get = %+v ok=%v err=%v", e, ok, err)
+	}
+	deleted, err := store.Delete(memory.ScopeGlobal, "old")
+	if err != nil || !deleted {
+		t.Fatalf("legacy Delete = %v err=%v", deleted, err)
+	}
+	if _, err := os.Stat(filepath.Join(globalDir, "memories.json.lock")); err != nil {
+		t.Fatalf("expected lock file after legacy delete: %v", err)
 	}
 }
