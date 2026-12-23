@@ -30,6 +30,9 @@
   "deferredTools": true,
   "disabledTools": [],
   "eagerTools": [],
+  "bashOutputInlineMaxBytes": 8192,
+  "bashOutputHeadLines": 10,
+  "bashOutputTailLines": 30,
   "hooks": {
     "PostToolUse": [
       {
