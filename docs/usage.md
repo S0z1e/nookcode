@@ -554,6 +554,7 @@
 - Interactive REPL commands include `/help`, `/status`, `/attach`, `/image`,
   `/model`, `/permissions`, `/sessions [search <query>]`, `/resume`, `/rename`,
   `/skill:<name>`, `/plugins`, `/usage`, `/jobs`, `/todo`, `/prune-artifacts`,
+  `/trash [list|restore <id>|purge <id>|purge-expired]`,
   `/export [path]` (exports current session transcript to Markdown inside the
   workspace), `/clear`, `/compact`, `/undo` (reverts file edits from the last
   turn), `/rollback [N]` (drops the last N transcript turns with an archive

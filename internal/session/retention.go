@@ -56,6 +56,52 @@ func retentionPaths() ([]string, error) {
 			paths = append(paths, filepath.Join(dir, child.Name()))
 		}
 	}
+	// Trashed sessions still reference their images. Their data is scanned
+	// too, so a restore within the trash TTL cannot resurrect dangling refs.
+	trashPaths, err := trashRetentionPaths(maxArtifactScan - len(paths))
+	if err != nil {
+		return nil, err
+	}
+	return append(paths, trashPaths...), nil
+}
+
+func trashRetentionPaths(remaining int) ([]string, error) {
+	if remaining <= 0 {
+		return nil, nil
+	}
+	dirs, err := os.ReadDir(trashRoot())
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, dir := range dirs {
+		if !dir.IsDir() {
+			continue
+		}
+		dataDir := filepath.Join(trashEntryPath(dir.Name()), trashDataDir)
+		err := filepath.WalkDir(dataDir, func(path string, entry os.DirEntry, err error) error {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			if len(paths) >= remaining {
+				return filepath.SkipAll
+			}
+			paths = append(paths, path)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	return paths, nil
 }
 
@@ -63,6 +109,7 @@ type PruneReport struct {
 	DeletedBlobs      int   `json:"deleted_blobs"`
 	ReclaimedBytes    int64 `json:"reclaimed_bytes"`
 	DeletedReplayLogs int   `json:"deleted_replay_logs,omitempty"`
+	PurgedTrash       int   `json:"purged_trash,omitempty"`
 }
 
 // Checkpoints store structured facts in a JSON string. Compaction can
@@ -115,6 +162,11 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 	if _, err := recoverOperations(); err != nil {
 		return report, err
 	}
+	purged, err := purgeTrashBeforeLocked(now.Add(-trashDefaultTTL))
+	if err != nil {
+		return report, err
+	}
+	report.PurgedTrash = purged
 	if dir, err := metadataDirectory(".operations", false); err == nil {
 		f, err := os.Open(dir)
 		if err != nil {

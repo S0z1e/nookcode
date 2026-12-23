@@ -271,7 +271,7 @@ func (s *Server) handleLine(line string) {
 		s.handleSteerPrompt(req)
 	case "set_approval_mode":
 		s.handleSetApprovalMode(req)
-	case "clear", "compact", "new_session", "skill", "quit", "attach_image", "list_pending_images", "attach_file", "list_pending_files", "set_model", "rename_session", "resume_session", "delete_session", "set_tool_mode", "undo", "rollback", "prune_artifacts", "stop_job", "export", "command":
+	case "clear", "compact", "new_session", "skill", "quit", "attach_image", "list_pending_images", "attach_file", "list_pending_files", "set_model", "rename_session", "resume_session", "delete_session", "set_tool_mode", "undo", "rollback", "prune_artifacts", "stop_job", "export", "command", "trash":
 		s.enqueue(req, workControl)
 	default:
 		s.respond(req, nil, fmt.Errorf("unknown request type %q", req.Type))

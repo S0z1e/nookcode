@@ -513,6 +513,13 @@ func TestSlashCommandRegistryParityAndContracts(t *testing.T) {
 		{"/todos", true, "/todo", "", "", "todos", SlashReadOnly, ""},
 		{"/exit", true, "/quit", "", "", "quit", SlashControl, ""},
 		{"/skill:greeter", true, "/skill", "", "greeter", "skill", SlashControl, ""},
+		{"/trash", true, "/trash", "list", "", "trash", SlashControl, ""},
+		{"/trash list", true, "/trash", "list", "", "trash", SlashControl, ""},
+		{"/trash restore t-1", true, "/trash", "restore", "t-1", "trash", SlashControl, ""},
+		{"/trash purge t-1", true, "/trash", "purge", "t-1", "trash", SlashControl, ""},
+		{"/trash restore", true, "/trash", "restore", "", "trash", SlashControl, "Usage:"},
+		{"/trash purge-expired", true, "/trash", "purge-expired", "", "trash", SlashControl, ""},
+		{"/trash bogus", false, "", "", "", "", 0, ""},
 		{"/unknown", false, "", "", "", "", 0, ""},
 		{"plain prompt", false, "", "", "", "", 0, ""},
 	}

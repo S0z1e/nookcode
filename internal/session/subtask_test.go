@@ -67,8 +67,19 @@ func TestSubtaskTranscriptFollowsParentArtifactLifetime(t *testing.T) {
 	if _, err := os.Stat(child.Path); !os.IsNotExist(err) {
 		t.Fatalf("subtask survived deletion: %v", err)
 	}
+	// The deleted parent is restorable, so its child's image stays referenced.
+	if report, err := PruneArtifacts(context.Background(), now); err != nil || report.DeletedBlobs != 0 {
+		t.Fatalf("prune with recoverable delete: %+v err=%v", report, err)
+	}
+	entries, err := ListTrash()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("trash entries = %+v, %v", entries, err)
+	}
+	if err := PurgeTrash(entries[0].ID); err != nil {
+		t.Fatal(err)
+	}
 	if report, err := PruneArtifacts(context.Background(), now); err != nil || report.DeletedBlobs != 1 {
-		t.Fatalf("prune after parent deletion: %+v err=%v", report, err)
+		t.Fatalf("prune after trash purge: %+v err=%v", report, err)
 	}
 }
 

@@ -29,7 +29,7 @@ type Request struct {
 	// set_model, list_sessions, search_sessions, rename_session,
 	// resume_session, delete_session, set_tool_mode, set_approval_mode,
 	// undo, rollback, prune_artifacts, stop_job, list_plugins, list_models,
-	// list_skills, history, subtasks, cancel_subtask, command.
+	// list_skills, history, subtasks, cancel_subtask, trash, command.
 	Type string `json:"type"`
 	// Message is the task for prompt, and the raw args string for
 	// command (the text after "/name", unparsed).
@@ -76,6 +76,10 @@ type Request struct {
 	Count int `json:"count,omitempty"`
 	// Query is the search string for search_sessions.
 	Query string `json:"query,omitempty"`
+	// Subcommand selects a subcommand for trash (list, restore, purge,
+	// purge-expired); Arg carries its id when needed.
+	Subcommand string `json:"subcommand,omitempty"`
+	Arg        string `json:"arg,omitempty"`
 	// QuestionID names the question_request being answered, for
 	// question_response (the ask_user tool's structured questions).
 	QuestionID string `json:"question_id,omitempty"`

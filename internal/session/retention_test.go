@@ -52,6 +52,19 @@ func TestArtifactRetentionPreservesArchiveReferences(t *testing.T) {
 	if err := DeleteSession("renamed-images"); err != nil {
 		t.Fatal(err)
 	}
+	// The deleted session is recoverable from trash, so its image is not an
+	// orphan yet.
+	report, err = PruneArtifacts(context.Background(), now)
+	if err != nil || report.DeletedBlobs != 0 {
+		t.Fatalf("blob referenced by trash was reclaimed: %+v %v", report, err)
+	}
+	entries, err := ListTrash()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("trash entries = %+v, %v", entries, err)
+	}
+	if err := PurgeTrash(entries[0].ID); err != nil {
+		t.Fatal(err)
+	}
 	report, err = PruneArtifacts(context.Background(), now)
 	if err != nil || report.DeletedBlobs != 1 || report.ReclaimedBytes != 8 {
 		t.Fatalf("orphan not reclaimed: %+v %v", report, err)

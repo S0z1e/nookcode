@@ -74,6 +74,8 @@ func slashToRequest(id string, cmd app.SlashCommand) Request {
 		ctrl.Query = cmd.Arg
 	case "stop_job":
 		ctrl.JobID = cmd.Arg
+	case "trash":
+		ctrl.Subcommand, ctrl.Arg = cmd.Subcommand, cmd.Arg
 	case "rollback":
 		n := 1
 		if cmd.Arg != "" {
@@ -82,6 +84,49 @@ func slashToRequest(id string, cmd app.SlashCommand) Request {
 		ctrl.Count = n
 	}
 	return ctrl
+}
+
+func (s *Server) execTrash(req Request) (any, bool, error) {
+	switch req.Subcommand {
+	case "", "list":
+		entries, err := session.ListTrash()
+		if err != nil {
+			return nil, false, err
+		}
+		rows := make([]trashEntryRow, 0, len(entries))
+		for _, e := range entries {
+			rows = append(rows, trashEntryRow{
+				ID: e.ID, SessionID: e.SessionID,
+				DeletedAt: e.DeletedAt.Format(time.RFC3339),
+				Artifacts: e.Artifacts, Bytes: e.Bytes, Corrupt: e.Corrupt,
+			})
+		}
+		return trashListResponse{Entries: rows}, false, nil
+	case "restore":
+		if req.Arg == "" {
+			return nil, false, errors.New("trash restore requires an id")
+		}
+		if err := session.RestoreTrash(req.Arg); err != nil {
+			return nil, false, err
+		}
+		return trashActionResponse{Restored: req.Arg}, true, nil
+	case "purge":
+		if req.Arg == "" {
+			return nil, false, errors.New("trash purge requires an id")
+		}
+		if err := session.PurgeTrash(req.Arg); err != nil {
+			return nil, false, err
+		}
+		return trashActionResponse{Purged: req.Arg}, false, nil
+	case "purge-expired":
+		n, err := session.PurgeExpiredTrash(time.Now())
+		if err != nil {
+			return nil, false, err
+		}
+		return trashActionResponse{PurgedExpired: n}, false, nil
+	default:
+		return nil, false, fmt.Errorf("unknown trash subcommand %q", req.Subcommand)
+	}
 }
 
 func (s *Server) handleQuery(req Request) {
@@ -297,6 +342,8 @@ func (s *Server) jobsList() []jobRow {
 
 func (s *Server) execControl(ctx context.Context, req Request) (data any, refresh bool, err error) {
 	switch req.Type {
+	case "trash":
+		return s.execTrash(req)
 	case "prune_artifacts":
 		report, err := session.PruneArtifacts(ctx, time.Now())
 		return pruneResponse{DeletedBlobs: report.DeletedBlobs, ReclaimedBytes: report.ReclaimedBytes}, false, err
@@ -438,4 +485,23 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 	default:
 		return nil, false, fmt.Errorf("unknown control request %q", req.Type)
 	}
+}
+
+type trashEntryRow struct {
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	DeletedAt string `json:"deleted_at"`
+	Artifacts int    `json:"artifacts"`
+	Bytes     int64  `json:"bytes"`
+	Corrupt   bool   `json:"corrupt,omitempty"`
+}
+
+type trashListResponse struct {
+	Entries []trashEntryRow `json:"entries"`
+}
+
+type trashActionResponse struct {
+	Restored      string `json:"restored,omitempty"`
+	Purged        string `json:"purged,omitempty"`
+	PurgedExpired int    `json:"purged_expired,omitempty"`
 }

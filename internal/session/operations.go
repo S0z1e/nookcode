@@ -373,7 +373,7 @@ func performOperation(op artifactOperation) error {
 		return errors.Join(err, cleanupOperation(op))
 	}
 	if op.Kind == "delete" {
-		if err := cleanupOperation(op); err != nil {
+		if err := archiveTrash(op); err != nil {
 			return errors.Join(err, ErrOperationPending)
 		}
 	} else {
@@ -517,7 +517,7 @@ func recoverMatchingOperations(match func(artifactOperation) bool, skipBusy bool
 			if oldErr != nil && !os.IsNotExist(oldErr) {
 				err = oldErr
 			} else if op.Kind == "delete" && forward {
-				err = cleanupOperation(op)
+				err = archiveTrash(op)
 			} else {
 				err = reconcileOperation(op, forward)
 				if err == nil {

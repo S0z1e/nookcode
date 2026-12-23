@@ -67,6 +67,7 @@ var builtinSlashCommands = []SlashCommandSpec{
 	{Name: "/compact", Usage: "/compact", Description: "Summarize conversation context into a checkpoint", RPCType: "compact", Kind: SlashControl},
 	{Name: "/clear", Usage: "/clear", Description: "Drop conversation context from the prompt", RPCType: "clear", Kind: SlashControl},
 	{Name: "/prune-artifacts", Usage: "/prune-artifacts", Description: "Remove unreferenced image blobs older than 7 days", RPCType: "prune_artifacts", Kind: SlashControl},
+	{Name: "/trash", Usage: "/trash [list|restore <id>|purge <id>|purge-expired]", Description: "List, restore, or permanently remove deleted sessions", Subcommands: []string{"list", "restore", "purge", "purge-expired"}, TakesArg: true, RPCType: "trash", Kind: SlashControl},
 	{Name: "/quit", Aliases: []string{"/exit"}, Usage: "/quit, /exit", Description: "Close session jobs and exit", RPCType: "quit", Kind: SlashControl},
 }
 
@@ -207,6 +208,30 @@ func ParseSlashCommand(line string) (SlashCommand, bool) {
 			return SlashCommand{}, false
 		}
 		return SlashCommand{Name: "/prune-artifacts", RPCType: "prune_artifacts", Kind: SlashControl}, true
+	case "/trash":
+		fields := strings.Fields(arg)
+		if len(fields) == 0 {
+			return SlashCommand{Name: "/trash", Subcommand: "list", RPCType: "trash", Kind: SlashControl}, true
+		}
+		switch fields[0] {
+		case "list":
+			if len(fields) != 1 {
+				return SlashCommand{}, false
+			}
+			return SlashCommand{Name: "/trash", Subcommand: "list", RPCType: "trash", Kind: SlashControl}, true
+		case "purge-expired":
+			if len(fields) != 1 {
+				return SlashCommand{}, false
+			}
+			return SlashCommand{Name: "/trash", Subcommand: "purge-expired", RPCType: "trash", Kind: SlashControl}, true
+		case "restore", "purge":
+			if len(fields) != 2 {
+				return SlashCommand{Name: "/trash", Subcommand: fields[0], RPCType: "trash", Kind: SlashControl,
+					UsageErr: "Usage: /trash " + fields[0] + " <id>"}, true
+			}
+			return SlashCommand{Name: "/trash", Subcommand: fields[0], Arg: fields[1], RPCType: "trash", Kind: SlashControl}, true
+		}
+		return SlashCommand{}, false
 	case "/quit", "/exit":
 		if arg != "" {
 			return SlashCommand{}, false
@@ -365,6 +390,8 @@ func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, han
 			r.LastErr = err
 			r.Print("[error] %v", err)
 		}
+	case "/trash":
+		r.handleTrash(cmd)
 	case "/jobs":
 		if cmd.Subcommand == "stop" {
 			r.handleJobsStop(ctx, cmd.Arg)
@@ -436,4 +463,46 @@ func (r *Runner) ExportMarkdown(relPath string) (string, error) {
 		return "", fmt.Errorf("export close %q: %w", relPath, cerr)
 	}
 	return filepath.Join(r.App.Root, target.Path), nil
+}
+
+// handleTrash implements /trash subcommands over the session trash.
+func (r *Runner) handleTrash(cmd SlashCommand) {
+	switch cmd.Subcommand {
+	case "", "list":
+		entries, err := session.ListTrash()
+		if err != nil {
+			r.Print("[error] %v", err)
+			return
+		}
+		if len(entries) == 0 {
+			r.Print("Trash is empty.")
+			return
+		}
+		r.Print("Trash (%d):", len(entries))
+		for _, e := range entries {
+			r.Print("  %s  session=%s  deleted=%s  files=%d  bytes=%d",
+				e.ID, e.SessionID, e.DeletedAt.Format(time.RFC3339), e.Artifacts, e.Bytes)
+		}
+	case "restore":
+		if err := session.RestoreTrash(cmd.Arg); err != nil {
+			r.Print("[error] %v", err)
+			return
+		}
+		r.Print("Restored %s from trash.", cmd.Arg)
+	case "purge":
+		if err := session.PurgeTrash(cmd.Arg); err != nil {
+			r.Print("[error] %v", err)
+			return
+		}
+		r.Print("Purged %s from trash.", cmd.Arg)
+	case "purge-expired":
+		n, err := session.PurgeExpiredTrash(time.Now())
+		if err != nil {
+			r.Print("[error] %v", err)
+			return
+		}
+		r.Print("Purged %d expired trash entr(ies).", n)
+	default:
+		r.Print("[error] unknown /trash subcommand %q", cmd.Subcommand)
+	}
 }
