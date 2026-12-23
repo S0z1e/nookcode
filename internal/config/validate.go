@@ -133,6 +133,7 @@ func Validate(f *File) error {
 		{"backgroundMaxLifetimeSeconds", f.BackgroundMaxLifetimeSeconds, 0, MaxDurationSeconds, " (0 disables the lifetime cap)"},
 		{"contextLimit", f.ContextLimit, 1, 0, ""},
 		{"anthropicMaxTokens", f.AnthropicMaxTokens, 1, 0, ""},
+		{"mcpIdleMinutes", f.MCPIdleMinutes, 0, 0, " (0 keeps MCP servers mounted)"},
 	}); err != nil {
 		return err
 	}

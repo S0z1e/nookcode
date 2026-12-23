@@ -31,6 +31,29 @@ type Manager struct {
 	tools   map[string]boundTool
 	order   []string
 	errs    []error
+
+	// Lazy-mount state; all zero for an eager manager.
+	catalogPath string
+	catalog     map[string]serverCatalog
+	lastUsed    map[string]time.Time
+	inflight    map[string]int
+	idleTimeout time.Duration
+	stopIdle    chan struct{}
+	idleDone    chan struct{}
+}
+
+func newManager(configs map[string]ServerConfig, workDir string) *Manager {
+	cfgCopy := make(map[string]ServerConfig, len(configs))
+	for k, v := range configs {
+		cfgCopy[k] = v
+	}
+	return &Manager{
+		workDir:  workDir,
+		configs:  cfgCopy,
+		clients:  make(map[string]*Client),
+		tools:    make(map[string]boundTool),
+		inflight: make(map[string]int),
+	}
 }
 
 func connectServer(ctx context.Context, serverName string, sc ServerConfig, workDir string, listTools bool) (*Client, []Tool, error) {
@@ -73,16 +96,7 @@ func connectServer(ctx context.Context, serverName string, sc ServerConfig, work
 // Individual server failures are recorded in Errors() rather than aborting
 // startup so healthy servers and built-in tools remain usable.
 func Connect(ctx context.Context, configs map[string]ServerConfig, workDir string) *Manager {
-	cfgCopy := make(map[string]ServerConfig, len(configs))
-	for k, v := range configs {
-		cfgCopy[k] = v
-	}
-	m := &Manager{
-		workDir: workDir,
-		configs: cfgCopy,
-		clients: make(map[string]*Client),
-		tools:   make(map[string]boundTool),
-	}
+	m := newManager(configs, workDir)
 	if len(configs) == 0 {
 		return m
 	}
@@ -121,7 +135,7 @@ func Connect(ctx context.Context, configs map[string]ServerConfig, workDir strin
 			continue
 		}
 		if r.err != nil {
-			m.errs = append(m.errs, r.err)
+			m.recordError(r.err)
 			continue
 		}
 		m.clients[r.name] = r.client
@@ -170,6 +184,23 @@ func (m *Manager) registerServerTools(serverName string, toolList []Tool) {
 			serverName: serverName,
 			remoteName: tool.Name,
 			def:        def,
+		}
+	}
+}
+
+// unregisterServerTools removes the tools bound to a server before its
+// catalog is refreshed, so tools that disappeared upstream disappear here too.
+func (m *Manager) unregisterServerTools(serverName string) {
+	for name, bt := range m.tools {
+		if bt.serverName != serverName {
+			continue
+		}
+		delete(m.tools, name)
+		for i, ordered := range m.order {
+			if ordered == name {
+				m.order = append(m.order[:i], m.order[i+1:]...)
+				break
+			}
 		}
 	}
 }
@@ -257,27 +288,36 @@ func (m *Manager) Call(ctx context.Context, name, argsJSON string) (string, erro
 	if m == nil {
 		return "", fmt.Errorf("no MCP servers connected")
 	}
-	m.mu.RLock()
+	m.mu.Lock()
 	closed := m.closed
 	bt, ok := m.tools[name]
-	client := m.clients[bt.serverName]
-	m.mu.RUnlock()
+	var client *Client
+	if ok && !closed {
+		// Count the call under the same lock unloadIdle uses, so an idle
+		// unload can never close a transport mid-call.
+		m.inflight[bt.serverName]++
+		client = m.clients[bt.serverName]
+	}
+	m.mu.Unlock()
 	if closed {
 		return "", fmt.Errorf("MCP manager is closed")
 	}
 	if !ok {
 		return "", fmt.Errorf("unknown MCP tool %q", name)
 	}
+	defer m.endCall(bt.serverName)
 	if client == nil || !client.Alive() {
 		var err error
-		client, err = m.reconnect(ctx, bt.serverName, client)
+		client, err = m.ensureClient(ctx, bt.serverName)
 		if err != nil {
 			return "", err
 		}
+	} else {
+		m.touch(bt.serverName)
 	}
 	out, err := client.CallTool(ctx, bt.remoteName, argsJSON)
 	if err != nil && ctx.Err() == nil && !client.Alive() {
-		reconnected, rerr := m.reconnect(ctx, bt.serverName, client)
+		reconnected, rerr := m.ensureClient(ctx, bt.serverName)
 		if rerr != nil {
 			return "", err
 		}
@@ -286,49 +326,12 @@ func (m *Manager) Call(ctx context.Context, name, argsJSON string) (string, erro
 	return out, err
 }
 
-func (m *Manager) reconnect(ctx context.Context, serverName string, failed *Client) (*Client, error) {
-	m.mu.RLock()
-	if m.closed {
-		m.mu.RUnlock()
-		return nil, fmt.Errorf("MCP manager is closed")
-	}
-	sc, ok := m.configs[serverName]
-	workDir := m.workDir
-	m.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("mcp server %q has no config for reconnect", serverName)
-	}
-	if failed != nil {
-		_ = failed.Close()
-	}
-	fresh, _, err := connectServer(ctx, serverName, sc, workDir, false)
-	if err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		_ = fresh.Close()
-		return nil, fmt.Errorf("MCP manager is closed")
-	}
-	if current := m.clients[serverName]; current != nil && current != failed && current.Alive() {
-		m.mu.Unlock()
-		_ = fresh.Close()
-		return current, nil
-	}
-	if m.clients == nil {
-		m.clients = make(map[string]*Client)
-	}
-	m.clients[serverName] = fresh
-	m.mu.Unlock()
-	return fresh, nil
-}
-
 // Close shuts down every connected MCP server.
 func (m *Manager) Close() error {
 	if m == nil {
 		return nil
 	}
+	m.stopIdleLoop()
 	m.mu.Lock()
 	m.closed = true
 	clients := m.clients

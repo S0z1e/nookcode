@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,37 @@ import (
 	"nook/internal/tools"
 	"nook/internal/workspace"
 )
+
+// connectMCP picks the MCP lifecycle. Lazy mounting is the default: servers
+// start on first use and their tool catalog is cached across runs. Setting
+// mcpLazyMount to false restores eager startup.
+func connectMCP(ctx context.Context, cfg *config.File, root string) *mcp.Manager {
+	if !mcpLazyEnabled(cfg) {
+		return mcp.Connect(ctx, cfg.MCPServers, root)
+	}
+	idle := mcp.DefaultIdleUnload
+	if cfg.MCPIdleMinutes != nil {
+		idle = time.Duration(*cfg.MCPIdleMinutes) * time.Minute
+	}
+	return mcp.ConnectLazy(ctx, cfg.MCPServers, root, mcpStatePath(), idle)
+}
+
+func mcpLazyEnabled(cfg *config.File) bool {
+	return cfg.MCPLazyMount == nil || *cfg.MCPLazyMount
+}
+
+// mcpStatePath keeps the catalog next to the global config so it is shared by
+// every session of this user. NOOK_MCP_STATE overrides it for tests.
+func mcpStatePath() string {
+	if p := os.Getenv("NOOK_MCP_STATE"); p != "" {
+		return p
+	}
+	global, err := config.GlobalPath()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(global), "mcp-state.json")
+}
 
 // StartupInterruptContext handles Ctrl-C during CLI or TUI setup. The first
 // interrupt restores normal signal handling before cancelling startup, so a
@@ -330,7 +362,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mcpMgr = mcp.Connect(ctx, cfg.MCPServers, absRoot)
+			mcpMgr = connectMCP(ctx, cfg, absRoot)
 		}()
 	}
 	wg.Wait()

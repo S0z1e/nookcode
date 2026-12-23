@@ -26,6 +26,8 @@ type ServerConfig struct {
 	Headers        map[string]string `json:"headers,omitempty"`
 	Disabled       bool              `json:"disabled,omitempty"`
 	TimeoutSeconds int               `json:"timeoutSeconds,omitempty"`
+	// Keep always mounts this server in lazy mode instead of unloading it.
+	Keep bool `json:"keep,omitempty"`
 }
 
 // Tool describes one tool exposed by an MCP server.

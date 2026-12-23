@@ -191,6 +191,13 @@ type File struct {
 	// MCPServers configures external Model Context Protocol servers
 	// (stdio subprocesses or Streamable HTTP endpoints).
 	MCPServers map[string]mcp.ServerConfig `json:"mcpServers"`
+	// MCPLazyMount starts MCP servers on first tool use, reusing a cached
+	// tool catalog across runs. Defaults to true; false connects everything
+	// at startup like before.
+	MCPLazyMount *bool `json:"mcpLazyMount,omitempty"`
+	// MCPIdleMinutes unloads idle MCP servers in lazy mode. Nil means 15
+	// minutes; 0 keeps them mounted for the whole session.
+	MCPIdleMinutes *int `json:"mcpIdleMinutes,omitempty"`
 	// LSPServers configures or overrides Language Server Protocol servers
 	// used by the lsp tool.
 	LSPServers map[string]lsp.ServerConfig `json:"lspServers"`
