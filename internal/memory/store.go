@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"nook/internal/filelock"
 	"nook/internal/textutil"
 )
 
@@ -85,6 +86,60 @@ func (s *Store) pathFor(scope string) (string, string, error) {
 	default:
 		return "", "", fmt.Errorf("invalid memory scope %q (use %q or %q)", scope, ScopeProject, ScopeGlobal)
 	}
+}
+
+// withFileLock serializes access to path across Store instances and processes
+// using a dedicated sidecar lock file that is never unlinked or renamed.
+// When create is false and the lock file does not exist yet, fn runs directly
+// so read-only calls on empty stores do not create directories or lock files.
+func withFileLock(path string, create bool, fn func() error) error {
+	if create {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+	}
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path+".lock", flags, 0600)
+	if !create && errors.Is(err, os.ErrNotExist) {
+		return fn()
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if create {
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm() != 0600 {
+			if err := f.Chmod(0600); err != nil {
+				return err
+			}
+		}
+	}
+	unlock, err := filelock.Lock(f)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+func readDiskLocked(path string) (diskFile, error) {
+	var df diskFile
+	err := withFileLock(path, false, func() error {
+		var readErr error
+		df, readErr = readDisk(path)
+		return readErr
+	})
+	if err != nil {
+		return diskFile{}, err
+	}
+	return df, nil
 }
 
 func readDisk(path string) (diskFile, error) {
@@ -195,25 +250,29 @@ func (s *Store) Save(scope, key, content string, tags []string) (Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	df, err := readDisk(path)
+	var entry Entry
+	err = withFileLock(path, true, func() error {
+		df, err := readDisk(path)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		created := now
+		if prev, ok := df.Entries[k]; ok && !prev.CreatedAt.IsZero() {
+			created = prev.CreatedAt
+		}
+		entry = Entry{
+			Key:       k,
+			Content:   content,
+			Tags:      normalizeTags(tags),
+			Scope:     normScope,
+			CreatedAt: created,
+			UpdatedAt: now,
+		}
+		df.Entries[k] = entry
+		return writeDisk(path, df)
+	})
 	if err != nil {
-		return Entry{}, err
-	}
-	now := time.Now().UTC()
-	created := now
-	if prev, ok := df.Entries[k]; ok && !prev.CreatedAt.IsZero() {
-		created = prev.CreatedAt
-	}
-	entry := Entry{
-		Key:       k,
-		Content:   content,
-		Tags:      normalizeTags(tags),
-		Scope:     normScope,
-		CreatedAt: created,
-		UpdatedAt: now,
-	}
-	df.Entries[k] = entry
-	if err := writeDisk(path, df); err != nil {
 		return Entry{}, err
 	}
 	return entry, nil
@@ -233,7 +292,7 @@ func (s *Store) Get(scope, key string) (Entry, bool, error) {
 		for _, pair := range []struct {
 			path, name string
 		}{{s.projectPath, ScopeProject}, {s.globalPath, ScopeGlobal}} {
-			df, err := readDisk(pair.path)
+			df, err := readDiskLocked(pair.path)
 			if err != nil {
 				return Entry{}, false, err
 			}
@@ -248,7 +307,7 @@ func (s *Store) Get(scope, key string) (Entry, bool, error) {
 	if err != nil {
 		return Entry{}, false, err
 	}
-	df, err := readDisk(path)
+	df, err := readDiskLocked(path)
 	if err != nil {
 		return Entry{}, false, err
 	}
@@ -272,18 +331,32 @@ func (s *Store) Delete(scope, key string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	df, err := readDisk(path)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+
+	var deleted bool
+	err = withFileLock(path, true, func() error {
+		df, err := readDisk(path)
+		if err != nil {
+			return err
+		}
+		if _, ok := df.Entries[k]; !ok {
+			return nil
+		}
+		delete(df.Entries, k)
+		if err := writeDisk(path, df); err != nil {
+			return err
+		}
+		deleted = true
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	if _, ok := df.Entries[k]; !ok {
-		return false, nil
-	}
-	delete(df.Entries, k)
-	if err := writeDisk(path, df); err != nil {
-		return false, err
-	}
-	return true, nil
+	return deleted, nil
 }
 
 // List returns memories for scope ("project", "global", or ""/"all" for both), newest first.
@@ -311,7 +384,7 @@ func (s *Store) listLocked(scope string) ([]Entry, error) {
 	}
 	var out []Entry
 	for _, t := range targets {
-		df, err := readDisk(t.path)
+		df, err := readDiskLocked(t.path)
 		if err != nil {
 			return nil, err
 		}
