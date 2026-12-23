@@ -192,6 +192,15 @@ func configureExecutor(a *App, p Params, cfg *config.File, identity workspace.Id
 	} else if cfg.BashTimeoutSeconds != nil && *cfg.BashTimeoutSeconds > 0 && int64(*cfg.BashTimeoutSeconds) <= maxDurationSeconds {
 		executor.BashTimeout = time.Duration(*cfg.BashTimeoutSeconds) * time.Second
 	}
+	if cfg.BashOutputInlineMaxBytes != nil && *cfg.BashOutputInlineMaxBytes > 0 {
+		executor.BashOutputInlineMaxBytes = *cfg.BashOutputInlineMaxBytes
+	}
+	if cfg.BashOutputHeadLines != nil && *cfg.BashOutputHeadLines > 0 {
+		executor.BashOutputHeadLines = *cfg.BashOutputHeadLines
+	}
+	if cfg.BashOutputTailLines != nil && *cfg.BashOutputTailLines > 0 {
+		executor.BashOutputTailLines = *cfg.BashOutputTailLines
+	}
 	executor.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
 
 	bgThreshold := resolveSecondsSetting(p.BackgroundThresholdSeconds, true, "OPENAI_BG_THRESHOLD_SECONDS", cfg.BgThresholdSeconds, tools.DefaultBackgroundThreshold, 0)

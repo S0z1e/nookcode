@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"nook/internal/fileguard"
+	"nook/internal/textutil"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,9 @@ const (
 	MaxMatchesLimit = 200
 	// MaxGrepBytes bounds how much search output is read.
 	MaxGrepBytes = 2 << 20
+	// maxOutputFileGrepLineBytes caps each returned line when grepping a
+	// bash-output log file so one minified line cannot re-flood context.
+	maxOutputFileGrepLineBytes = 1024
 )
 
 type GrepArgs struct {
@@ -54,9 +59,32 @@ func (e *Executor) grepResult(ctx context.Context, a GrepArgs) (ToolResult, erro
 	if root == "" {
 		root = "."
 	}
-	dir, err := e.resolve(root)
-	if err != nil {
-		return ToolResult{}, err
+	outputFileMode := false
+	var target string
+	if a.Path != "" && filepath.IsAbs(a.Path) {
+		if base, ok := e.outputDirBase(a.Path); ok {
+			f, oerr := fileguard.Open(base, a.Path)
+			if oerr != nil {
+				return ToolResult{}, oerr
+			}
+			info, serr := f.Stat()
+			_ = f.Close()
+			if serr != nil {
+				return ToolResult{}, serr
+			}
+			if !info.Mode().IsRegular() {
+				return ToolResult{}, fmt.Errorf("grep: output path %q must be a regular file", a.Path)
+			}
+			outputFileMode = true
+			target = filepath.Clean(a.Path)
+		}
+	}
+	if !outputFileMode {
+		var rerr error
+		target, rerr = e.resolve(root)
+		if rerr != nil {
+			return ToolResult{}, rerr
+		}
 	}
 	maxMatches := a.MaxMatches
 	if maxMatches <= 0 {
@@ -74,28 +102,40 @@ func (e *Executor) grepResult(ctx context.Context, a GrepArgs) (ToolResult, erro
 	}
 
 	if _, err := exec.LookPath("rg"); err == nil {
-		return e.grepRg(ctx, dir, a, maxMatches, ctxLines)
+		return e.grepRgMode(ctx, target, a, maxMatches, ctxLines, outputFileMode)
 	}
-	out, err := e.grepFallback(ctx, dir, a, maxMatches, ctxLines)
+	out, err := e.grepFallbackMode(ctx, target, a, maxMatches, ctxLines, outputFileMode)
 	out.Text = "warning: ripgrep (rg) not found, fell back to grep -r\n" + out.Text
 	return out, err
 }
 
 func (e *Executor) grepRg(ctx context.Context, dir string, a GrepArgs, maxMatches, ctxLines int) (ToolResult, error) {
+	return e.grepRgMode(ctx, dir, a, maxMatches, ctxLines, false)
+}
+
+func (e *Executor) grepRgMode(ctx context.Context, dir string, a GrepArgs, maxMatches, ctxLines int, outputFileMode bool) (ToolResult, error) {
 	args := []string{"--json", "--line-number", "--no-heading"}
 	if ctxLines > 0 {
 		args = append(args, "-C", fmt.Sprint(ctxLines))
 	}
-	if a.Include != "" {
-		args = append(args, "-g", a.Include)
-	}
-	if a.Exclude != "" {
-		args = append(args, "-g", "!"+a.Exclude)
+	if outputFileMode {
+		// Session output logs live under hidden dirs (e.g. ~/.nook/...).
+		args = append(args, "--no-ignore", "--hidden")
+	} else {
+		if a.Include != "" {
+			args = append(args, "-g", a.Include)
+		}
+		if a.Exclude != "" {
+			args = append(args, "-g", "!"+a.Exclude)
+		}
 	}
 	// rg respects .gitignore by default and skips hidden files.
 	args = append(args, "--", a.Pattern, dir)
 
-	matches := grepMatches{root: e.Root, max: maxMatches}
+	matches := grepMatches{root: e.Root, max: maxMatches, rawPath: outputFileMode}
+	if outputFileMode {
+		matches.maxLineBytes = maxOutputFileGrepLineBytes
+	}
 	truncated, err := e.streamGrep(ctx, "rg", args, func(line string) error {
 		// Fast-skip standard rg --json metadata lines without allocating or unmarshaling.
 		if strings.HasPrefix(line, `{"type":"begin",`) || strings.HasPrefix(line, `{"type":"end",`) || strings.HasPrefix(line, `{"type":"summary",`) {
@@ -126,19 +166,33 @@ func (e *Executor) grepRg(ctx context.Context, dir string, a GrepArgs, maxMatche
 }
 
 func (e *Executor) grepFallback(ctx context.Context, dir string, a GrepArgs, maxMatches, ctxLines int) (ToolResult, error) {
-	args := []string{"-rnI", "--exclude-dir=.git", "--exclude-dir=node_modules"}
+	return e.grepFallbackMode(ctx, dir, a, maxMatches, ctxLines, false)
+}
+
+func (e *Executor) grepFallbackMode(ctx context.Context, dir string, a GrepArgs, maxMatches, ctxLines int, outputFileMode bool) (ToolResult, error) {
+	var args []string
+	if outputFileMode {
+		args = []string{"-nIH"}
+	} else {
+		args = []string{"-rnI", "--exclude-dir=.git", "--exclude-dir=node_modules"}
+	}
 	if ctxLines > 0 {
 		args = append(args, "-C", fmt.Sprint(ctxLines))
 	}
-	if a.Include != "" {
-		args = append(args, "--include="+a.Include)
-	}
-	if a.Exclude != "" {
-		args = append(args, "--exclude="+a.Exclude)
+	if !outputFileMode {
+		if a.Include != "" {
+			args = append(args, "--include="+a.Include)
+		}
+		if a.Exclude != "" {
+			args = append(args, "--exclude="+a.Exclude)
+		}
 	}
 	args = append(args, "--", a.Pattern, dir)
 
-	matches := grepMatches{root: e.Root, max: maxMatches}
+	matches := grepMatches{root: e.Root, max: maxMatches, rawPath: outputFileMode}
+	if outputFileMode {
+		matches.maxLineBytes = maxOutputFileGrepLineBytes
+	}
 	truncated, err := e.streamGrep(ctx, "grep", args, func(l string) error {
 		if l == "--" {
 			return nil
@@ -240,10 +294,12 @@ func (e *Executor) streamSearch(ctx context.Context, binary string, args []strin
 }
 
 type grepMatches struct {
-	root  string
-	max   int
-	hits  []grepHit
-	total int
+	root         string
+	max          int
+	rawPath      bool
+	maxLineBytes int
+	hits         []grepHit
+	total        int
 }
 
 func (m *grepMatches) add(path string, line int, text string, context bool) {
@@ -253,11 +309,16 @@ func (m *grepMatches) add(path string, line int, text string, context bool) {
 	if m.total > m.max {
 		return
 	}
-	rel, err := filepath.Rel(m.root, path)
-	if err != nil {
-		rel = path
+	displayPath := path
+	if !m.rawPath {
+		if rel, err := filepath.Rel(m.root, path); err == nil {
+			displayPath = rel
+		}
 	}
-	m.hits = append(m.hits, grepHit{path: rel, line: line, text: text, ctx: context})
+	if m.maxLineBytes > 0 && len(text) > m.maxLineBytes {
+		text = textutil.Prefix(text, m.maxLineBytes) + "… [line truncated]"
+	}
+	m.hits = append(m.hits, grepHit{path: displayPath, line: line, text: text, ctx: context})
 }
 
 func (m *grepMatches) result(pattern string, outputLimit, failed bool) ToolResult {

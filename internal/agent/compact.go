@@ -538,30 +538,19 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	prunedAny := false
 	pvValid := anchored
 	lastTokens := tokensFor(totalBytes)
-	callNames := make(map[string]string)
-	for i := 0; !reclaimed && i < newestBatch; i++ {
-		for _, call := range out[i].ToolCalls {
-			callNames[call.ID] = call.Function.Name
-		}
-		stoppedFailure := false
-		for _, completed := range out[i].Observation.JobCompletions() {
-			stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
-		}
-		if out[i].Role != "tool" || out[i].ToolError || out[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[out[i].ToolCallID] == "ask_user" || len(out[i].Content) <= len(prunedToolResultPlaceholder) {
-			continue
-		}
+	pruneAt := func(i int, placeholder string) {
 		prevContent := out[i].Content
-		out[i].Content = prunedToolResultPlaceholder
+		out[i].Content = placeholder
 		prunedAny = true
 		if !anchored {
 			if out[i].Kind != guidanceChunkKind || guidanceEnabled {
-				totalBytes += len(prunedToolResultPlaceholder) - cappedTextLen(prevContent, toolResultMaxChars)
+				totalBytes += len(placeholder) - cappedTextLen(prevContent, toolResultMaxChars)
 			}
 			lastTokens = tokensFor(totalBytes)
 			reclaimed = lastTokens <= reclaimTarget
 		} else if pvValid && len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID && (out[i].Kind != guidanceChunkKind || guidanceEnabled) {
-			totalBytes += len(prunedToolResultPlaceholder) - len(pv[i].Content)
-			pv[i].Content = prunedToolResultPlaceholder
+			totalBytes += len(placeholder) - len(pv[i].Content)
+			pv[i].Content = placeholder
 			lastTokens = tokensFor(totalBytes)
 			if lastTokens <= reclaimTarget {
 				lastTokens = c.contextTokens(pv, defs)
@@ -571,6 +560,68 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 			pvValid = false
 			lastTokens = c.contextTokens(c.promptViewRepaired(out), defs)
 			reclaimed = lastTokens <= reclaimTarget
+		}
+	}
+	callNames := make(map[string]string)
+	// Pass 1: prune eligible older successful tool outputs.
+	for i := 0; !reclaimed && i < newestBatch; i++ {
+		for _, call := range out[i].ToolCalls {
+			callNames[call.ID] = call.Function.Name
+		}
+		stoppedFailure := false
+		for _, completed := range out[i].Observation.JobCompletions() {
+			stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
+		}
+		placeholder := prunedToolPlaceholder(out[i], false)
+		if out[i].Role != "tool" || out[i].ToolError || out[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[out[i].ToolCallID] == "ask_user" || len(out[i].Content) <= len(placeholder) {
+			continue
+		}
+		pruneAt(i, placeholder)
+	}
+	// Pass 2: if still above reclaimTarget, prune older failed tool outputs
+	// whose fingerprint was later resolved by a confirmed success before newestBatch.
+	if !reclaimed {
+		resolvedAt := make(map[string]int)
+		for i := range newestBatch {
+			m := out[i]
+			if o := m.Observation; o != nil {
+				for _, completed := range o.JobCompletions() {
+					if completed.Job.Error == "" && completed.Failure == nil && completed.Fingerprint != "" {
+						resolvedAt[completed.Fingerprint] = max(resolvedAt[completed.Fingerprint], i)
+					}
+				}
+				if !m.ToolError && o.Fingerprint != "" && !o.Recovery {
+					nonOutcome := m.Kind == guidanceDeferredKind || m.Kind == notExecutedKind || m.Kind == stopPendingKind
+					backgroundLaunch := m.Role == "tool" && len(o.Jobs) > 0
+					if !nonOutcome && !backgroundLaunch && (m.Role == "tool" || m.Kind == "job") {
+						resolvedAt[o.Fingerprint] = max(resolvedAt[o.Fingerprint], i)
+					}
+				}
+			}
+		}
+		for i := 0; !reclaimed && i < newestBatch; i++ {
+			m := out[i]
+			if m.Role != "tool" || !m.ToolError || m.Kind == session.SubtaskResultKind || m.Kind == "interrupted" || callNames[m.ToolCallID] == "ask_user" {
+				continue
+			}
+			if m.Observation == nil || m.Observation.Recovery || m.Observation.Fingerprint == "" {
+				continue
+			}
+			if resolvedAt[m.Observation.Fingerprint] <= i {
+				continue
+			}
+			stoppedFailure := false
+			for _, completed := range m.Observation.JobCompletions() {
+				stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
+			}
+			if stoppedFailure {
+				continue
+			}
+			placeholder := prunedToolPlaceholder(m, true)
+			if len(m.Content) <= len(placeholder) {
+				continue
+			}
+			pruneAt(i, placeholder)
 		}
 	}
 	changed := receiptsChanged || prunedAny

@@ -185,7 +185,7 @@ func (e *Executor) killJob(ctx context.Context, id string) (ToolResult, error) {
 		if snap.Delivered {
 			return ToolResult{Text: fmt.Sprintf("Background job %s already finished (exit %d); its result was delivered.", job.ID, res.ExitCode), ExitCode: &res.ExitCode, OutputFile: job.OutputFile}, nil
 		}
-		return ToolResult{Text: fmt.Sprintf("Stopped background job %s (exit %d).\nOutput:\n%s", job.ID, res.ExitCode, truncate(res.Output, 32*1024)), ExitCode: &res.ExitCode, OutputFile: job.OutputFile, StoppedJob: job}, nil
+		return ToolResult{Text: fmt.Sprintf("Stopped background job %s (exit %d).\nOutput:\n%s", job.ID, res.ExitCode, truncate(res.Output, e.bashOutputConfig().MaxChars)), ExitCode: &res.ExitCode, OutputFile: job.OutputFile, StoppedJob: job}, nil
 	}
 	var errMsg string
 	if cerr := ctx.Err(); cerr != nil {

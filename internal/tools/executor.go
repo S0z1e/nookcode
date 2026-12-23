@@ -54,6 +54,15 @@ type Executor struct {
 	// BashTimeout overrides the default 120s bash timeout (0 = default).
 	// Both BashTimeout and the per-call timeout argument cap at 600s.
 	BashTimeout time.Duration
+	// BashOutputInlineMaxBytes overrides the inline bash output byte budget
+	// (0 = default 8 KiB). The full output is always kept in OutputDir.
+	BashOutputInlineMaxBytes int
+	// BashOutputHeadLines overrides how many leading lines are kept inline
+	// for long bash outputs (0 = default 10).
+	BashOutputHeadLines int
+	// BashOutputTailLines overrides how many trailing lines are kept inline
+	// for long bash outputs (0 = default 30).
+	BashOutputTailLines int
 	// BashEnv names the inherited environment variables. nil uses OS basics;
 	// an empty list inherits none. Provider credentials require explicit opt-in.
 	BashEnv []string
