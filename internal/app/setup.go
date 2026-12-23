@@ -452,6 +452,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		DenyInsteadOfPrompt:  resolveBoolSetting(p.DenyInsteadOfPrompt, "OPENAI_DENY_INSTEAD_OF_PROMPT", cfg.DenyInsteadOfPrompt),
 		Headless:             p.Headless,
 		ContextLimit:         contextLimit,
+		ToolOutputPruning:    cfg.ToolOutputPruning != nil && *cfg.ToolOutputPruning,
 	}
 	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
 	if a.TUITheme == "" {

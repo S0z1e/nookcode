@@ -524,7 +524,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		pv = c.promptViewRepaired(out)
 		totalBytes, totalImages = estimatePromptStats(pv, defs)
 	} else {
-		totalBytes, totalImages = estimateRepairedPromptStats(out, defs, guidanceEnabled)
+		totalBytes, totalImages = estimateRepairedPromptStats(out, defs, guidanceEnabled, c.ToolOutputPruning)
 	}
 	tokensFor := func(nBytes int) int {
 		estimated := (nBytes+2)/3 + totalImages*2048
@@ -539,15 +539,13 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	pvValid := anchored
 	lastTokens := tokensFor(totalBytes)
 	callNames := make(map[string]string)
-	for i := 0; !reclaimed && i < newestBatch; i++ {
+	for i := 0; i < newestBatch; i++ {
 		for _, call := range out[i].ToolCalls {
 			callNames[call.ID] = call.Function.Name
 		}
-		stoppedFailure := false
-		for _, completed := range out[i].Observation.JobCompletions() {
-			stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
-		}
-		if out[i].Role != "tool" || out[i].ToolError || out[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[out[i].ToolCallID] == "ask_user" || len(out[i].Content) <= len(prunedToolResultPlaceholder) {
+	}
+	for i := 0; !reclaimed && i < newestBatch; i++ {
+		if !prunableToolResult(&out[i], callNames) {
 			continue
 		}
 		prevContent := out[i].Content

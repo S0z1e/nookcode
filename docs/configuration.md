@@ -286,7 +286,8 @@ To reduce initial prompt token overhead—especially when many MCP servers or bu
   "coreTools": ["read", "write", "edit", "bash", "grep", "glob", "load_skill"],
   "eagerTools": ["mcp__host__*"],
   "mcpLazyMount": true,
-  "mcpIdleMinutes": 15
+  "mcpIdleMinutes": 15,
+  "toolOutputPruning": false
 }
 ```
 
@@ -297,3 +298,4 @@ To reduce initial prompt token overhead—especially when many MCP servers or bu
 - **`disableSkillListing`**: When `true`, omits the auto-injected `.agents/skills/` listing from the system prompt (useful when an embedding host app injects its own skill list).
 - **`mcpLazyMount`**: When `true` (the default), MCP servers start on first tool use instead of at session start. Their tool catalog is cached in `~/.nook/mcp-state.json` (override with `NOOK_MCP_STATE`), so later sessions still see the tools without paying the subprocess and discovery cost. A server whose config changed, or that has no cache yet, is connected once to learn its tools. Set `false` to connect every server eagerly. Set `"keep": true` on an entry in `mcpServers` to keep that server mounted for the whole session.
 - **`mcpIdleMinutes`**: Idle minutes after which a lazily mounted MCP server is unloaded; its cached tools stay listed and the next call remounts it. Defaults to 15. `0` keeps servers mounted for the session.
+- **`toolOutputPruning`**: When `true`, tool outputs from turns before the latest user message are replaced with a short placeholder in the prompt (the session transcript keeps the full output). This saves context on long multi-turn runs but rewrites an already-sent prefix, which invalidates the provider prompt cache once per turn, so it is off by default. Errors, subtask receipts, stopped-job failures, and `ask_user` answers are never pruned.

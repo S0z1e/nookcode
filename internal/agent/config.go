@@ -57,10 +57,12 @@ type Config struct {
 	OnCompact      func(history []llm.Message, usage llm.Usage, archive string)
 	// MaxSteps bounds model steps per turn: 0 applies DefaultMaxSteps (50),
 	// positive values set that cap, and negative values disable the cap (unlimited).
-	MaxSteps     int
-	Session      *session.Store
-	Verification *verification.Policy
-	verifier     *verificationRun
+	MaxSteps int
+	// ToolOutputPruning ages tool outputs of earlier turns at render time.
+	ToolOutputPruning bool
+	Session           *session.Store
+	Verification      *verification.Policy
+	verifier          *verificationRun
 	// OnEvent receives every loop event; the caller renders them.
 	// (There is no OnText: streamed text arrives as TextDelta events.)
 	OnEvent func(Event)

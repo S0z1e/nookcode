@@ -191,6 +191,11 @@ type File struct {
 	// MCPServers configures external Model Context Protocol servers
 	// (stdio subprocesses or Streamable HTTP endpoints).
 	MCPServers map[string]mcp.ServerConfig `json:"mcpServers"`
+	// ToolOutputPruning replaces tool outputs from earlier turns with a short
+	// placeholder when building the prompt. Off by default: it rewrites an
+	// already sent prefix and so invalidates the provider prompt cache once
+	// per turn. Enable it when context pressure matters more than cache reuse.
+	ToolOutputPruning *bool `json:"toolOutputPruning,omitempty"`
 	// MCPLazyMount starts MCP servers on first tool use, reusing a cached
 	// tool catalog across runs. Defaults to true; false connects everything
 	// at startup like before.

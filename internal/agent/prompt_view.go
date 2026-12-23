@@ -128,7 +128,10 @@ func estimatePromptStats(msgs []llm.Message, defs []llm.ToolDef) (int, int) {
 // estimateRepairedPromptStats computes the exact estimatePromptStats of
 // c.promptViewRepaired(repaired) without allocating a copy when repaired has
 // no anchored stopped-job displays.
-func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled bool) (int, int) {
+func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled, pruneToolOutput bool) (int, int) {
+	if pruneToolOutput {
+		repaired = pruneOldToolResults(repaired)
+	}
 	totalBytes, images := toolDefsByteLen(defs), 0
 	for i := range repaired {
 		m := &repaired[i]
@@ -167,13 +170,58 @@ func hasAnchoredJob(msgs []llm.Message) bool {
 
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
 	out := stoppedResultsView(session.RepairToolBatches(msgs))
+	if c.ToolOutputPruning {
+		out = pruneOldToolResults(out)
+	}
 	truncateToolResultsInPlace(out, toolResultMaxChars)
 	return c.decoratePromptView(out)
 }
 
 func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
-	out := truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars)
+	out := stoppedResultsView(repaired)
+	if c.ToolOutputPruning {
+		out = pruneOldToolResults(out)
+	}
+	out = truncateToolResults(out, toolResultMaxChars)
 	return c.decoratePromptView(out)
+}
+
+// pruneOldToolResults replaces tool outputs from turns before the latest
+// turn-start user message with a short placeholder. The current turn is kept
+// whole on purpose: the reference implementation also ages older outputs
+// inside the current turn, but a sliding window would rewrite the already
+// sent prefix on every step, and the prompt cache depends on that prefix being
+// append-only. A new turn moves the boundary and the caller rebuilds.
+func pruneOldToolResults(msgs []llm.Message) []llm.Message {
+	lastTurn := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" && session.IsTurnStart(msgs[i]) {
+			lastTurn = i
+			break
+		}
+	}
+	if lastTurn <= 0 {
+		return msgs
+	}
+	callNames := make(map[string]string)
+	for i := 0; i < lastTurn; i++ {
+		for _, call := range msgs[i].ToolCalls {
+			callNames[call.ID] = call.Function.Name
+		}
+	}
+	out := msgs
+	copied := false
+	for i := 0; i < lastTurn; i++ {
+		if !prunableToolResult(&msgs[i], callNames) {
+			continue
+		}
+		if !copied {
+			out = append([]llm.Message(nil), msgs...)
+			copied = true
+		}
+		out[i].Content = prunedToolOutput(out[i].Content)
+	}
+	return out
 }
 
 func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
@@ -263,6 +311,11 @@ func (p *promptViewCache) render(c *Config, msgs []llm.Message) []llm.Message {
 	added := msgs[p.srcLen:]
 	for i := range added {
 		m := &added[i]
+		if c.ToolOutputPruning && m.Role == "user" && session.IsTurnStart(*m) {
+			// A new turn moves the pruning boundary into the cached
+			// prefix, so the append-only shortcut is no longer valid.
+			return p.rebuild(c, msgs, guidanceEnabled)
+		}
 		if (m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "") || m.Role == "__subtask_start__" {
 			return p.rebuild(c, msgs, guidanceEnabled)
 		}
