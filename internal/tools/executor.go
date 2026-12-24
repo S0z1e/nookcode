@@ -52,6 +52,7 @@ type Executor struct {
 	Guidance           *guidance.Resolver
 	Root               string
 	editMu             editMutex
+	snapshotsMu        sync.Mutex
 	snapshots          map[string][32]byte
 	// BashTimeout overrides the default 120s bash timeout (0 = default).
 	// Both BashTimeout and the per-call timeout argument cap at 600s.
@@ -375,12 +376,16 @@ func (e *Executor) snapshotPath(path string) string {
 }
 
 func (e *Executor) rememberSnapshot(path string, digest [32]byte) {
+	e.snapshotsMu.Lock()
 	if e.snapshots == nil {
 		e.snapshots = map[string][32]byte{}
 	}
 	e.snapshots[e.snapshotPath(path)] = digest
+	e.snapshotsMu.Unlock()
 }
 
 func (e *Executor) invalidateSnapshot(path string) {
+	e.snapshotsMu.Lock()
 	delete(e.snapshots, e.snapshotPath(path))
+	e.snapshotsMu.Unlock()
 }

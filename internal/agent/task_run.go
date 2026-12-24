@@ -34,6 +34,7 @@ type taskRun struct {
 	lastText        string
 	stopBlocks      int
 	warnOnDoomLoop  bool
+	prefetch        *readOnlyPrefetch
 }
 
 type toolCallAction int

@@ -106,7 +106,11 @@ func (t *taskRun) dispatchTool(toolCtx context.Context, tc *llm.ToolCall, argsJS
 			t.pending = append(t.pending, pendingJob{job: o.job})
 		}
 	default:
-		o.res, o.err = t.c.Exec.Dispatch(toolCtx, tc.Function.Name, argsJSON)
+		if res, err, ok := t.takePrefetched(inv.CallIndex, argsJSON); ok {
+			o.res, o.err = res, err
+		} else {
+			o.res, o.err = t.c.Exec.Dispatch(toolCtx, tc.Function.Name, argsJSON)
+		}
 	}
 	return o, false, nil
 }
