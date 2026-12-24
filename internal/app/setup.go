@@ -336,10 +336,21 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		}()
 	}
 	if wantMCP {
+		lazyMount := true
+		if cfg.MCPLazyMount != nil {
+			lazyMount = *cfg.MCPLazyMount
+		}
+		idleTimeout := mcp.DefaultIdleTimeout
+		if cfg.MCPIdleMinutes != nil {
+			idleTimeout = time.Duration(*cfg.MCPIdleMinutes) * time.Minute
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mcpMgr = mcp.Connect(ctx, cfg.MCPServers, absRoot)
+			mcpMgr = mcp.ConnectWithOptions(ctx, cfg.MCPServers, absRoot, mcp.Options{
+				LazyMount:   lazyMount,
+				IdleTimeout: idleTimeout,
+			})
 		}()
 	}
 	wg.Wait()

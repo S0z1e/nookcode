@@ -329,3 +329,25 @@ To reduce initial prompt token overhead—especially when many MCP servers or bu
 - **`coreTools`**: Optional override for the default 7 eager built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `load_skill`) when `deferredTools` is enabled. For minimal chat/assistant roles, set e.g. `["read", "bash", "load_skill"]`.
 - **`eagerTools`**: Additional tool names or `*`-suffixed prefixes kept directly on the wire even when `deferredTools` is enabled (e.g. high-frequency host MCP tools).
 - **`disableSkillListing`**: When `true`, omits the auto-injected `.agents/skills/` listing from the system prompt (useful when an embedding host app injects its own skill list).
+
+## MCP Lazy Mounting & Idle Unloading
+
+By default, `nookcode` caches each MCP server's discovered tool catalog in `~/.nook/mcp-state.json` (overridable via `NOOK_MCP_STATE`), keyed by server name and a hash of its configuration. On subsequent sessions, unchanged servers are registered from the cache without spawning their subprocesses until a tool is actually called, and idle clients are unloaded after a timeout while keeping their tools registered:
+
+```json
+{
+  "mcpLazyMount": true,
+  "mcpIdleMinutes": 15,
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "keep": true
+    }
+  }
+}
+```
+
+- **`mcpLazyMount`** (default `true`): When `true`, unchanged non-`keep` MCP servers register cached tools at startup and mount on demand on first tool call. Set to `false` to restore eager startup for all servers.
+- **`mcpIdleMinutes`** (default `15`): Minutes of inactivity before unloading an unused non-`keep` MCP client. Set to `0` to never unload idle clients. Active in-flight calls are never torn down mid-flight.
+- **`mcpServers.<name>.keep`** (default `false`): Pins an individual MCP server so it connects eagerly at startup and is never unloaded when idle.
