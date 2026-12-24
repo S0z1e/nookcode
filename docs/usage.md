@@ -564,6 +564,8 @@
   UI code.
 - Interactive REPL commands include `/help`, `/status`, `/attach`, `/image`,
   `/model`, `/permissions`, `/sessions [search <query>]`, `/resume`, `/rename`,
+  `/trash [list|restore <id>|purge <id>|purge-expired]` (manages deleted
+  sessions archived under `~/.nook/trash/sessions/` with a 30-day TTL),
   `/skill:<name>`, `/plugins`, `/usage`, `/jobs`, `/todo`, `/prune-artifacts`,
   `/export [path]` (exports current session transcript to Markdown inside the
   workspace), `/clear`, `/compact`, `/undo` (reverts file edits from the last

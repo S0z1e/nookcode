@@ -89,6 +89,8 @@ type Request struct {
 	JobID string `json:"job_id,omitempty"`
 	// InvocationID selects the delegate call for cancel_subtask.
 	InvocationID string `json:"invocation_id,omitempty"`
+	// TrashID identifies a trashed session entry for restore_trash and purge_trash.
+	TrashID string `json:"trash_id,omitempty"`
 }
 
 // Response is the reply to one request, correlated by ID. Type is "response"
@@ -246,6 +248,7 @@ type (
 	pruneResponse struct {
 		DeletedBlobs   int   `json:"deleted_blobs"`
 		ReclaimedBytes int64 `json:"reclaimed_bytes"`
+		PurgedTrash    int   `json:"purged_trash,omitempty"`
 	}
 	undoResponse struct {
 		Restored []string `json:"restored"`
@@ -275,6 +278,19 @@ type (
 	deleteResponse struct {
 		Deleted bool   `json:"deleted"`
 		Session string `json:"session"`
+	}
+	restoreTrashResponse struct {
+		Restored bool   `json:"restored"`
+		ID       string `json:"id"`
+		Session  string `json:"session"`
+	}
+	purgeTrashResponse struct {
+		Purged bool   `json:"purged"`
+		ID     string `json:"id"`
+	}
+	purgeExpiredTrashResponse struct {
+		Purged         int   `json:"purged"`
+		ReclaimedBytes int64 `json:"reclaimed_bytes"`
 	}
 	toolModeResponse struct {
 		ToolMode string `json:"tool_mode"`
@@ -350,6 +366,16 @@ type sessionRow struct {
 	Modified string `json:"modified"`
 	Preview  string `json:"preview"`
 	Current  bool   `json:"current"`
+}
+
+type trashRow struct {
+	ID        string `json:"id"`
+	SessionID string `json:"session_id,omitempty"`
+	DeletedAt string `json:"deleted_at,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	Bytes     int64  `json:"bytes,omitempty"`
+	Corrupt   bool   `json:"corrupt,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 type sessionMatchRow struct {

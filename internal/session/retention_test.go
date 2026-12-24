@@ -53,6 +53,17 @@ func TestArtifactRetentionPreservesArchiveReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err = PruneArtifacts(context.Background(), now)
+	if err != nil || report.DeletedBlobs != 0 {
+		t.Fatalf("deleted image referenced by trashed session: %+v %v", report, err)
+	}
+	trashed, err := ListTrash()
+	if err != nil || len(trashed) != 1 {
+		t.Fatalf("expected 1 trash entry: %+v %v", trashed, err)
+	}
+	if err := PurgeTrash(trashed[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	report, err = PruneArtifacts(context.Background(), now)
 	if err != nil || report.DeletedBlobs != 1 || report.ReclaimedBytes != 8 {
 		t.Fatalf("orphan not reclaimed: %+v %v", report, err)
 	}
