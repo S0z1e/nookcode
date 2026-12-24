@@ -415,8 +415,12 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if len(cfg.DisabledTools) > 0 {
 		a.allTools = agent.FilterDisabledTools(a.allTools, cfg.DisabledTools)
 	}
+	deferTools := len(mcpTools) > 0
+	if cfg.DeferredTools != nil {
+		deferTools = *cfg.DeferredTools
+	}
 	var deferredTools []llm.ToolDef
-	if cfg.DeferredTools != nil && *cfg.DeferredTools {
+	if deferTools {
 		a.allTools, deferredTools = agent.PartitionDeferredToolsWithCore(a.allTools, cfg.CoreTools, cfg.EagerTools)
 		system += agent.BuildDeferredDirectory(deferredTools)
 	}
