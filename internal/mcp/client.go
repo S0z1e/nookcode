@@ -26,6 +26,7 @@ type ServerConfig struct {
 	Headers        map[string]string `json:"headers,omitempty"`
 	Disabled       bool              `json:"disabled,omitempty"`
 	TimeoutSeconds int               `json:"timeoutSeconds,omitempty"`
+	Keep           bool              `json:"keep,omitempty"`
 }
 
 // Tool describes one tool exposed by an MCP server.
