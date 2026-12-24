@@ -96,3 +96,24 @@ func TestReferenceRejectsSymlinkEscape(t *testing.T) {
 		t.Fatal("listed outside reference directory")
 	}
 }
+
+func TestListingBoundsDescriptionAndTotalBytes(t *testing.T) {
+	longDesc := strings.Repeat("word ", 60)
+	list := make([]Skill, 120)
+	for i := range list {
+		list[i] = Skill{
+			Name:        strings.Repeat("s", 12) + string(rune('a'+(i%26))),
+			Description: longDesc,
+		}
+	}
+	out := Listing(list)
+	if len(out) > maxSkillListingBytes+256 {
+		t.Fatalf("Listing too large: %d bytes", len(out))
+	}
+	if !strings.Contains(out, "more skills") {
+		t.Fatalf("expected truncation summary in bounded listing: %q", out)
+	}
+	if !strings.Contains(out, "…") {
+		t.Fatalf("expected long description truncation ellipsis")
+	}
+}

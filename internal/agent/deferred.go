@@ -106,6 +106,8 @@ func PartitionDeferredToolsWithCore(all []llm.ToolDef, coreTools, eagerPatterns 
 	return eager, deferred
 }
 
+const maxDeferredDirectoryBytes = 8 * 1024
+
 // BuildDeferredDirectory renders a compact one-line-per-tool index for the
 // system prompt so the model knows which deferred tools exist without paying
 // their full JSON schema cost on every turn.
@@ -115,13 +117,19 @@ func BuildDeferredDirectory(deferred []llm.ToolDef) string {
 	}
 	var b strings.Builder
 	b.WriteString("\n\nDeferred tools (call tool_search to inspect full JSON schema, then tool_call to invoke):\n")
-	for _, d := range deferred {
+	for i, d := range deferred {
 		summary := firstSentence(d.Function.Description, 100)
+		var line string
 		if summary == "" {
-			fmt.Fprintf(&b, "- %s\n", d.Function.Name)
+			line = fmt.Sprintf("- %s\n", d.Function.Name)
 		} else {
-			fmt.Fprintf(&b, "- %s: %s\n", d.Function.Name, summary)
+			line = fmt.Sprintf("- %s: %s\n", d.Function.Name, summary)
 		}
+		if b.Len()+len(line) > maxDeferredDirectoryBytes && i > 0 {
+			fmt.Fprintf(&b, "... and %d more deferred tools (use tool_search to discover them)\n", len(deferred)-i)
+			break
+		}
+		b.WriteString(line)
 	}
 	return b.String()
 }

@@ -202,15 +202,44 @@ func (s Skill) LoadReference(rel string) (string, error) {
 	return string(data), nil
 }
 
-// Listing renders the compact listing injected into the system prompt.
+const (
+	maxSkillDescRunes    = 120
+	maxSkillListingBytes = 6 * 1024
+)
+
+func compactSkillDesc(s string) string {
+	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > maxSkillDescRunes {
+		return strings.TrimSpace(string(runes[:maxSkillDescRunes-1])) + "…"
+	}
+	return s
+}
+
+// Listing renders the compact listing injected into the system prompt,
+// bounded so large skill collections cannot bloat every turn's prompt.
 func Listing(skills []Skill) string {
 	if len(skills) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("\n\nAvailable skills (call load_skill with the name to read the full instructions, or the user can /skill:<name>):\n")
-	for _, sk := range skills {
-		fmt.Fprintf(&b, "- %s: %s\n", sk.Name, sk.Description)
+	for i, sk := range skills {
+		desc := compactSkillDesc(sk.Description)
+		var line string
+		if desc == "" {
+			line = fmt.Sprintf("- %s\n", sk.Name)
+		} else {
+			line = fmt.Sprintf("- %s: %s\n", sk.Name, desc)
+		}
+		if b.Len()+len(line) > maxSkillListingBytes && i > 0 {
+			fmt.Fprintf(&b, "... and %d more skills (call load_skill with the skill name)\n", len(skills)-i)
+			break
+		}
+		b.WriteString(line)
 	}
 	return b.String()
 }
