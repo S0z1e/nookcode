@@ -237,6 +237,34 @@ func (r *Runner) printSessions() {
 	r.Print("/resume <id> to switch, /rename <old> <new> to rename.")
 }
 
+// printTrash lists deleted sessions in trash, newest first.
+func (r *Runner) printTrash() {
+	list, err := session.ListTrash()
+	if err != nil {
+		r.Print("[error] %v", err)
+		return
+	}
+	if len(list) == 0 {
+		r.Print("Trash is empty.")
+		return
+	}
+	r.Print("Trashed sessions (newest first):")
+	for _, entry := range list {
+		if entry.Corrupt {
+			r.Print("  %s  [corrupt]  %s", entry.ID, entry.Error)
+			continue
+		}
+		r.Print("  %s  session=%s  deleted=%s  expires=%s  %d bytes",
+			entry.ID,
+			entry.SessionID,
+			entry.DeletedAt.Local().Format("2006-01-02 15:04"),
+			entry.ExpiresAt.Local().Format("2006-01-02 15:04"),
+			entry.Bytes,
+		)
+	}
+	r.Print("/trash restore <id> to restore, /trash purge <id> or /trash purge-expired to remove permanently.")
+}
+
 func (r *Runner) printSessionSearch(query string) {
 	if query == "" {
 		r.Print("Usage: /sessions search <query>")

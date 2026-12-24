@@ -56,6 +56,72 @@ func retentionPaths() ([]string, error) {
 			paths = append(paths, filepath.Join(dir, child.Name()))
 		}
 	}
+
+	// Include trashed session data so image blobs referenced by recoverable
+	// sessions are not pruned while in trash.
+	trashDir := TrashDir()
+	trashEntries, err := os.ReadDir(trashDir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, te := range trashEntries {
+		if !te.IsDir() || len(te.Name()) == 0 || te.Name()[0] == '.' {
+			continue
+		}
+		dataDir := filepath.Join(trashDir, te.Name(), "data")
+		st, err := os.Lstat(dataDir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !st.IsDir() {
+			continue
+		}
+		f, err := os.OpenFile(dataDir, os.O_RDONLY|metadataReadFlags, 0)
+		if err != nil {
+			return nil, err
+		}
+		items, err := readArtifactEntries(f, remaining)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		remaining -= len(items)
+		for _, item := range items {
+			itemPath := filepath.Join(dataDir, item.Name())
+			paths = append(paths, itemPath)
+			if !item.IsDir() || ValidateSessionID(item.Name()) != nil {
+				continue
+			}
+			subDir := filepath.Join(itemPath, subtaskDir)
+			sst, err := os.Lstat(subDir)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !sst.IsDir() {
+				continue
+			}
+			sf, err := os.OpenFile(subDir, os.O_RDONLY|metadataReadFlags, 0)
+			if err != nil {
+				return nil, err
+			}
+			children, err := readArtifactEntries(sf, remaining)
+			sf.Close()
+			if err != nil {
+				return nil, err
+			}
+			remaining -= len(children)
+			for _, child := range children {
+				paths = append(paths, filepath.Join(subDir, child.Name()))
+			}
+		}
+	}
+
 	return paths, nil
 }
 
@@ -63,6 +129,7 @@ type PruneReport struct {
 	DeletedBlobs      int   `json:"deleted_blobs"`
 	ReclaimedBytes    int64 `json:"reclaimed_bytes"`
 	DeletedReplayLogs int   `json:"deleted_replay_logs,omitempty"`
+	PurgedTrash       int   `json:"purged_trash,omitempty"`
 }
 
 // Checkpoints store structured facts in a JSON string. Compaction can
@@ -136,6 +203,12 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 	} else if !os.IsNotExist(err) {
 		return report, err
 	}
+	purgedTrash, trashBytes, err := purgeExpiredTrashLocked(now)
+	if err != nil {
+		return report, err
+	}
+	report.PurgedTrash = purgedTrash
+	report.ReclaimedBytes += trashBytes
 	base, err := os.OpenRoot(filepath.Dir(Dir()))
 	if err != nil {
 		return report, err

@@ -72,6 +72,8 @@ func slashToRequest(id string, cmd app.SlashCommand) Request {
 		}
 	case "search_sessions":
 		ctrl.Query = cmd.Arg
+	case "restore_trash", "purge_trash":
+		ctrl.TrashID = cmd.Arg
 	case "stop_job":
 		ctrl.JobID = cmd.Arg
 	case "rollback":
@@ -171,6 +173,30 @@ func (s *Server) handleQuery(req Request) {
 		s.respond(req, struct {
 			Matches []sessionMatchRow `json:"matches"`
 		}{Matches: rows}, nil)
+	case "list_trash":
+		list, err := session.ListTrash()
+		if err != nil {
+			s.respond(req, nil, err)
+			return
+		}
+		rows := make([]trashRow, 0, len(list))
+		for _, entry := range list {
+			row := trashRow{
+				ID:        entry.ID,
+				SessionID: entry.SessionID,
+				Bytes:     entry.Bytes,
+				Corrupt:   entry.Corrupt,
+				Error:     entry.Error,
+			}
+			if !entry.Corrupt && !entry.DeletedAt.IsZero() {
+				row.DeletedAt = entry.DeletedAt.Format(time.RFC3339)
+				row.ExpiresAt = entry.ExpiresAt.Format(time.RFC3339)
+			}
+			rows = append(rows, row)
+		}
+		s.respond(req, struct {
+			Entries []trashRow `json:"entries"`
+		}{Entries: rows}, nil)
 	case "list_plugins":
 		s.respond(req, struct {
 			Plugins []pluginRow `json:"plugins"`
@@ -299,7 +325,7 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 	switch req.Type {
 	case "prune_artifacts":
 		report, err := session.PruneArtifacts(ctx, time.Now())
-		return pruneResponse{DeletedBlobs: report.DeletedBlobs, ReclaimedBytes: report.ReclaimedBytes}, false, err
+		return pruneResponse{DeletedBlobs: report.DeletedBlobs, ReclaimedBytes: report.ReclaimedBytes, PurgedTrash: report.PurgedTrash}, false, err
 	case "clear":
 		if err := s.runner.ClearHistory(); err != nil {
 			return nil, false, err
@@ -404,6 +430,29 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 			return nil, false, err
 		}
 		return deleteResponse{Deleted: true, Session: req.Session}, false, nil
+	case "restore_trash":
+		if req.TrashID == "" {
+			return nil, false, fmt.Errorf(`restore_trash needs {"trash_id": id}`)
+		}
+		sid, err := session.RestoreTrash(req.TrashID)
+		if err != nil {
+			return nil, false, err
+		}
+		return restoreTrashResponse{Restored: true, ID: req.TrashID, Session: sid}, false, nil
+	case "purge_trash":
+		if req.TrashID == "" {
+			return nil, false, fmt.Errorf(`purge_trash needs {"trash_id": id}`)
+		}
+		if err := session.PurgeTrash(req.TrashID); err != nil {
+			return nil, false, err
+		}
+		return purgeTrashResponse{Purged: true, ID: req.TrashID}, false, nil
+	case "purge_expired_trash":
+		n, reclaimed, err := session.PurgeExpiredTrash(time.Now())
+		if err != nil {
+			return nil, false, err
+		}
+		return purgeExpiredTrashResponse{Purged: n, ReclaimedBytes: reclaimed}, false, nil
 	case "set_tool_mode":
 		if err := s.app.SetToolMode(agent.ToolMode(req.Mode)); err != nil {
 			return nil, false, err

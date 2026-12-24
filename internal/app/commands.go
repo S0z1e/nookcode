@@ -56,6 +56,7 @@ var builtinSlashCommands = []SlashCommandSpec{
 	{Name: "/sessions", Usage: "/sessions [search <q>]", Description: "List saved sessions or search transcripts by keyword", Subcommands: []string{"search"}, TakesArg: true, RPCType: "list_sessions", Kind: SlashReadOnly},
 	{Name: "/resume", Usage: "/resume <id>", Description: "Switch to an existing session", TakesArg: true, RPCType: "resume_session", Kind: SlashControl},
 	{Name: "/rename", Usage: "/rename <old> <new>", Description: "Rename a session", TakesArg: true, RPCType: "rename_session", Kind: SlashControl},
+	{Name: "/trash", Usage: "/trash [list|restore <id>|purge <id>|purge-expired]", Description: "List, restore, or purge deleted sessions in trash", Subcommands: []string{"list", "restore", "purge", "purge-expired"}, TakesArg: true, RPCType: "list_trash", Kind: SlashReadOnly},
 	{Name: "/skill", Usage: "/skill:<name>", Description: "Load a discovered skill into the session", TakesArg: true, RPCType: "skill", Kind: SlashControl},
 	{Name: "/plugins", Usage: "/plugins", Description: "List loaded JS plugins", RPCType: "list_plugins", Kind: SlashReadOnly},
 	{Name: "/todo", Aliases: []string{"/todos"}, Usage: "/todo", Description: "Show the current session's task checklist", RPCType: "todos", Kind: SlashReadOnly},
@@ -150,6 +151,35 @@ func ParseSlashCommand(line string) (SlashCommand, bool) {
 			return SlashCommand{Name: "/rename", Arg: arg, RPCType: "rename_session", Kind: SlashControl, UsageErr: "Usage: /rename <old> <new>."}, true
 		}
 		return SlashCommand{Name: "/rename", Arg: arg, RPCType: "rename_session", Kind: SlashControl}, true
+	case "/trash":
+		if arg == "" {
+			return SlashCommand{Name: "/trash", RPCType: "list_trash", Kind: SlashReadOnly}, true
+		}
+		fields := strings.Fields(arg)
+		switch fields[0] {
+		case "list":
+			if len(fields) != 1 {
+				return SlashCommand{Name: "/trash", Subcommand: "list", RPCType: "list_trash", Kind: SlashReadOnly, UsageErr: "Usage: /trash [list|restore <id>|purge <id>|purge-expired]"}, true
+			}
+			return SlashCommand{Name: "/trash", Subcommand: "list", RPCType: "list_trash", Kind: SlashReadOnly}, true
+		case "restore":
+			if len(fields) != 2 {
+				return SlashCommand{Name: "/trash", Subcommand: "restore", RPCType: "restore_trash", Kind: SlashControl, UsageErr: "Usage: /trash restore <id>"}, true
+			}
+			return SlashCommand{Name: "/trash", Subcommand: "restore", Arg: fields[1], RPCType: "restore_trash", Kind: SlashControl}, true
+		case "purge":
+			if len(fields) != 2 {
+				return SlashCommand{Name: "/trash", Subcommand: "purge", RPCType: "purge_trash", Kind: SlashControl, UsageErr: "Usage: /trash purge <id>"}, true
+			}
+			return SlashCommand{Name: "/trash", Subcommand: "purge", Arg: fields[1], RPCType: "purge_trash", Kind: SlashControl}, true
+		case "purge-expired":
+			if len(fields) != 1 {
+				return SlashCommand{Name: "/trash", Subcommand: "purge-expired", RPCType: "purge_expired_trash", Kind: SlashControl, UsageErr: "Usage: /trash purge-expired"}, true
+			}
+			return SlashCommand{Name: "/trash", Subcommand: "purge-expired", RPCType: "purge_expired_trash", Kind: SlashControl}, true
+		default:
+			return SlashCommand{}, false
+		}
 	case "/plugins":
 		if arg != "" {
 			return SlashCommand{}, false
@@ -296,6 +326,29 @@ func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, han
 			r.Print("[error] %v", err)
 		} else {
 			r.Print("Renamed session %s → %s.", args[0], args[1])
+		}
+	case "/trash":
+		switch cmd.Subcommand {
+		case "", "list":
+			r.printTrash()
+		case "restore":
+			if sid, err := session.RestoreTrash(cmd.Arg); err != nil {
+				r.Print("[error] %v", err)
+			} else {
+				r.Print("Restored session %s from trash %s.", sid, cmd.Arg)
+			}
+		case "purge":
+			if err := session.PurgeTrash(cmd.Arg); err != nil {
+				r.Print("[error] %v", err)
+			} else {
+				r.Print("Purged trash entry %s.", cmd.Arg)
+			}
+		case "purge-expired":
+			if n, reclaimed, err := session.PurgeExpiredTrash(time.Now()); err != nil {
+				r.Print("[error] %v", err)
+			} else {
+				r.Print("Purged %d expired trash entry(ies) (%d bytes reclaimed).", n, reclaimed)
+			}
 		}
 	case "/export":
 		if written, err := r.ExportMarkdown(cmd.Arg); err != nil {
