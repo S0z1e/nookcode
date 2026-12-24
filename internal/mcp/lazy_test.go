@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -342,5 +343,52 @@ func TestInFlightProtectionPreventsMidFlightUnload(t *testing.T) {
 	}
 	if mgr.Mounted("slowsrv") {
 		t.Fatal("expected server to unload after idle timeout post-call")
+	}
+}
+
+func TestConcurrentLazyMountSingleflight(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "mcp-state.json")
+	srv, initCount, listCount, callCount := newCountingHTTPMCPServer(t, "burst", nil, nil)
+	cfgs := map[string]mcp.ServerConfig{
+		"demo": {URL: srv.URL},
+	}
+
+	// Populate cache on run 1.
+	m1 := mcp.ConnectWithOptions(ctx, cfgs, t.TempDir(), mcp.Options{LazyMount: true, StatePath: statePath})
+	_ = m1.Close()
+
+	// Run 2 hits cache and mounts on demand; 6 concurrent calls must share one mount.
+	m2 := mcp.ConnectWithOptions(ctx, cfgs, t.TempDir(), mcp.Options{LazyMount: true, StatePath: statePath})
+	defer m2.Close()
+
+	const workers = 6
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			out, err := m2.Call(ctx, "mcp__demo__burst", `{}`)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if out != "ok:burst" {
+				errs <- context.DeadlineExceeded
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Call failed: %v", err)
+	}
+	if initCount.Load() != 2 || listCount.Load() != 2 || callCount.Load() != workers {
+		t.Fatalf("singleflight mount: init=%d list=%d call=%d, want 2, 2, %d",
+			initCount.Load(), listCount.Load(), callCount.Load(), workers)
 	}
 }
