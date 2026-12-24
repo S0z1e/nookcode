@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -137,8 +139,40 @@ type Executor struct {
 	sandboxRootKey      string
 	sandboxRootResolved string
 
+	rgLookupMu  sync.Mutex
+	rgLookupEnv string
+	rgPath      string
+	rgFound     bool
+
 	cacheOnce  sync.Once
 	fetchCache *webfetchCache
+}
+
+// lookupRG resolves and caches the ripgrep binary path keyed by PATH so
+// repeated grep/glob calls avoid repeated PATH scans while staying accurate if
+// PATH changes (e.g., in tests).
+func (e *Executor) lookupRG() (string, bool) {
+	pathEnv := os.Getenv("PATH")
+	e.rgLookupMu.Lock()
+	if e.rgLookupEnv == pathEnv && (e.rgFound || e.rgPath == "-") {
+		p, ok := e.rgPath, e.rgFound
+		e.rgLookupMu.Unlock()
+		return p, ok
+	}
+	e.rgLookupMu.Unlock()
+
+	p, err := exec.LookPath("rg")
+	found := err == nil
+	cached := p
+	if !found {
+		cached = "-"
+	}
+	e.rgLookupMu.Lock()
+	e.rgLookupEnv = pathEnv
+	e.rgPath = cached
+	e.rgFound = found
+	e.rgLookupMu.Unlock()
+	return p, found
 }
 
 // webfetchCache returns the executor's page cache, creating it on
