@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"nook/internal/fileguard"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+var errSearchEarlyStop = errors.New("search early stop")
 
 const (
 	// DefaultMaxMatches is the default cap on reported matches.
@@ -101,7 +104,7 @@ func (e *Executor) grepResult(ctx context.Context, a GrepArgs) (ToolResult, erro
 		ctxLines = 5
 	}
 
-	if _, err := exec.LookPath("rg"); err == nil {
+	if _, ok := e.lookupRG(); ok {
 		return e.grepRgMode(ctx, target, a, maxMatches, ctxLines, outputFileMode)
 	}
 	out, err := e.grepFallbackMode(ctx, target, a, maxMatches, ctxLines, outputFileMode)
@@ -122,6 +125,8 @@ func (e *Executor) grepRgMode(ctx context.Context, dir string, a GrepArgs, maxMa
 		// Session output logs live under hidden dirs (e.g. ~/.nook/...).
 		args = append(args, "--no-ignore", "--hidden")
 	} else {
+		// Guard against minified single-line files blowing up JSON parsing and context.
+		args = append(args, "--max-columns=500", "--max-columns-preview")
 		if a.Include != "" {
 			args = append(args, "-g", a.Include)
 		}
@@ -136,9 +141,21 @@ func (e *Executor) grepRgMode(ctx context.Context, dir string, a GrepArgs, maxMa
 	if outputFileMode {
 		matches.maxLineBytes = maxOutputFileGrepLineBytes
 	}
+	earlyStopAt := max(maxMatches*10, 1000)
 	truncated, err := e.streamGrep(ctx, "rg", args, func(line string) error {
 		// Fast-skip standard rg --json metadata lines without allocating or unmarshaling.
 		if strings.HasPrefix(line, `{"type":"begin",`) || strings.HasPrefix(line, `{"type":"end",`) || strings.HasPrefix(line, `{"type":"summary",`) {
+			return nil
+		}
+		// Once we have collected maxMatches and no trailing context is needed,
+		// avoid JSON unmarshaling for overflow hits and stop early on huge matches.
+		if matches.total >= maxMatches && ctxLines == 0 {
+			if strings.HasPrefix(line, `{"type":"match",`) {
+				matches.total++
+				if matches.total >= earlyStopAt {
+					return errSearchEarlyStop
+				}
+			}
 			return nil
 		}
 		var ev struct {
@@ -160,6 +177,9 @@ func (e *Executor) grepRgMode(ctx context.Context, dir string, a GrepArgs, maxMa
 			return nil
 		}
 		matches.add(ev.Data.Path.Text, ev.Data.LineNumber, strings.TrimRight(ev.Data.Lines.Text, "\n"), ev.Type == "context")
+		if matches.total >= earlyStopAt {
+			return errSearchEarlyStop
+		}
 		return nil
 	})
 	return matches.result(a.Pattern, truncated, err != nil), err
@@ -255,6 +275,10 @@ func (e *Executor) streamSearch(ctx context.Context, binary string, args []strin
 				line = line[:len(line)-1]
 			}
 			if readErr = consume(line); readErr != nil {
+				if errors.Is(readErr, errSearchEarlyStop) {
+					truncated = true
+					readErr = nil
+				}
 				break
 			}
 		}

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"nook/internal/fileguard"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -43,7 +42,7 @@ func (e *Executor) globResult(ctx context.Context, a GlobArgs) (ToolResult, erro
 		limit = DefaultGlobLimit
 	}
 	limit = min(limit, MaxGlobLimit)
-	if _, err := exec.LookPath("rg"); err == nil {
+	if _, ok := e.lookupRG(); ok {
 		return e.globRgResult(ctx, dir, a.Pattern, limit)
 	}
 	r, err := e.globWalkResult(ctx, dir, a.Pattern, limit)
@@ -108,30 +107,35 @@ func (e *Executor) globWalkResult(ctx context.Context, dir, pattern string, limi
 		if err != nil {
 			return err
 		}
-		defer f.Close()
 		info, err := f.Stat()
 		if err != nil {
+			_ = f.Close()
 			return err
 		}
 		if !info.IsDir() {
+			_ = f.Close()
 			slash := filepath.ToSlash(path)
 			if matchGlobSegs(pSegs, slash) {
 				paths.add(slash)
 			}
 			return nil
 		}
+		var subdirs []string
 		for {
 			if err := ctx.Err(); err != nil {
+				_ = f.Close()
 				return err
 			}
 			entries, err := f.ReadDir(256)
 			for _, entry := range entries {
 				if err := ctx.Err(); err != nil {
+					_ = f.Close()
 					return err
 				}
 				scanned++
 				if scanned > maxDirectoryEntries {
 					truncated = true
+					_ = f.Close()
 					return nil
 				}
 				name := entry.Name()
@@ -140,12 +144,7 @@ func (e *Executor) globWalkResult(ctx context.Context, dir, pattern string, limi
 					if name == ".git" || name == "node_modules" || strings.HasPrefix(name, ".") {
 						continue
 					}
-					if err := walk(child, depth+1); err != nil {
-						return err
-					}
-					if truncated {
-						return nil
-					}
+					subdirs = append(subdirs, child)
 				} else {
 					slash := filepath.ToSlash(child)
 					if matchGlobSegs(pSegs, slash) {
@@ -154,12 +153,23 @@ func (e *Executor) globWalkResult(ctx context.Context, dir, pattern string, limi
 				}
 			}
 			if err == io.EOF {
-				return nil
+				break
 			}
 			if err != nil {
+				_ = f.Close()
 				return err
 			}
 		}
+		_ = f.Close()
+		for _, child := range subdirs {
+			if err := walk(child, depth+1); err != nil {
+				return err
+			}
+			if truncated {
+				return nil
+			}
+		}
+		return nil
 	}
 	err = walk(rel, 0)
 	return globPathsResult(paths, pattern, truncated, err != nil), err

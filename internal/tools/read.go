@@ -38,10 +38,10 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := e.editMu.LockContext(ctx); err != nil {
+	if err := e.editMu.RLockContext(ctx); err != nil {
 		return "", err
 	}
-	defer e.editMu.Unlock()
+	defer e.editMu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

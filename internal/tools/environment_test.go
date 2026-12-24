@@ -83,3 +83,17 @@ func TestSandboxProbeUsesFilteredEnvironment(t *testing.T) {
 		t.Fatalf("probe inherited provider/bootstrap environment: %v", err)
 	}
 }
+
+func TestBashDefaultEnvironmentInjectsNonInteractiveDefaults(t *testing.T) {
+	e := &Executor{Root: t.TempDir()}
+	out, err := e.Bash(context.Background(), BashArgs{
+		Command: `printf '%s|%s|%s|%s' "${PAGER-}" "${GIT_PAGER-}" "${GIT_TERMINAL_PROMPT-}" "${DEBIAN_FRONTEND-}"`,
+		Timeout: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "cat|cat|0|noninteractive" {
+		t.Fatalf("unexpected non-interactive defaults: %q", out)
+	}
+}
