@@ -37,11 +37,17 @@ func MergeWithEviction(previous State, d Delta) (State, error) {
 
 // MergeWithEvictionStats is MergeWithEviction returning structured eviction counts.
 func MergeWithEvictionStats(previous State, d Delta) (State, EvictionStats, error) {
+	return MergeWithBudgetStats(previous, d, MaxBytes)
+}
+
+// MergeWithBudgetStats merges d onto previous and bounds the result to
+// maxBytes (clamped to MaxBytes), returning structured eviction counts.
+func MergeWithBudgetStats(previous State, d Delta, maxBytes int) (State, EvictionStats, error) {
 	merged, err := MergeUnbounded(previous, d)
 	if err != nil {
 		return State{}, EvictionStats{}, err
 	}
-	return finalizeOwnedWithEvictionStats(&merged)
+	return finalizeOwnedWithBudgetStats(&merged, normalizeBudget(maxBytes))
 }
 
 // MergeUnbounded applies Delta onto previous without enforcing checkpoint-wide
@@ -95,18 +101,31 @@ func MergeUnboundedBatch(previous State, deltas []Delta) (State, error) {
 // FinalizeWithEvictionStats bounds constraints and evicts/compacts historical
 // records as needed so s fits within MaxEntries and MaxBytes.
 func FinalizeWithEvictionStats(s State) (State, EvictionStats, error) {
+	return FinalizeWithBudgetStats(s, MaxBytes)
+}
+
+// FinalizeWithBudgetStats bounds constraints and evicts/compacts historical
+// records as needed so s fits within MaxEntries and maxBytes (clamped to MaxBytes).
+func FinalizeWithBudgetStats(s State, maxBytes int) (State, EvictionStats, error) {
 	out := Clone(s)
 	if err := preparePreviousState(&out, false); err != nil {
 		return State{}, EvictionStats{}, err
 	}
-	return finalizeOwnedWithEvictionStats(&out)
+	return finalizeOwnedWithBudgetStats(&out, normalizeBudget(maxBytes))
 }
 
-func finalizeOwnedWithEvictionStats(out *State) (State, EvictionStats, error) {
+func normalizeBudget(maxBytes int) int {
+	if maxBytes <= 0 || maxBytes > MaxBytes {
+		return MaxBytes
+	}
+	return maxBytes
+}
+
+func finalizeOwnedWithBudgetStats(out *State, maxBytes int) (State, EvictionStats, error) {
 	ensureFailureSeqs(out.Failures)
 	var stats EvictionStats
 	boundConstraints(out, &stats)
-	if _, err := encodeWithEvictionValidated(out, MaxBytes, &stats, true, false); err != nil {
+	if _, err := encodeWithEvictionValidated(out, maxBytes, &stats, true, false); err != nil {
 		return State{}, EvictionStats{}, err
 	}
 	normalizeEmptySlices(out)

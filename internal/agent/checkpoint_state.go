@@ -243,7 +243,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 				// Do not invent text or keep an older task marked active.
 				state.ActiveTask = nil
 			}
-		} else if (m.Role == "assistant" || m.Kind == "summary" && !hasCheckpoint) && strings.TrimSpace(m.Content) != "" {
+		} else if ((m.Role == "assistant" && len(m.ToolCalls) == 0) || (m.Kind == "summary" && !hasCheckpoint)) && strings.TrimSpace(m.Content) != "" {
 			d.Decisions = append(d.Decisions, checkpoint.Text{Source: source, Content: m.Content})
 		}
 		for _, img := range m.Images {
@@ -403,13 +403,54 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 		return
 	}
 	if hasCheckpointFacts(beforeTask) {
-		beforeTask, beforeEvicted, err = checkpoint.FinalizeWithEvictionStats(beforeTask)
+		beforeTask, beforeEvicted, err = c.finalizeStateForBudget(beforeTask)
 		if err != nil {
 			return
 		}
 	}
-	state, evicted, err = checkpoint.FinalizeWithEvictionStats(state)
+	state, evicted, err = c.finalizeStateForBudget(state)
 	return
+}
+
+// checkpointByteBudgets returns preferred and fallback encoded byte caps for a
+// structured checkpoint given the active context window. Keeping optional
+// records within 25% of the compaction trigger budget leaves headroom for the
+// system prompt, tool schemas, active task, summary, and subsequent steps.
+// When mandatory protected facts (active task, unresolved failures, pending
+// calls) require more space, finalization falls back to up to 50% of the
+// trigger budget (still capped at checkpoint.MaxBytes) before preflight.
+func (c *Config) checkpointByteBudgets() (preferred, ceiling int) {
+	if c.ContextLimit <= 0 {
+		return checkpoint.MaxBytes, checkpoint.MaxBytes
+	}
+	budget := c.contextBudget()
+	if budget <= 0 {
+		return checkpoint.MaxBytes, checkpoint.MaxBytes
+	}
+	preferred = min(checkpoint.MaxBytes, (budget*3)/4)
+	ceiling = min(checkpoint.MaxBytes, (budget*3)/2)
+	if preferred < 1024 {
+		preferred = min(ceiling, 1024)
+	}
+	return preferred, ceiling
+}
+
+func (c *Config) finalizeStateForBudget(s checkpoint.State) (checkpoint.State, checkpoint.EvictionStats, error) {
+	preferred, ceiling := c.checkpointByteBudgets()
+	out, stats, err := checkpoint.FinalizeWithBudgetStats(s, preferred)
+	if err == nil || ceiling <= preferred {
+		return out, stats, err
+	}
+	return checkpoint.FinalizeWithBudgetStats(s, ceiling)
+}
+
+func (c *Config) mergeStateForBudget(s checkpoint.State, d checkpoint.Delta) (checkpoint.State, checkpoint.EvictionStats, error) {
+	preferred, ceiling := c.checkpointByteBudgets()
+	out, stats, err := checkpoint.MergeWithBudgetStats(s, d, preferred)
+	if err == nil || ceiling <= preferred {
+		return out, stats, err
+	}
+	return checkpoint.MergeWithBudgetStats(s, d, ceiling)
 }
 
 type checkpointEvictionAudit struct {

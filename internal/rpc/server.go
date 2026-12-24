@@ -171,7 +171,16 @@ func (s *Server) run() error {
 	s.app.Cfg.AskQuestion = s.askQuestion
 	s.app.Cfg.ReceiveSteering = s.receiveSteering
 	s.runner.OnCompact = func(messages, summaryTokens int) {
-		s.writeEvent(Event{Type: "compacted", Messages: messages, SummaryTokens: summaryTokens})
+		ev := Event{Type: "compacted", Messages: messages, SummaryTokens: summaryTokens}
+		if s.app != nil && s.app.Cfg != nil && s.app.Cfg.LastCompactStats != nil {
+			st := s.app.Cfg.LastCompactStats
+			ev.CompactMode = st.Mode
+			ev.BeforeTokens = st.BeforeTokens
+			ev.AfterTokens = st.AfterTokens
+			ev.PrunedOutputs = st.PrunedOutputs
+			ev.DurationMS = st.DurationMS
+		}
+		s.writeEvent(ev)
 	}
 	s.refreshState()
 	fmt.Fprintf(os.Stderr, "nookcode rpc ready: session %s (stdin/stdout JSONL)\n", s.app.Store.ID)

@@ -77,6 +77,26 @@ func TestSwitchModel(t *testing.T) {
 	}
 }
 
+func TestSwitchModelResetsPromptTokenState(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KEY_A", "key-a")
+	t.Setenv("KEY_B", "key-b")
+	root := t.TempDir()
+	writeSwitchConfig(t, root)
+	a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Store.Close()
+	a.Cfg.LastPromptTokens = 95000
+	if _, _, _, err := a.SwitchModel("", "a2"); err != nil {
+		t.Fatal(err)
+	}
+	if a.Cfg.LastPromptTokens != 0 {
+		t.Fatalf("SwitchModel left stale LastPromptTokens = %d, want 0", a.Cfg.LastPromptTokens)
+	}
+}
+
 func TestModelCommand(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("KEY_A", "key-a")

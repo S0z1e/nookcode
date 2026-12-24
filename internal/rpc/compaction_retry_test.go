@@ -195,6 +195,15 @@ func TestCompactedEventManual(t *testing.T) {
 	if ev["summary_tokens"] != float64(5) {
 		t.Fatalf("compacted summary_tokens = %v, want 5", ev["summary_tokens"])
 	}
+	if ev["compact_mode"] != "summary_fork" && ev["compact_mode"] != "summary_flat" {
+		t.Fatalf("compacted compact_mode = %v, want summary_fork or summary_flat", ev["compact_mode"])
+	}
+	if before, _ := ev["before_tokens"].(float64); before <= 0 {
+		t.Fatalf("compacted before_tokens = %v, want > 0", ev["before_tokens"])
+	}
+	if after, _ := ev["after_tokens"].(float64); after <= 0 {
+		t.Fatalf("compacted after_tokens = %v, want > 0", ev["after_tokens"])
+	}
 	resp := d.waitFor("response", 5*time.Second)
 	if resp["id"] != "c1" || resp["type"] != "response" {
 		t.Fatalf("compact response = %v", resp)

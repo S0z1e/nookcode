@@ -70,6 +70,10 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // end the turn. It returns the number of attempts used and the final
 // error (nil on success).
 func (c *Config) streamStep(ctx context.Context, operation string, maxAttempts int, apiMsgs []llm.Message, tools []llm.ToolDef, onText func(string), onDone func(llm.Message, llm.Usage), onThinking func(string), onRetry func()) (int, llm.Usage, error) {
+	return c.streamStepWithClient(ctx, c.Client, operation, maxAttempts, apiMsgs, tools, onText, onDone, onThinking, onRetry)
+}
+
+func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, operation string, maxAttempts int, apiMsgs []llm.Message, tools []llm.ToolDef, onText func(string), onDone func(llm.Message, llm.Usage), onThinking func(string), onRetry func()) (int, llm.Usage, error) {
 	c.stepID = rand.Text()
 	attempts := maxAttempts
 	if attempts <= 0 {
@@ -100,7 +104,7 @@ func (c *Config) streamStep(ctx context.Context, operation string, maxAttempts i
 				onThinking(s)
 			}
 		}
-		err = c.Client.Stream(requestCtx, apiMsgs, tools, wrappedText, wrappedDone, wrappedThinking)
+		err = client.Stream(requestCtx, apiMsgs, tools, wrappedText, wrappedDone, wrappedThinking)
 		if c.persistErr != nil {
 			return attempt, spent, c.persistErr
 		}

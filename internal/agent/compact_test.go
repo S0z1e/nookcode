@@ -763,3 +763,243 @@ func TestForkCompactionPreservesUntrustedMaskingAndCustomCompactHistory(t *testi
 		}
 	})
 }
+
+func TestForkCompactionFailsFastOnAuthAndExhaustedServerErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantCalls int32
+		wantErr   bool
+	}{
+		{"unauthorized_fails_fast", http.StatusUnauthorized, `{"error":{"message":"invalid api key"}}`, 1, true},
+		{"rate_limit_does_not_double_retry_in_flat", http.StatusTooManyRequests, `{"error":{"message":"rate limited"}}`, 2, true},
+		{"server_error_does_not_double_retry_in_flat", http.StatusInternalServerError, `{"error":{"message":"upstream down"}}`, 2, true},
+		{"bad_request_falls_back_to_flat", http.StatusBadRequest, `{"error":{"message":"unsupported block"}}`, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if tc.wantErr || n == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, forkCompactTextSSE("chat", "flat fallback ok", 100, 20))
+			}))
+			defer srv.Close()
+
+			cfg := &Config{
+				Client:         &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", MaxTokens: 1000},
+				System:         "Live agent system prompt.",
+				Tools:          []llm.ToolDef{llm.Tool("read", "Read a file.", `{"type":"object"}`)},
+				ContextLimit:   50000,
+				MaxLLMAttempts: 2,
+			}
+			liveMsgs := []llm.Message{
+				{Role: "system", Content: cfg.System},
+				{Role: "user", Kind: "task", Content: "work"},
+				{Role: "assistant", Content: "in progress"},
+			}
+			summary, _, err := cfg.Summarize(context.Background(), liveMsgs, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got summary=%q", summary)
+				}
+				if calls.Load() != tc.wantCalls {
+					t.Fatalf("calls = %d, want %d (must not repeat retry budget in flat fallback)", calls.Load(), tc.wantCalls)
+				}
+				if tc.wantCalls > 1 && !strings.Contains(err.Error(), "after 2 attempts") {
+					t.Fatalf("expected attempt count in error, got %v", err)
+				}
+			} else {
+				if err != nil || summary != "flat fallback ok" || calls.Load() != tc.wantCalls {
+					t.Fatalf("expected flat fallback success, got summary=%q err=%v calls=%d", summary, err, calls.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestForkAndFlatCompactionShareUnifiedSixSections(t *testing.T) {
+	instr := buildForkCompactInstruction([]string{"[plugin] keep todos"})
+	for _, section := range []string{
+		"1. Task summary", "2. Key files", "3. Decisions",
+		"4. Pending", "5. Errors and fixes", "6. Next steps",
+		"[plugin] keep todos",
+	} {
+		if !strings.Contains(instr, section) {
+			t.Fatalf("fork compact instruction missing %q:\n%s", section, instr)
+		}
+	}
+}
+
+func TestSummarizeFlatLowersHighReasoningEffort(t *testing.T) {
+	var seenEffort string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if v, ok := body["reasoning_effort"].(string); ok {
+			seenEffort = v
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, forkCompactTextSSE("chat", "compact brief", 100, 20))
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		Client:       &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", Effort: "high", MaxTokens: 1000},
+		ContextLimit: 50000,
+	}
+	summary, _, err := cfg.Summarize(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "work"}}, nil)
+	if err != nil || summary != "compact brief" {
+		t.Fatalf("Summarize failed: summary=%q err=%v", summary, err)
+	}
+	if seenEffort != "low" {
+		t.Fatalf("flat summary reasoning_effort = %q, want low", seenEffort)
+	}
+	if cfg.Client.Effort != "high" {
+		t.Fatalf("Summarize mutated cfg.Client.Effort to %q, want high", cfg.Client.Effort)
+	}
+}
+
+func TestSupersededBaselineHiddenFromPromptViewButRestoredOnRollback(t *testing.T) {
+	cfg := &Config{
+		ContextLimit: DefaultContextLimit,
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			return "concise brief", llm.Usage{PromptTokens: 50, CompletionTokens: 15, TotalTokens: 65}, nil
+		},
+	}
+	history := []llm.Message{
+		{Role: "user", Kind: "task", Content: "first-turn-constraint-UNIQUE-A"},
+		{Role: "assistant", Content: "settled decision A"},
+		{Role: "user", Kind: "task", Content: "second-turn-task-UNIQUE-B"},
+		{Role: "assistant", Content: "settled decision B"},
+	}
+	compacted, _, err := cfg.Compact(context.Background(), history)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	// Raw compacted slice MUST keep baseline checkpoint before task for /rollback.
+	if len(compacted) < 4 || compacted[0].Kind != "checkpoint" || compacted[1].Kind != "task" || compacted[3].Kind != "checkpoint" {
+		t.Fatalf("unexpected raw compacted shape: %+v", compacted)
+	}
+	// promptView and promptViewCache MUST omit the superseded baseline checkpoint.
+	full := append([]llm.Message{{Role: "system", Content: "sys"}}, compacted...)
+	pv := cfg.promptView(full)
+	cpCount := 0
+	for _, m := range pv {
+		if m.Kind == "checkpoint" {
+			cpCount++
+			if !strings.Contains(m.Content, "second-turn-task-UNIQUE-B") {
+				t.Fatalf("promptView kept wrong checkpoint: %s", m.Content)
+			}
+		}
+	}
+	if cpCount != 1 {
+		t.Fatalf("promptView sent %d checkpoints to LLM, want 1 (baseline must be omitted)", cpCount)
+	}
+	// estimateRepairedPromptStats MUST match estimatePromptStats(promptViewRepaired).
+	gotBytes, gotImgs := estimateRepairedPromptStats(full, cfg.Tools, cfg.Exec.GuidanceEnabled())
+	wantBytes, wantImgs := estimatePromptStats(cfg.promptViewRepaired(full), cfg.Tools)
+	if gotBytes != wantBytes || gotImgs != wantImgs {
+		t.Fatalf("estimateRepairedPromptStats = (%d, %d), want (%d, %d)", gotBytes, gotImgs, wantBytes, wantImgs)
+	}
+	// Incremental promptViewCache MUST agree with promptView across appends.
+	var cache promptViewCache
+	v1 := cache.render(cfg, full)
+	if len(v1) != len(pv) {
+		t.Fatalf("cache len=%d want %d", len(v1), len(pv))
+	}
+	extended := append(append([]llm.Message(nil), full...), llm.Message{Role: "assistant", Content: "next reply"})
+	v2 := cache.render(cfg, extended)
+	if wantV2 := cfg.promptView(extended); len(v2) != len(wantV2) {
+		t.Fatalf("incremental cache len=%d want %d", len(v2), len(wantV2))
+	}
+	// After /rollback 1 drops the active turn, baseline becomes the ONLY checkpoint
+	// and promptView MUST immediately include it again!
+	rolledBack := compacted[:1]
+	rbView := cfg.promptView(append([]llm.Message{{Role: "system", Content: "sys"}}, rolledBack...))
+	rbCP := 0
+	for _, m := range rbView {
+		if m.Kind == "checkpoint" {
+			rbCP++
+			if !strings.Contains(m.Content, "first-turn-constraint-UNIQUE-A") || strings.Contains(m.Content, "second-turn-task-UNIQUE-B") {
+				t.Fatalf("rolled-back baseline content wrong: %s", m.Content)
+			}
+		}
+	}
+	if rbCP != 1 {
+		t.Fatalf("promptView after rollback sent %d checkpoints, want 1", rbCP)
+	}
+}
+
+func TestBudgetScaledCheckpointPreventsContextOverflow(t *testing.T) {
+	// 32k context window (trigger budget = 22,400 tokens -> preferred checkpoint
+	// budget = 16,800 bytes). Without budget scaling, 100 KiB of artifacts and
+	// assistant tool narration would remain under checkpoint.MaxBytes (256 KiB)
+	// and fail commitCheckpointNamed with "preserved checkpoint exceeds context input budget".
+	cfg := &Config{
+		ContextLimit: 32000,
+		System:       "You are a coding agent.",
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			return "compact summary", llm.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}, nil
+		},
+	}
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "refactor module"}}
+	for i := range 120 {
+		id := fmt.Sprintf("c%d", i)
+		path := fmt.Sprintf("pkg/sub/file-%03d-%s.go", i, strings.Repeat("p", 350))
+		history = append(history,
+			llm.Message{
+				Role:    "assistant",
+				Content: fmt.Sprintf("TOOL-PREAMBLE-%03d: %s", i, strings.Repeat("let me inspect ", 30)),
+				ToolCalls: []llm.ToolCall{{
+					ID:       id,
+					Type:     "function",
+					Function: llm.FunctionCall{Name: "edit", Arguments: fmt.Sprintf(`{"path":%q}`, path)},
+				}},
+			},
+			llm.Message{Role: "tool", ToolCallID: id, Content: "ok"},
+		)
+	}
+	history = append(history, llm.Message{Role: "assistant", Content: "FINAL-DECISION-KEEP"})
+
+	out, _, err := cfg.Compact(context.Background(), history)
+	if err != nil {
+		t.Fatalf("Compact failed on 32k window with large history: %v", err)
+	}
+	var cpMsg llm.Message
+	for _, m := range out {
+		if m.Kind == "checkpoint" {
+			cpMsg = m
+		}
+	}
+	if len(cpMsg.Content) > 16800 {
+		t.Fatalf("checkpoint size = %d bytes, want <= 16800 (25%% of 32k trigger budget)", len(cpMsg.Content))
+	}
+	state, err := checkpoint.Decode([]byte(cpMsg.Content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Intermediate tool-call assistant prose must not pollute state.Decisions,
+	// while the final non-tool decision is retained.
+	foundFinal := false
+	for _, d := range state.Decisions {
+		if strings.Contains(d.Content, "TOOL-PREAMBLE-") {
+			t.Fatalf("tool-call preamble polluted state.Decisions: %q", d.Content)
+		}
+		if d.Content == "FINAL-DECISION-KEEP" {
+			foundFinal = true
+		}
+	}
+	if !foundFinal {
+		t.Fatalf("final non-tool assistant decision was lost: %+v", state.Decisions)
+	}
+	if cfg.LastCompactStats == nil || cfg.LastCompactStats.AfterTokens >= cfg.contextBudget() {
+		t.Fatalf("unexpected LastCompactStats: %+v", cfg.LastCompactStats)
+	}
+}

@@ -116,7 +116,7 @@ func (r *Runner) ClearHistory() error {
 	r.App.clearImageCache()
 	r.historyLoadErr = nil
 	if r.App.Cfg != nil {
-		r.App.Cfg.LastPromptTokens = 0
+		r.App.Cfg.ResetPromptTokenState()
 		if r.App.Cfg.Exec != nil {
 			r.App.Cfg.Exec.ClearTodos()
 		}
@@ -436,7 +436,7 @@ func (r *Runner) Rollback(n int) (dropped int, archive string, err error) {
 	}
 	r.App.History = kept
 	if r.App.Cfg != nil {
-		r.App.Cfg.LastPromptTokens = 0
+		r.App.Cfg.ResetPromptTokenState()
 	}
 	if r.Turns > n {
 		r.Turns -= n
@@ -468,7 +468,7 @@ func (r *Runner) doCompact(ctx context.Context) {
 		r.LastErr = err
 		r.Print("[compact] failed: %v (history unchanged)", err)
 	} else {
-		r.App.Cfg.LastPromptTokens = 0
+		r.App.Cfg.ResetPromptTokenState()
 	}
 }
 
@@ -481,6 +481,26 @@ func (r *Runner) configureCompaction(compacted *bool) {
 		r.App.History = history
 		if r.OnCompact != nil {
 			r.OnCompact(len(history), usage.CompletionTokens)
+		}
+		if stats := r.App.Cfg.LastCompactStats; stats != nil {
+			switch stats.Mode {
+			case "prune":
+				r.Print("[compact] pruned %d tool output(s) (~%d -> ~%d tokens, %dms); original transcript saved to %s",
+					stats.PrunedOutputs, stats.BeforeTokens, stats.AfterTokens, stats.DurationMS, archive)
+			default:
+				label := stats.Mode
+				switch label {
+				case "summary_fork":
+					label = "fork"
+				case "summary_flat":
+					label = "flat"
+				case "":
+					label = "summary"
+				}
+				r.Print("[compact] summarized %d -> %d messages (~%d -> ~%d tokens, %s %d tok, %dms); original transcript saved to %s",
+					stats.BeforeMessages, stats.AfterMessages, stats.BeforeTokens, stats.AfterTokens, label, usage.CompletionTokens, stats.DurationMS, archive)
+			}
+			return
 		}
 		r.Print("[compact] context checkpoint saved; original transcript saved to %s", archive)
 	}

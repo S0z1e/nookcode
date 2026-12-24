@@ -201,6 +201,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	a.Provider = provName
 	a.ContextLimit = contextLimit
 	a.Cfg.ContextLimit = contextLimit
+	a.Cfg.ResetPromptTokenState()
 	if _, ok := cfg.Providers[provName]; ok {
 		a.Cfg.ProviderName = provName
 	} else {

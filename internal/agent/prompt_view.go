@@ -2,12 +2,16 @@ package agent
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"hash/maphash"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
+	"nook/internal/checkpoint"
 	"nook/internal/llm"
 	"nook/internal/session"
 	"nook/internal/textutil"
@@ -125,13 +129,30 @@ func estimatePromptStats(msgs []llm.Message, defs []llm.ToolDef) (int, int) {
 	return totalBytes, images
 }
 
+// lastCheckpointIndex returns the index of the latest structured checkpoint
+// message in msgs, or -1 when none is present. Earlier checkpoints (such as
+// the rollback baseline preserved before the active task for /rollback) are
+// already folded into the latest checkpoint and are omitted from LLM requests.
+func lastCheckpointIndex(msgs []llm.Message) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Kind == "checkpoint" {
+			return i
+		}
+	}
+	return -1
+}
+
 // estimateRepairedPromptStats computes the exact estimatePromptStats of
 // c.promptViewRepaired(repaired) without allocating a copy when repaired has
 // no anchored stopped-job displays.
 func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled bool) (int, int) {
 	totalBytes, images := toolDefsByteLen(defs), 0
+	lastCP := lastCheckpointIndex(repaired)
 	for i := range repaired {
 		m := &repaired[i]
+		if m.Kind == "checkpoint" && i < lastCP {
+			continue
+		}
 		contentLen := len(m.Content)
 		if m.Role == "tool" {
 			contentLen = cappedTextLen(m.Content, toolResultMaxChars)
@@ -178,6 +199,34 @@ func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
 
 func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
 	guidanceEnabled := c.Exec.GuidanceEnabled()
+	lastCP := lastCheckpointIndex(out)
+	hasSuperseded := false
+	for i := 0; i < lastCP; i++ {
+		if out[i].Kind == "checkpoint" {
+			hasSuperseded = true
+			break
+		}
+	}
+	if hasSuperseded {
+		filtered := make([]llm.Message, 0, len(out)-1)
+		for i := range out {
+			if out[i].Kind == "checkpoint" && i < lastCP {
+				continue
+			}
+			m := out[i]
+			switch m.Kind {
+			case "checkpoint":
+				m.Content = checkpointNotice + m.Content
+			case guidanceMessageKind, guidanceChunkKind:
+				if !guidanceEnabled {
+					m.Content = unavailableGuidancePlaceholder
+					m.GuidanceOffers = nil
+				}
+			}
+			filtered = append(filtered, m)
+		}
+		return filtered
+	}
 	for i := range out {
 		switch out[i].Kind {
 		case "checkpoint":
@@ -263,7 +312,7 @@ func (p *promptViewCache) render(c *Config, msgs []llm.Message) []llm.Message {
 	added := msgs[p.srcLen:]
 	for i := range added {
 		m := &added[i]
-		if (m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "") || m.Role == "__subtask_start__" {
+		if (m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "") || m.Role == "__subtask_start__" || m.Kind == "checkpoint" {
 			return p.rebuild(c, msgs, guidanceEnabled)
 		}
 	}
@@ -316,6 +365,123 @@ func persistedContent(m *llm.Message) string {
 	return m.Content
 }
 
+func hashInt64(h *maphash.Hash, v int64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(v))
+	_, _ = h.Write(buf[:])
+}
+
+func hashBool(h *maphash.Hash, v bool) {
+	if v {
+		_ = h.WriteByte(1)
+	} else {
+		_ = h.WriteByte(0)
+	}
+}
+
+func hashStr(h *maphash.Hash, s string) {
+	hashInt64(h, int64(len(s)))
+	_, _ = h.WriteString(s)
+}
+
+func hashTime(h *maphash.Hash, t time.Time) {
+	hashBool(h, !t.IsZero())
+	if !t.IsZero() {
+		hashInt64(h, t.Unix())
+		hashInt64(h, int64(t.Nanosecond()))
+		_, off := t.Zone()
+		hashInt64(h, int64(off))
+	}
+}
+
+func hashExcerpt(h *maphash.Hash, ex *checkpoint.Excerpt) {
+	hashBool(h, ex != nil)
+	if ex == nil {
+		return
+	}
+	hashStr(h, ex.Head)
+	hashStr(h, ex.Tail)
+	hashStr(h, ex.SHA256)
+	hashInt64(h, int64(ex.Bytes))
+}
+
+func hashCheckpointJob(h *maphash.Hash, j *checkpoint.Job) {
+	hashStr(h, j.ID)
+	hashTime(h, j.Started)
+	hashTime(h, j.Deadline)
+	hashBool(h, j.Unlimited)
+	hashStr(h, j.InvocationID)
+	hashStr(h, j.Command)
+	hashStr(h, j.Cwd)
+	hashStr(h, j.OutputFile)
+	hashStr(h, j.OutputID)
+	hashStr(h, j.OutputReceipt)
+	hashInt64(h, int64(j.PID))
+	hashInt64(h, int64(j.PGID))
+	hashStr(h, j.ProcessStarted)
+	hashStr(h, string(j.Status))
+	hashBool(h, j.ExitCode != nil)
+	if j.ExitCode != nil {
+		hashInt64(h, int64(*j.ExitCode))
+	}
+	hashStr(h, j.Error)
+	hashBool(h, j.Delivered)
+	hashBool(h, j.AdoptionNoticed)
+	hashBool(h, j.UnknownNoticed)
+}
+
+func hashJobCompletion(h *maphash.Hash, c *llm.JobCompletion) {
+	hashBool(h, c != nil)
+	if c == nil {
+		return
+	}
+	hashCheckpointJob(h, &c.Job)
+	hashStr(h, c.Fingerprint)
+	hashStr(h, c.Cwd)
+	hashExcerpt(h, c.Failure)
+}
+
+func hashObservation(h *maphash.Hash, o *llm.ToolObservation) {
+	hashBool(h, o != nil)
+	if o == nil {
+		return
+	}
+	hashStr(h, o.Tool)
+	hashStr(h, o.Fingerprint)
+	hashStr(h, o.Command)
+	hashStr(h, o.Cwd)
+	hashStr(h, o.OutputFile)
+	hashExcerpt(h, o.Failure)
+	hashBool(h, o.Answer != nil)
+	if o.Answer != nil {
+		hashStr(h, *o.Answer)
+	}
+	hashInt64(h, int64(len(o.Jobs)))
+	for i := range o.Jobs {
+		hashCheckpointJob(h, &o.Jobs[i])
+	}
+	hashJobCompletion(h, o.CompletedJob)
+	hashInt64(h, int64(len(o.CompletedJobs)))
+	for i := range o.CompletedJobs {
+		hashJobCompletion(h, &o.CompletedJobs[i])
+	}
+	hashStr(h, o.BeforeInvocationID)
+	hashBool(h, o.JobDisplay != nil)
+	if o.JobDisplay != nil {
+		hashStr(h, o.JobDisplay.Header)
+		hashStr(h, o.JobDisplay.Head)
+		hashStr(h, o.JobDisplay.Tail)
+		hashStr(h, o.JobDisplay.Note)
+		hashStr(h, o.JobDisplay.Notice)
+	}
+	hashBool(h, o.PendingStop != nil)
+	if o.PendingStop != nil {
+		hashStr(h, o.PendingStop.ID)
+		hashTime(h, o.PendingStop.Started)
+	}
+	hashBool(h, o.Recovery)
+}
+
 func hashPersistedHistory(out []llm.Message) (uint64, int, bool) {
 	var h maphash.Hash
 	h.SetSeed(toolDefsSeed)
@@ -325,42 +491,111 @@ func hashPersistedHistory(out []llm.Message) (uint64, int, bool) {
 		if skipPersistedComparison(m, true) {
 			continue
 		}
-		if len(m.Images) > 0 || len(m.Files) > 0 || len(m.AnthropicContent) > 0 || len(m.GeminiThoughtSignatures) > 0 || m.Observation != nil || len(m.ToolInvocations) > 0 {
-			return 0, 0, false
-		}
 		count++
-		h.WriteString(m.Role)
-		h.WriteByte(0)
-		h.WriteString(m.Kind)
-		h.WriteByte(0)
-		if m.ToolError {
-			h.WriteByte(1)
-		} else {
-			h.WriteByte(0)
-		}
-		h.WriteString(m.FinishReason)
-		h.WriteByte(0)
-		h.WriteString(m.Refusal)
-		h.WriteByte(0)
-		h.WriteString(persistedContent(m))
-		h.WriteByte(0)
-		h.WriteString(m.ToolCallID)
-		h.WriteByte(0)
-		h.WriteString(m.InvocationID)
-		h.WriteByte(0)
+		hashStr(&h, m.Role)
+		hashStr(&h, m.Kind)
+		hashBool(&h, m.ToolError)
+		hashStr(&h, m.FinishReason)
+		hashStr(&h, m.Refusal)
+		hashStr(&h, persistedContent(m))
+		hashStr(&h, m.ToolCallID)
+		hashStr(&h, m.InvocationID)
+		hashInt64(&h, int64(len(m.ToolCalls)))
 		for j := range m.ToolCalls {
 			tc := &m.ToolCalls[j]
-			h.WriteString(tc.ID)
-			h.WriteByte(0)
-			h.WriteString(tc.Type)
-			h.WriteByte(0)
-			h.WriteString(tc.Function.Name)
-			h.WriteByte(0)
-			h.WriteString(tc.Function.Arguments)
-			h.WriteByte(0)
+			hashStr(&h, tc.ID)
+			hashStr(&h, tc.Type)
+			hashStr(&h, tc.Function.Name)
+			hashStr(&h, tc.Function.Arguments)
+		}
+		hashInt64(&h, int64(len(m.ToolInvocations)))
+		for j := range m.ToolInvocations {
+			inv := &m.ToolInvocations[j]
+			hashStr(&h, inv.ID)
+			hashInt64(&h, int64(inv.CallIndex))
+			hashStr(&h, inv.ToolCallID)
+			hashStr(&h, inv.ToolName)
+			hashStr(&h, inv.OriginalArguments)
+			hashStr(&h, inv.Arguments)
+			hashStr(&h, inv.TargetPath)
+			hashInt64(&h, int64(len(inv.Rewrites)))
+			for k := range inv.Rewrites {
+				hashStr(&h, inv.Rewrites[k].Source)
+				hashStr(&h, inv.Rewrites[k].Arguments)
+			}
+		}
+		hashObservation(&h, m.Observation)
+		hashInt64(&h, int64(len(m.Files)))
+		for j := range m.Files {
+			hashStr(&h, m.Files[j].Path)
+			hashStr(&h, m.Files[j].Content)
+		}
+		hashInt64(&h, int64(len(m.Images)))
+		for j := range m.Images {
+			img := &m.Images[j]
+			hashStr(&h, img.Path)
+			hashStr(&h, img.Digest)
+			hashBool(&h, img.Workspace)
+			hashStr(&h, img.MediaType)
+			hashInt64(&h, int64(img.Width))
+			hashInt64(&h, int64(img.Height))
+			hashInt64(&h, int64(img.Bytes))
+			if img.Digest == "" {
+				hashStr(&h, img.Data)
+			}
+		}
+		hashInt64(&h, int64(len(m.AnthropicContent)))
+		for j := range m.AnthropicContent {
+			b := &m.AnthropicContent[j]
+			hashStr(&h, b.Type)
+			hashStr(&h, b.Thinking)
+			hashStr(&h, b.Signature)
+			hashStr(&h, b.Data)
+			hashStr(&h, b.Text)
+			hashStr(&h, b.ID)
+			hashStr(&h, b.Name)
+			hashInt64(&h, int64(len(b.Input)))
+			_, _ = h.Write(b.Input)
+			hashStr(&h, b.ToolUseID)
+			hashStr(&h, b.Content)
+			hashBool(&h, b.IsError)
+			hashBool(&h, b.Source != nil)
+			if b.Source != nil {
+				hashStr(&h, b.Source.Type)
+				hashStr(&h, b.Source.MediaType)
+				hashStr(&h, b.Source.Data)
+			}
+		}
+		hashInt64(&h, int64(len(m.GeminiThoughtSignatures)))
+		if len(m.GeminiThoughtSignatures) > 0 {
+			keys := make([]string, 0, len(m.GeminiThoughtSignatures))
+			for k := range m.GeminiThoughtSignatures {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				hashStr(&h, k)
+				hashStr(&h, m.GeminiThoughtSignatures[k])
+			}
 		}
 	}
 	return h.Sum64(), count, true
+}
+
+func toolInvocationsEqual(a, b []llm.ToolInvocation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.ID != y.ID || x.CallIndex != y.CallIndex || x.ToolCallID != y.ToolCallID ||
+			x.ToolName != y.ToolName || x.OriginalArguments != y.OriginalArguments ||
+			x.Arguments != y.Arguments || x.TargetPath != y.TargetPath ||
+			!slices.Equal(x.Rewrites, y.Rewrites) {
+			return false
+		}
+	}
+	return true
 }
 
 func jsonEqual(a, b any) bool {
@@ -394,12 +629,12 @@ func messagesMatchPersisted(out, saved []llm.Message) bool {
 			}
 		}
 		if len(a.ToolInvocations) != 0 || len(b.ToolInvocations) != 0 {
-			if !jsonEqual(a.ToolInvocations, b.ToolInvocations) {
+			if !toolInvocationsEqual(a.ToolInvocations, b.ToolInvocations) {
 				return false
 			}
 		}
 		if len(a.Files) != 0 || len(b.Files) != 0 {
-			if !jsonEqual(a.Files, b.Files) {
+			if !slices.Equal(a.Files, b.Files) {
 				return false
 			}
 		}
@@ -409,7 +644,7 @@ func messagesMatchPersisted(out, saved []llm.Message) bool {
 			}
 		}
 		if len(a.GeminiThoughtSignatures) != 0 || len(b.GeminiThoughtSignatures) != 0 {
-			if !jsonEqual(a.GeminiThoughtSignatures, b.GeminiThoughtSignatures) {
+			if !maps.Equal(a.GeminiThoughtSignatures, b.GeminiThoughtSignatures) {
 				return false
 			}
 		}

@@ -44,6 +44,40 @@ func prunedToolPlaceholder(m llm.Message, resolvedFailure bool) string {
 	return prunedToolResultPlaceholder
 }
 
+// prunedJobPlaceholder returns a compact single-line placeholder for an older
+// completed successful background job message, preserving job ID and full
+// output file path when available.
+func prunedJobPlaceholder(m llm.Message) string {
+	if m.Observation != nil {
+		jobID := ""
+		outFile := m.Observation.OutputFile
+		for _, j := range m.Observation.Jobs {
+			if jobID == "" && j.ID != "" {
+				jobID = j.ID
+			}
+			if outFile == "" && j.OutputFile != "" {
+				outFile = j.OutputFile
+			}
+		}
+		var s string
+		switch {
+		case jobID != "" && outFile != "":
+			s = fmt.Sprintf("[earlier background job %s output pruned to save context; full output in %s]", jobID, outFile)
+		case outFile != "":
+			s = fmt.Sprintf("[earlier background job output pruned to save context; full output in %s]", outFile)
+		case jobID != "":
+			s = fmt.Sprintf("[earlier background job %s output pruned to save context]", jobID)
+		}
+		if s != "" {
+			s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
+			if len(s) <= prunedPlaceholderMaxBytes {
+				return s
+			}
+		}
+	}
+	return "[earlier background job output pruned to save context]"
+}
+
 func truncateToolResults(msgs []llm.Message, maxChars int) []llm.Message {
 	out := make([]llm.Message, len(msgs))
 	copy(out, msgs)

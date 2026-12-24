@@ -960,3 +960,54 @@ func TestAggregatePreservesMemberExcerptsAcrossPairedAndSupplierTransitions(t *t
 		t.Fatal("expected EncodeForSummaryStats to fail closed rather than discarding member previews")
 	}
 }
+
+func TestFinalizeAndMergeWithBudgetStats(t *testing.T) {
+	failOut := observe(t, "UNRESOLVED-FAILURE-DETAIL", 256)
+	active := Text{Source: "user/task:1", Content: "keep active task"}
+	s := State{
+		Version:     Version,
+		ActiveTask:  &active,
+		Constraints: []Text{active},
+		Failures: []Failure{{
+			Fingerprint: strings.Repeat("a", 64),
+			Source:      "tool:1",
+			Tool:        "bash",
+			Output:      failOut,
+		}},
+	}
+	for i := range 60 {
+		s.Artifacts = append(s.Artifacts, Artifact{
+			Kind:   "workspace_path",
+			Path:   fmt.Sprintf("dir/file-%03d-%s", i, strings.Repeat("x", 400)),
+			Source: fmt.Sprintf("src:%d", i),
+		})
+	}
+	fullBytes, err := Encode(s)
+	if err != nil || len(fullBytes) <= 12000 {
+		t.Fatalf("seed state too small: bytes=%d err=%v", len(fullBytes), err)
+	}
+	bounded, stats, err := FinalizeWithBudgetStats(s, 8000)
+	if err != nil {
+		t.Fatalf("FinalizeWithBudgetStats failed: %v", err)
+	}
+	enc, err := Encode(bounded)
+	if err != nil || len(enc) > 8000 {
+		t.Fatalf("bounded checkpoint exceeded 8000 bytes: len=%d err=%v", len(enc), err)
+	}
+	if stats.Artifacts == 0 || bounded.ActiveTask == nil || bounded.ActiveTask.Content != active.Content || len(bounded.Failures) != 1 {
+		t.Fatalf("unexpected bounded state/stats: stats=%+v active=%+v failures=%d", stats, bounded.ActiveTask, len(bounded.Failures))
+	}
+	merged, mStats, err := MergeWithBudgetStats(bounded, Delta{
+		Artifacts: []Artifact{{Kind: "transcript", Path: "/tmp/archive.jsonl", Source: "pre-compaction transcript"}},
+	}, 8000)
+	if err != nil {
+		t.Fatalf("MergeWithBudgetStats failed: %v", err)
+	}
+	mEnc, err := Encode(merged)
+	if err != nil || len(mEnc) > 8000 {
+		t.Fatalf("merged checkpoint exceeded 8000 bytes: len=%d err=%v", len(mEnc), err)
+	}
+	if !strings.Contains(string(mEnc), "/tmp/archive.jsonl") || len(merged.Failures) != 1 {
+		t.Fatalf("merged state lost transcript or failure: stats=%+v", mStats)
+	}
+}

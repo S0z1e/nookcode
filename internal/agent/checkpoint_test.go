@@ -637,3 +637,150 @@ func TestPruneCheckpointPrunesResolvedFailuresOnly(t *testing.T) {
 		t.Fatalf("relapsed failure after earlier success must remain intact, got %q", out[10].Content)
 	}
 }
+
+func TestPruneCheckpointPrunesOldCompletedBackgroundJobs(t *testing.T) {
+	cfg := &Config{ContextLimit: 20000}
+	now := time.Now().UTC()
+	exitZero := 0
+	exitFail := 1
+	msgs := []llm.Message{
+		{Role: "user", Kind: "task", Content: "monitor background builds"},
+		// Older completed successful background job -> prunable.
+		{
+			Role:    "user",
+			Kind:    "job",
+			Content: "Background job bg-1 finished (exit 0).\n" + strings.Repeat("build log line\n", 3000),
+			Observation: &llm.ToolObservation{
+				Tool:       "bash",
+				OutputFile: "/tmp/session/bash-output/bg-1.log",
+				Jobs: []checkpoint.Job{{
+					ID: "bg-1", Started: now, Command: "make", OutputFile: "/tmp/session/bash-output/bg-1.log",
+					Status: checkpoint.Done, ExitCode: &exitZero, Delivered: true,
+				}},
+			},
+		},
+		// Older failed background job -> MUST remain intact.
+		{
+			Role:      "user",
+			Kind:      "job",
+			ToolError: true,
+			Content:   "Background job bg-2 finished with error (exit 1).\n" + strings.Repeat("err\n", 400),
+			Observation: &llm.ToolObservation{
+				Tool:       "bash",
+				OutputFile: "/tmp/session/bash-output/bg-2.log",
+				Jobs: []checkpoint.Job{{
+					ID: "bg-2", Started: now, Command: "make test", OutputFile: "/tmp/session/bash-output/bg-2.log",
+					Status: checkpoint.Done, ExitCode: &exitFail, Error: "exit status 1", Delivered: true,
+				}},
+			},
+		},
+		// Older still-running job notice -> MUST remain intact.
+		{
+			Role:    "user",
+			Kind:    "job",
+			Content: "Background job bg-3 is still running.\n" + strings.Repeat("info\n", 200),
+			Observation: &llm.ToolObservation{
+				Tool: "bash",
+				Jobs: []checkpoint.Job{{
+					ID: "bg-3", Started: now, Command: "sleep 60", Status: checkpoint.Running,
+				}},
+			},
+		},
+		// Newest batch -> MUST remain intact.
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "last", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "last", Content: "latest output"},
+	}
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, _, err := cfg.compactInLoop(context.Background(), msgs, nil)
+	if err != nil {
+		t.Fatalf("compactInLoop failed: %v", err)
+	}
+	if !strings.Contains(out[1].Content, "bg-1") || !strings.Contains(out[1].Content, "/tmp/session/bash-output/bg-1.log") || len(out[1].Content) > 200 {
+		t.Fatalf("old successful background job was not pruned cleanly: %q", out[1].Content)
+	}
+	if out[2].Content != msgs[2].Content {
+		t.Fatalf("failed background job was pruned: %q", out[2].Content)
+	}
+	if out[3].Content != msgs[3].Content {
+		t.Fatalf("running background job was pruned: %q", out[3].Content)
+	}
+	if cfg.LastCompactStats == nil || cfg.LastCompactStats.Mode != "prune" || cfg.LastCompactStats.PrunedOutputs != 1 || cfg.LastCompactStats.AfterTokens >= cfg.LastCompactStats.BeforeTokens {
+		t.Fatalf("unexpected LastCompactStats for prune: %+v", cfg.LastCompactStats)
+	}
+}
+
+func TestSessionMatchesRepairedCachesRichMessages(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("rich-sync-cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	exitZero := 0
+	msgs := []llm.Message{
+		{
+			Role:    "user",
+			Kind:    "task",
+			Content: "check rich fields",
+			Files:   []llm.TextAttachment{{Path: "notes.txt", Content: "hello"}},
+		},
+		{
+			Role: "assistant",
+			ToolCalls: []llm.ToolCall{{
+				ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"echo hi"}`},
+			}},
+			ToolInvocations: []llm.ToolInvocation{{
+				ID: "inv-1", CallIndex: 0, ToolCallID: "c1", ToolName: "bash",
+				OriginalArguments: `{"command":"echo hi"}`, Arguments: `{"command":"echo hi"}`,
+			}},
+			GeminiThoughtSignatures: map[string]string{"c1": "sig-abc"},
+		},
+		{
+			Role:         "tool",
+			ToolCallID:   "c1",
+			InvocationID: "inv-1",
+			Content:      "hi",
+			Observation: &llm.ToolObservation{
+				Tool:        "bash",
+				Fingerprint: factDigest("bash:echo hi"),
+				Command:     "echo hi",
+				OutputFile:  "/tmp/out.log",
+				Jobs: []checkpoint.Job{{
+					ID: "j1", Started: now, Command: "echo hi", Status: checkpoint.Done, ExitCode: &exitZero, Delivered: true,
+				}},
+			},
+		},
+	}
+	for _, m := range msgs {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &Config{Session: store}
+	if _, _, hashable := hashPersistedHistory(msgs); !hashable {
+		t.Fatal("hashPersistedHistory returned hashable=false for realistic messages with Observation/ToolInvocations")
+	}
+	if !cfg.sessionMatchesRepaired(msgs) {
+		t.Fatal("first sessionMatchesRepaired failed on identical history")
+	}
+	if cfg.sessionSync == nil {
+		t.Fatal("sessionSync cache was not populated after match")
+	}
+	// Second check should hit sessionSync cache without failing.
+	if !cfg.sessionMatchesRepaired(msgs) {
+		t.Fatal("cached sessionMatchesRepaired failed")
+	}
+	// Mutating an Observation field in memory MUST bust the hash and fail match.
+	mutated := append([]llm.Message(nil), msgs...)
+	obsCopy := *mutated[2].Observation
+	obsCopy.OutputFile = "/tmp/tampered.log"
+	mutated[2].Observation = &obsCopy
+	if cfg.sessionMatchesRepaired(mutated) {
+		t.Fatal("sessionMatchesRepaired matched after in-memory Observation mutation")
+	}
+}

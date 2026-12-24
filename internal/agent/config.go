@@ -29,6 +29,19 @@ const (
 	DefaultMaxFailedFixAttempts = 3
 )
 
+// CompactStats summarizes the most recent compaction so CLI/RPC callers can
+// distinguish LLM-free pruning from fork/flat summarization and report savings.
+type CompactStats struct {
+	Mode           string
+	BeforeMessages int
+	AfterMessages  int
+	BeforeTokens   int
+	AfterTokens    int
+	PrunedOutputs  int
+	SummaryTokens  int
+	DurationMS     int64
+}
+
 type Config struct {
 	worker         *investigationPeer
 	selectedModel  bool // this child applied investigationModel
@@ -114,6 +127,9 @@ type Config struct {
 	// structured form the RPC server reports as agent_settled.reason.
 	LastTerminalReason TerminalReason
 	LastTaskOutcome    TaskOutcome
+	// LastCompactStats records telemetry for the most recent successful
+	// compaction, populated just before OnCompact fires.
+	LastCompactStats *CompactStats
 
 	// doomLoop is the per-Config guard: its streak and session
 	// allowlist outlive one turn, like Qwen's agent-context guard.
@@ -123,6 +139,7 @@ type Config struct {
 	persistErrEmitted bool
 	progress          *turnProgress
 	sessionSync       *sessionSyncState
+	lastSummaryMode   string
 }
 
 // ApprovalMode returns the current approval policy safely across goroutines.
@@ -225,15 +242,24 @@ func (c *Config) publishEvent(e Event) {
 	}
 }
 
+// ResetPromptTokenState clears measured and estimated prompt token counters
+// after history replacement (compaction, clear, rollback) or model switches.
+func (c *Config) ResetPromptTokenState() {
+	c.LastPromptTokens = 0
+	c.lastPromptEstimate = 0
+	c.sessionSync = nil
+}
+
 // ResetSessionState clears guards and token accounting owned by one session.
 func (c *Config) ResetSessionState() {
 	c.doomLoop = nil
-	c.LastPromptTokens = 0
-	c.lastPromptEstimate = 0
+	c.ResetPromptTokenState()
 	c.LastTerminalReason = ""
 	c.LastTaskOutcome = ""
+	c.LastCompactStats = nil
 	c.verifier = nil
 	c.sessionSync = nil
+	c.lastSummaryMode = ""
 }
 
 // storeAppend is the session write persist uses. Tests replace it to fail one record.

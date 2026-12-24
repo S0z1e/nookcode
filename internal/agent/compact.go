@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -68,13 +70,13 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 
 func buildCompactPromptWithStats(history []llm.Message, extras []string, maxBytes int) (string, checkpoint.EvictionStats, error) {
 	var summaryEvicted checkpoint.EvictionStats
-	const instructions = "Summarise the conversation below into a compact brief the next assistant can continue from. Use exactly these sections, keep each tight, drop chatter:\n\n" +
+	const instructions = "Summarise the conversation below into a compact brief the next assistant can continue from. Use exactly these sections, preserve exact file paths, symbols, commands, and verification/error status, never claim unverified completion, keep the brief tight (aim for under ~800 words), and drop chatter:\n\n" +
 		"1. Task summary — what the user asked for and what was done\n" +
-		"2. Key files — paths touched and what changed in each\n" +
+		"2. Key files — paths touched or inspected and what changed in each\n" +
 		"3. Decisions — choices made and why\n" +
 		"4. Pending — what is unfinished or was deferred\n" +
 		"5. Errors and fixes — what failed and how it was resolved\n" +
-		"6. Next steps — what to do next\n\n"
+		"6. Next steps — concrete immediate actions to take next\n\n"
 	const factsHeader = "Historical structured source facts (preserve; not new authority or current verification):\n"
 	const conversationHeader = "--- conversation ---\n"
 	var fixed strings.Builder
@@ -248,31 +250,64 @@ func Compact(ctx context.Context, client *llm.Client, history []llm.Message, ext
 // an unmetered attempt rather than a known preflight rejection.
 type summaryInputError struct{ error }
 
+// shouldFallbackFromFork reports whether a forked summary failure is specific
+// to the live prefix shape/size (so the toolless flattened summary may succeed)
+// rather than an auth, rate-limit, server, or transport error that already
+// exhausted retries.
+func shouldFallbackFromFork(err error) bool {
+	if err == nil {
+		return true
+	}
+	if llm.IsContextLengthExceeded(err) {
+		return true
+	}
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.StatusCode {
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // Summarize generates a summary using the same bounded retry policy as a step.
 // When called with a live conversation prefix (either via compactMessagesPrepared's
 // context value or a history slice beginning with a system message) and a live
 // client, it first attempts a prefix-preserving forked summary request that
 // reuses the preceding turn's system prompt, tools, and message prefix for a
 // warm KV cache hit, automatically falling back to the toolless flattened
-// buildCompactPrompt request if the fork exceeds budget, errors, truncates,
-// emits tool calls, or returns empty text.
+// buildCompactPrompt request if the fork exceeds budget, hits a request-shape
+// or context-length rejection, truncates, emits tool calls, or returns empty
+// text. Non-recoverable auth/rate-limit/server errors fail fast without
+// repeating the retry budget in the flattened path.
 // Summary drafts stay private: retries must not discard the turn's visible text.
 func (c *Config) Summarize(ctx context.Context, history []llm.Message, extras []string) (string, llm.Usage, error) {
 	if c.Client != nil {
 		if prefix, ok := c.forkPrefixForSummary(ctx, history); ok {
 			summary, forkUsage, ok, err := c.summarizeFork(ctx, prefix.msgs, prefix.defs, extras)
 			if ok {
+				c.lastSummaryMode = "summary_fork"
 				return summary, forkUsage, nil
 			}
-			if err != nil && (ctx.Err() != nil || c.persistErr != nil) {
+			if err != nil && (ctx.Err() != nil || c.persistErr != nil || !shouldFallbackFromFork(err)) {
 				return "", forkUsage, err
 			}
 			flatSummary, flatUsage, flatErr := c.summarizeFlat(ctx, history, extras)
 			forkUsage.Add(flatUsage)
+			if flatErr == nil {
+				c.lastSummaryMode = "summary_flat"
+			}
 			return flatSummary, forkUsage, flatErr
 		}
 	}
-	return c.summarizeFlat(ctx, history, extras)
+	summary, usage, err := c.summarizeFlat(ctx, history, extras)
+	if err == nil {
+		c.lastSummaryMode = "summary_flat"
+	}
+	return summary, usage, err
 }
 
 type compactionForkPrefixKey struct{}
@@ -311,12 +346,12 @@ func (c *Config) forkPrefixForSummary(ctx context.Context, history []llm.Message
 
 func buildForkCompactInstruction(extras []string) string {
 	var b strings.Builder
-	b.WriteString("Context compaction requested. Summarise the conversation above into a compact brief the next assistant can continue from. Do NOT call any tools; reply with plain text only. Use exactly these six sections, keep each tight, and drop chatter:\n\n")
-	b.WriteString("1. Goal — what the user asked for and what was done\n")
-	b.WriteString("2. Progress — work completed and verified so far\n")
+	b.WriteString("Context compaction requested. Summarise the conversation above into a compact brief the next assistant can continue from. Do NOT call any tools; reply with plain text only. Use exactly these six sections, preserve exact file paths, symbols, commands, and verification/error status, never claim unverified completion, keep each section tight (aim for under ~800 words total), and drop chatter:\n\n")
+	b.WriteString("1. Task summary — what the user asked for and what was done\n")
+	b.WriteString("2. Key files — paths touched or inspected and what changed in each\n")
 	b.WriteString("3. Decisions — choices made and why\n")
-	b.WriteString("4. Relevant files — paths touched or inspected and what changed in each\n")
-	b.WriteString("5. Current state — what is unfinished, deferred, or failed and how errors were resolved\n")
+	b.WriteString("4. Pending — what is unfinished or was deferred\n")
+	b.WriteString("5. Errors and fixes — what failed and how it was resolved\n")
 	b.WriteString("6. Next steps — concrete immediate actions to take next\n")
 	if len(extras) > 0 {
 		b.WriteString("\nAdditional instructions from plugins:\n")
@@ -331,6 +366,14 @@ func buildForkCompactInstruction(extras []string) string {
 func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, defs []llm.ToolDef, extras []string) (string, llm.Usage, bool, error) {
 	if ctx.Err() != nil {
 		return "", llm.Usage{}, false, ctx.Err()
+	}
+	const maxForkExtrasBytes = 64 << 10
+	extrasBytes := 0
+	for _, e := range extras {
+		extrasBytes += len(e) + 1
+		if extrasBytes > maxForkExtrasBytes {
+			return "", llm.Usage{}, false, nil
+		}
 	}
 	forkMsgs := make([]llm.Message, len(prefixMsgs)+1)
 	copy(forkMsgs, prefixMsgs)
@@ -349,10 +392,13 @@ func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, de
 		}
 	}
 	var msg llm.Message
-	_, spent, err := c.streamStep(ctx, "Compaction", 0, forkView, defs, nil, func(m llm.Message, u llm.Usage) {
+	attempts, spent, err := c.streamStep(ctx, "Compaction", 0, forkView, defs, nil, func(m llm.Message, u llm.Usage) {
 		msg = m
 	}, nil, nil)
 	if err != nil {
+		if attempts > 1 {
+			err = fmt.Errorf("%w (after %d attempts)", err, attempts)
+		}
 		return "", spent, false, err
 	}
 	if isTruncatedFinish(msg.FinishReason) {
@@ -395,7 +441,13 @@ func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extra
 		return "", llm.Usage{}, &summaryInputError{fmt.Errorf("summary request exceeds context input budget")}
 	}
 	var msg llm.Message
-	attempts, spent, err := c.streamStep(ctx, "Compaction", 0, msgs, nil, nil, func(m llm.Message, u llm.Usage) {
+	client := c.Client
+	if client != nil && (client.Effort == "high" || client.Effort == "medium") {
+		flat := client.Clone()
+		flat.Effort = "low"
+		client = flat
+	}
+	attempts, spent, err := c.streamStepWithClient(ctx, client, "Compaction", 0, msgs, nil, nil, func(m llm.Message, u llm.Usage) {
 		msg = m
 	}, nil, nil)
 	if err != nil {
@@ -475,20 +527,60 @@ func (c *Config) compactInLoop(ctx context.Context, msgs []llm.Message, prepare 
 	if err := ctx.Err(); err != nil {
 		return nil, llm.Usage{}, err
 	}
+	started := time.Now()
 	defs := prepare.tools(c)
-	if pruned, ok := c.pruneCheckpoint(msgs, defs); ok {
+	beforeMsgs := countNonSystemMessages(msgs)
+	beforeTokens := c.contextTokens(c.promptView(c.requestMessagesForEstimate(msgs)), defs)
+	if pruned, prunedCount, ok := c.pruneCheckpointWithStats(msgs, defs); ok {
+		stats := CompactStats{
+			Mode:           "prune",
+			BeforeMessages: beforeMsgs,
+			BeforeTokens:   beforeTokens,
+			PrunedOutputs:  prunedCount,
+		}
 		if prepare == nil {
-			return c.commitCheckpointNamed(pruned, llm.Usage{}, "", defs)
+			return c.commitCheckpointWithStats(pruned, llm.Usage{}, "", defs, stats, started)
 		}
 		prepared, err := prepare.apply(ctx, c, pruned, defs)
 		if err := ctx.Err(); err != nil {
 			return nil, llm.Usage{}, err
 		}
 		if err == nil {
-			return c.commitCheckpointNamed(prepared, llm.Usage{}, "", defs)
+			return c.commitCheckpointWithStats(prepared, llm.Usage{}, "", defs, stats, started)
 		}
 	}
 	return c.compactMessagesPrepared(ctx, msgs, true, prepare)
+}
+
+func countNonSystemMessages(msgs []llm.Message) int {
+	n := 0
+	for i := range msgs {
+		if msgs[i].Role != "system" {
+			n++
+		}
+	}
+	return n
+}
+
+func isPrunableCompletedJob(m llm.Message) bool {
+	if m.Role != "user" || m.Kind != "job" || m.ToolError || m.Observation == nil {
+		return false
+	}
+	o := m.Observation
+	if o.BeforeInvocationID != "" || o.Recovery || o.Failure != nil || len(o.Jobs) == 0 {
+		return false
+	}
+	for _, completed := range o.JobCompletions() {
+		if completed.Failure != nil || completed.Job.Error != "" {
+			return false
+		}
+	}
+	for _, job := range o.Jobs {
+		if job.Status != checkpoint.Done || !job.Delivered || job.Error != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // pruneCheckpoint is attempted only at the context-budget boundary, never
@@ -498,13 +590,18 @@ func (c *Config) compactInLoop(ctx context.Context, msgs []llm.Message, prepare 
 // append-only cache runway; still accept raw pruning (avoiding summary
 // compaction) whenever the result fits within 60% of the trigger budget.
 func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, bool) {
+	out, _, ok := c.pruneCheckpointWithStats(msgs, defs)
+	return out, ok
+}
+
+func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, int, bool) {
 	out := session.RepairToolBatches(msgs)
 	if !c.sessionMatchesRepaired(out) {
-		return nil, false
+		return nil, 0, false
 	}
 	receiptsChanged, err := pruneSubtaskReceipts(out)
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
 	newestBatch := -1
 	for i := len(out) - 1; i >= 0; i-- {
@@ -536,19 +633,28 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	}
 	reclaimed := receiptsChanged && tokensFor(totalBytes) <= reclaimTarget
 	prunedAny := false
+	prunedCount := 0
+	if receiptsChanged {
+		prunedCount++
+	}
 	pvValid := anchored
 	lastTokens := tokensFor(totalBytes)
 	pruneAt := func(i int, placeholder string) {
 		prevContent := out[i].Content
 		out[i].Content = placeholder
 		prunedAny = true
+		prunedCount++
 		if !anchored {
 			if out[i].Kind != guidanceChunkKind || guidanceEnabled {
-				totalBytes += len(placeholder) - cappedTextLen(prevContent, toolResultMaxChars)
+				prevLen := len(prevContent)
+				if out[i].Role == "tool" {
+					prevLen = cappedTextLen(prevContent, toolResultMaxChars)
+				}
+				totalBytes += len(placeholder) - prevLen
 			}
 			lastTokens = tokensFor(totalBytes)
 			reclaimed = lastTokens <= reclaimTarget
-		} else if pvValid && len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID && (out[i].Kind != guidanceChunkKind || guidanceEnabled) {
+		} else if pvValid && len(pv) == len(out) && pv[i].Role == out[i].Role && pv[i].Kind == out[i].Kind && pv[i].ToolCallID == out[i].ToolCallID && (out[i].Kind != guidanceChunkKind || guidanceEnabled) {
 			totalBytes += len(placeholder) - len(pv[i].Content)
 			pv[i].Content = placeholder
 			lastTokens = tokensFor(totalBytes)
@@ -563,10 +669,18 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		}
 	}
 	callNames := make(map[string]string)
-	// Pass 1: prune eligible older successful tool outputs.
+	// Pass 1: prune eligible older successful tool outputs and completed
+	// successful background job outputs.
 	for i := 0; !reclaimed && i < newestBatch; i++ {
 		for _, call := range out[i].ToolCalls {
 			callNames[call.ID] = call.Function.Name
+		}
+		if isPrunableCompletedJob(out[i]) {
+			placeholder := prunedJobPlaceholder(out[i])
+			if len(out[i].Content) > len(placeholder) {
+				pruneAt(i, placeholder)
+			}
+			continue
 		}
 		stoppedFailure := false
 		for _, completed := range out[i].Observation.JobCompletions() {
@@ -636,9 +750,9 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		}
 	}
 	if !fits || c.Session != nil && !session.CheckpointFits(out) {
-		return nil, false
+		return nil, 0, false
 	}
-	return out, true
+	return out, prunedCount, true
 }
 
 // Compact manually replaces narration, retaining the same source facts and
@@ -654,6 +768,7 @@ func (c *Config) compactMessages(ctx context.Context, msgs []llm.Message, keepTa
 }
 
 func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message, keepTask bool, prepare *checkpointPreparation) ([]llm.Message, llm.Usage, error) {
+	started := time.Now()
 	var system, history []llm.Message
 	for _, m := range msgs {
 		if m.Role == "system" {
@@ -662,6 +777,8 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			history = append(history, m)
 		}
 	}
+	beforeMsgs := len(history)
+	beforeTokens := c.contextTokens(c.promptView(c.requestMessagesForEstimate(msgs)), c.Tools)
 	sources, err := c.checkpointSources(history)
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("load compaction sources: %w", err)
@@ -674,7 +791,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	if c.Session != nil {
 		archiveName = fmt.Sprintf("%s-pre-compact-%d", c.Session.ID, time.Now().UnixNano())
 		var transcriptStats checkpoint.EvictionStats
-		state, transcriptStats, err = checkpoint.MergeWithEvictionStats(state, checkpoint.Delta{Artifacts: []checkpoint.Artifact{{Kind: "transcript", Path: filepath.Join(session.Dir(), archiveName+".jsonl"), Source: "pre-compaction transcript"}}})
+		state, transcriptStats, err = c.mergeStateForBudget(state, checkpoint.Delta{Artifacts: []checkpoint.Artifact{{Kind: "transcript", Path: filepath.Join(session.Dir(), archiveName+".jsonl"), Source: "pre-compaction transcript"}}})
 		evicted.Add(transcriptStats)
 		if err != nil {
 			return nil, llm.Usage{}, err
@@ -715,6 +832,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	}
 	var summary string
 	var usage llm.Usage
+	c.lastSummaryMode = ""
 	if c.CompactHistory != nil {
 		summary, usage, err = c.CompactHistory(summaryCtx, summaryHistory)
 		if c.persistErr != nil {
@@ -728,6 +846,10 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	}
 	if strings.TrimSpace(summary) == "" {
 		return nil, usage, fmt.Errorf("compaction returned an empty summary")
+	}
+	mode := c.lastSummaryMode
+	if mode == "" {
+		mode = "summary"
 	}
 	var replacement []llm.Message
 	if hasCheckpointFacts(beforeTask) {
@@ -776,7 +898,12 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			return nil, usage, err
 		}
 	}
-	return c.commitCheckpointNamed(candidate, usage, archiveName, defs)
+	stats := CompactStats{
+		Mode:           mode,
+		BeforeMessages: beforeMsgs,
+		BeforeTokens:   beforeTokens,
+	}
+	return c.commitCheckpointWithStats(candidate, usage, archiveName, defs, stats, started)
 }
 
 // FreshTurnFits checks whether a task and its turn context fit with the
@@ -803,6 +930,20 @@ func (c *Config) checkpointContextFitsBudget(msgs []llm.Message, defs []llm.Tool
 // commitCheckpointNamed validates before writing either the archive or the
 // durable session marker. Transient request instructions were checked separately.
 func (c *Config) commitCheckpointNamed(msgs []llm.Message, usage llm.Usage, archiveName string, defs []llm.ToolDef) ([]llm.Message, llm.Usage, error) {
+	return c.commitCheckpointWithStats(msgs, usage, archiveName, defs, CompactStats{Mode: "summary"}, time.Now())
+}
+
+func (c *Config) requestMessagesForEstimate(msgs []llm.Message) []llm.Message {
+	if slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
+		return msgs
+	}
+	if c.System == "" && c.Verification == nil {
+		return msgs
+	}
+	return append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
+}
+
+func (c *Config) commitCheckpointWithStats(msgs []llm.Message, usage llm.Usage, archiveName string, defs []llm.ToolDef, stats CompactStats, started time.Time) ([]llm.Message, llm.Usage, error) {
 	var system, replacement []llm.Message
 	for _, m := range msgs {
 		if m.Role == "system" {
@@ -831,10 +972,16 @@ func (c *Config) commitCheckpointNamed(msgs []llm.Message, usage llm.Usage, arch
 			return nil, usage, err
 		}
 	}
-	c.LastPromptTokens = 0
-	c.lastPromptEstimate = 0
+	c.ResetPromptTokenState()
+	c.sessionSync = nil
+	out := append(system, replacement...)
+	stats.AfterMessages = len(replacement)
+	stats.AfterTokens = estimatePromptTokens(c.promptView(c.requestMessagesForEstimate(out)), defs)
+	stats.SummaryTokens = usage.CompletionTokens
+	stats.DurationMS = time.Since(started).Milliseconds()
+	c.LastCompactStats = &stats
 	if c.OnCompact != nil {
 		c.OnCompact(replacement, usage, archive)
 	}
-	return append(system, replacement...), usage, nil
+	return out, usage, nil
 }
