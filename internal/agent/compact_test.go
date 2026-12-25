@@ -1003,3 +1003,40 @@ func TestBudgetScaledCheckpointPreventsContextOverflow(t *testing.T) {
 		t.Fatalf("unexpected LastCompactStats: %+v", cfg.LastCompactStats)
 	}
 }
+
+func TestPruneCheckpointPrioritizesSupersededReads(t *testing.T) {
+	// Unique earlier read (must survive when evicting superseded read satisfies reclaim target).
+	uniqueContent := "UNIQUE-ARCH-" + strings.Repeat("a", 600)
+	// Earlier read of target.go (superseded by later edit of target.go).
+	staleContent := "STALE-TARGET-" + strings.Repeat("b", 9000)
+
+	msgs := []llm.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "refactor target.go"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"arch.md"}`}}}},
+		{Role: "tool", ToolCallID: "c1", Content: uniqueContent},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"target.go"}`}}}},
+		{Role: "tool", ToolCallID: "c2", Content: staleContent},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c3", Type: "function", Function: llm.FunctionCall{Name: "edit", Arguments: `{"path":"target.go","old_text":"x","new_text":"y"}`}}}},
+		{Role: "tool", ToolCallID: "c3", Content: "edited target.go"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c4", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"go test"}`}}}},
+		{Role: "tool", ToolCallID: "c4", Content: "ok"},
+	}
+
+	// Context limit chosen so reclaimTarget (35% of 70% budget) is met after
+	// pruning only the superseded read of target.go, preserving arch.md.
+	cfg := &Config{ContextLimit: 5000}
+	pruned, count, ok := cfg.pruneCheckpointWithStats(msgs, nil)
+	if !ok {
+		t.Fatal("expected pruneCheckpointWithStats to succeed")
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly 1 pruned message (superseded read), got %d", count)
+	}
+	if pruned[3].Content != uniqueContent {
+		t.Fatalf("unique earlier read arch.md was unexpectedly pruned: %q", pruned[3].Content)
+	}
+	if !strings.Contains(pruned[5].Content, "superseded by later edit") {
+		t.Fatalf("expected superseded read placeholder for target.go, got %q", pruned[5].Content)
+	}
+}
