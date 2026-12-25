@@ -8,7 +8,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
+
+// DefaultIdleTimeout is how long an unused LSP server stays resident before
+// being unloaded to reclaim memory during long sessions.
+const DefaultIdleTimeout = 15 * time.Minute
 
 // ServerConfig configures an LSP server binary for one or more file extensions.
 type ServerConfig struct {
@@ -36,14 +41,26 @@ var defaultServers = []builtinServer{
 	{name: "cpp", command: "clangd", extensions: []string{".c", ".h", ".cc", ".cpp", ".hpp"}, languageID: "cpp"},
 }
 
-// Manager lazily starts and caches per-language LSP clients for a workspace.
+type clientState struct {
+	client   *Client
+	inflight int
+	lastUsed time.Time
+	starting chan struct{}
+}
+
+// Manager lazily starts and caches per-language LSP clients for a workspace,
+// unloading idle servers after IdleTimeout.
 type Manager struct {
 	root   string
 	custom map[string]ServerConfig
 
-	mu      sync.Mutex
-	closed  bool
-	clients map[string]*Client // server key -> running client
+	mu          sync.Mutex
+	closed      bool
+	clients     map[string]*clientState // server key -> client state
+	idleTimeout time.Duration
+	idleTick    time.Duration
+	stopReaper  chan struct{}
+	reaperDone  chan struct{}
 }
 
 // NewManager creates a lazy LSP manager (zero subprocesses are started until Query is called).
@@ -60,9 +77,90 @@ func NewManager(root string, custom map[string]ServerConfig) *Manager {
 		cp[k] = v
 	}
 	return &Manager{
-		root:    abs,
-		custom:  cp,
-		clients: make(map[string]*Client),
+		root:        abs,
+		custom:      cp,
+		clients:     make(map[string]*clientState),
+		idleTimeout: DefaultIdleTimeout,
+	}
+}
+
+// SetIdleTimeout configures automatic idle unloading (timeout <= 0 disables it).
+func (m *Manager) SetIdleTimeout(timeout, tick time.Duration) {
+	m.mu.Lock()
+	m.idleTimeout = timeout
+	m.idleTick = tick
+	m.mu.Unlock()
+}
+
+// RunningCount reports how many LSP servers are currently alive.
+func (m *Manager) RunningCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, st := range m.clients {
+		if st != nil && st.client != nil && st.client.Alive() {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Manager) ensureReaperLocked() {
+	if m.idleTimeout <= 0 || m.stopReaper != nil || m.closed {
+		return
+	}
+	tick := m.idleTick
+	if tick <= 0 {
+		tick = m.idleTimeout / 2
+		if tick > 30*time.Second {
+			tick = 30 * time.Second
+		}
+		if tick < 10*time.Millisecond {
+			tick = 10 * time.Millisecond
+		}
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	m.stopReaper = stop
+	m.reaperDone = done
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				m.reapIdle()
+			}
+		}
+	}()
+}
+
+func (m *Manager) reapIdle() {
+	now := time.Now()
+	var toClose []*Client
+	m.mu.Lock()
+	if m.closed || m.idleTimeout <= 0 {
+		m.mu.Unlock()
+		return
+	}
+	for _, st := range m.clients {
+		if st == nil || st.client == nil || st.inflight > 0 || st.starting != nil {
+			continue
+		}
+		if now.Sub(st.lastUsed) >= m.idleTimeout {
+			toClose = append(toClose, st.client)
+			st.client = nil
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
 	}
 }
 
@@ -124,47 +222,105 @@ func (m *Manager) resolveServer(absPath string) (key string, cfg ServerConfig, l
 	return "", ServerConfig{}, "", fmt.Errorf("no LSP server configured for %s files", ext)
 }
 
-func (m *Manager) clientFor(ctx context.Context, absPath string) (*Client, string, error) {
+func (m *Manager) acquireClient(ctx context.Context, absPath string) (string, *Client, string, error) {
 	key, cfg, langID, err := m.resolveServer(absPath)
 	if err != nil {
-		return nil, "", err
+		return "", nil, "", err
 	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, "", fmt.Errorf("LSP manager is closed")
-	}
-	if c := m.clients[key]; c != nil {
-		if c.Alive() {
+	var startCh chan struct{}
+	var stale *Client
+	for {
+		m.mu.Lock()
+		if m.closed {
 			m.mu.Unlock()
-			return c, langID, nil
+			return "", nil, "", fmt.Errorf("LSP manager is closed")
 		}
-		delete(m.clients, key)
+		st := m.clients[key]
+		if st == nil {
+			st = &clientState{}
+			m.clients[key] = st
+		}
+		if st.client != nil && st.client.Alive() {
+			st.inflight++
+			st.lastUsed = time.Now()
+			c := st.client
+			m.mu.Unlock()
+			return key, c, langID, nil
+		}
+		if st.starting != nil {
+			wait := st.starting
+			m.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return "", nil, "", ctx.Err()
+			}
+		}
+		if st.client != nil {
+			stale = st.client
+			st.client = nil
+		}
+		startCh = make(chan struct{})
+		st.starting = startCh
 		m.mu.Unlock()
-		_ = c.Close()
-	} else {
-		m.mu.Unlock()
+		break
 	}
 
+	releaseStart := func() {
+		m.mu.Lock()
+		if st := m.clients[key]; st != nil && st.starting == startCh {
+			st.starting = nil
+		}
+		m.mu.Unlock()
+		close(startCh)
+	}
+
+	if stale != nil {
+		_ = stale.Close()
+	}
 	c, err := Start(ctx, cfg.Command, cfg.Args, m.root, cfg.Env)
 	if err != nil {
-		return nil, "", err
+		releaseStart()
+		return "", nil, "", err
 	}
 
 	m.mu.Lock()
 	if m.closed {
+		if st := m.clients[key]; st != nil && st.starting == startCh {
+			st.starting = nil
+		}
 		m.mu.Unlock()
+		close(startCh)
 		_ = c.Close()
-		return nil, "", fmt.Errorf("LSP manager is closed")
+		return "", nil, "", fmt.Errorf("LSP manager is closed")
 	}
-	if existing := m.clients[key]; existing != nil && existing.Alive() {
-		m.mu.Unlock()
-		_ = c.Close()
-		return existing, langID, nil
+	st := m.clients[key]
+	if st == nil {
+		st = &clientState{}
+		m.clients[key] = st
 	}
-	m.clients[key] = c
+	st.client = c
+	st.inflight++
+	st.lastUsed = time.Now()
+	if st.starting == startCh {
+		st.starting = nil
+	}
+	m.ensureReaperLocked()
 	m.mu.Unlock()
-	return c, langID, nil
+	close(startCh)
+	return key, c, langID, nil
+}
+
+func (m *Manager) releaseClient(key string) {
+	m.mu.Lock()
+	if st := m.clients[key]; st != nil {
+		if st.inflight > 0 {
+			st.inflight--
+		}
+		st.lastUsed = time.Now()
+	}
+	m.mu.Unlock()
 }
 
 // Query executes one LSP action ("diagnostics", "definition", "references",
@@ -174,10 +330,11 @@ func (m *Manager) Query(ctx context.Context, action, absPath string, line, chara
 	if real, err := filepath.EvalSymlinks(absPath); err == nil {
 		absPath = real
 	}
-	client, langID, err := m.clientFor(ctx, absPath)
+	key, client, langID, err := m.acquireClient(ctx, absPath)
 	if err != nil {
 		return "", err
 	}
+	defer m.releaseClient(key)
 	switch action {
 	case "diagnostics":
 		diags, err := client.Diagnostics(ctx, absPath, langID)
@@ -361,19 +518,32 @@ func severityLabel(s int) string {
 	}
 }
 
-// Close shuts down all running LSP servers.
+// Close shuts down the idle reaper and all running LSP servers.
 func (m *Manager) Close() error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
 	m.closed = true
+	stopReaper := m.stopReaper
+	reaperDone := m.reaperDone
 	clients := make([]*Client, 0, len(m.clients))
-	for k, c := range m.clients {
-		clients = append(clients, c)
+	for k, st := range m.clients {
+		if st != nil && st.client != nil {
+			clients = append(clients, st.client)
+			st.client = nil
+		}
 		delete(m.clients, k)
 	}
 	m.mu.Unlock()
+	if stopReaper != nil {
+		close(stopReaper)
+		<-reaperDone
+	}
 	for _, c := range clients {
 		_ = c.Close()
 	}
