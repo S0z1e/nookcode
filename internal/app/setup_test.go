@@ -418,3 +418,96 @@ func TestSetupAndSwitchModelPromptCacheConfig(t *testing.T) {
 		t.Fatalf("Setup(invalid retention) = %v, want promptCacheRetention validation error", err)
 	}
 }
+
+func TestSetupAutoDefersMCPToolsByDefault(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		enc := json.NewEncoder(w)
+		switch req.Method {
+		case "initialize":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2024-11-05",
+					"serverInfo":      map[string]any{"name": "mock", "version": "1.0"},
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+				},
+			})
+		case "tools/list":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name": "ping", "description": "Ping tool",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	// Default (deferredTools unset): MCP tools auto-defer to avoid schema bloat.
+	root1 := t.TempDir()
+	cfg1 := fmt.Sprintf(`{
+		"defaultProvider": "p",
+		"providers": {"p": {"baseUrl": "https://api.example.com/v1", "api": "chat", "apiKey": "$OPENAI_API_KEY", "model": "m"}},
+		"mcpServers": {"demo": {"url": %q}}
+	}`, srv.URL)
+	if err := os.WriteFile(filepath.Join(root1, ".nook.json"), []byte(cfg1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a1, err := Setup(Params{WorkspaceTrust: "trust", Root: root1, MaxSteps: 5})
+	if err != nil {
+		t.Fatalf("Setup(default mcp): %v", err)
+	}
+	defer a1.Close()
+	defer a1.Store.Close()
+	if len(a1.Cfg.DeferredTools) == 0 {
+		t.Fatal("expected MCP tools to auto-enable deferred loading by default")
+	}
+	hasDeferredMCP := false
+	for _, d := range a1.Cfg.DeferredTools {
+		if d.Function.Name == "mcp__demo__ping" {
+			hasDeferredMCP = true
+		}
+	}
+	if !hasDeferredMCP {
+		t.Fatal("expected mcp__demo__ping in DeferredTools")
+	}
+
+	// Explicit deferredTools=false keeps MCP tools eager.
+	root2 := t.TempDir()
+	cfg2 := fmt.Sprintf(`{
+		"defaultProvider": "p",
+		"providers": {"p": {"baseUrl": "https://api.example.com/v1", "api": "chat", "apiKey": "$OPENAI_API_KEY", "model": "m"}},
+		"deferredTools": false,
+		"mcpServers": {"demo": {"url": %q}}
+	}`, srv.URL)
+	if err := os.WriteFile(filepath.Join(root2, ".nook.json"), []byte(cfg2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := Setup(Params{WorkspaceTrust: "trust", Root: root2, MaxSteps: 5})
+	if err != nil {
+		t.Fatalf("Setup(deferredTools=false): %v", err)
+	}
+	defer a2.Close()
+	defer a2.Store.Close()
+	if len(a2.Cfg.DeferredTools) != 0 {
+		t.Fatalf("expected DeferredTools empty when explicitly disabled, got %d", len(a2.Cfg.DeferredTools))
+	}
+}

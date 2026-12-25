@@ -46,6 +46,7 @@ type serverState struct {
 	client   *Client
 	inflight int
 	lastUsed time.Time
+	mounting chan struct{}
 }
 
 // Manager owns a set of connected MCP clients and routes tool calls to them.
@@ -458,27 +459,7 @@ func (m *Manager) Call(ctx context.Context, name, argsJSON string) (string, erro
 }
 
 func (m *Manager) beginCall(ctx context.Context, serverName string) (*Client, error) {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("MCP manager is closed")
-	}
-	st := m.servers[serverName]
-	if st == nil {
-		st = &serverState{}
-		m.servers[serverName] = st
-	}
-	if st.client != nil && st.client.Alive() {
-		st.inflight++
-		st.lastUsed = m.now()
-		c := st.client
-		m.mu.Unlock()
-		return c, nil
-	}
-	failed := st.client
-	m.mu.Unlock()
-
-	return m.ensureClient(ctx, serverName, failed, true)
+	return m.ensureClient(ctx, serverName, nil, true)
 }
 
 func (m *Manager) endCall(serverName string) {
@@ -492,35 +473,91 @@ func (m *Manager) endCall(serverName string) {
 	m.mu.Unlock()
 }
 
-// ensureClient connects or reconnects serverName when no live client is mounted.
+// ensureClient connects or reconnects serverName when no live client is mounted,
+// coalescing concurrent mount attempts for the same server so parallel tool
+// calls never spawn duplicate MCP server subprocesses.
 // When trackInflight is true, it increments inflight under the same lock before
 // returning so the idle reaper cannot unload the newly mounted client before
 // CallTool runs.
 func (m *Manager) ensureClient(ctx context.Context, serverName string, failed *Client, trackInflight bool) (*Client, error) {
-	m.mu.RLock()
-	if m.closed {
-		m.mu.RUnlock()
-		return nil, fmt.Errorf("MCP manager is closed")
+	var waitCh chan struct{}
+	var sc ServerConfig
+	var workDir, statePath string
+	var lazy bool
+
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("MCP manager is closed")
+		}
+		st := m.servers[serverName]
+		if st == nil {
+			st = &serverState{}
+			m.servers[serverName] = st
+		}
+		if st.client != nil && st.client != failed && st.client.Alive() {
+			if trackInflight {
+				st.inflight++
+			}
+			st.lastUsed = m.now()
+			current := st.client
+			m.mu.Unlock()
+			return current, nil
+		}
+		if st.mounting != nil {
+			wait := st.mounting
+			m.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		var ok bool
+		sc, ok = m.configs[serverName]
+		if !ok {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("mcp server %q has no config for reconnect", serverName)
+		}
+		workDir = m.workDir
+		lazy = m.opts.LazyMount
+		statePath = m.statePath
+		if st.client != nil && st.client == failed {
+			st.client = nil
+		}
+		waitCh = make(chan struct{})
+		st.mounting = waitCh
+		m.mu.Unlock()
+		break
 	}
-	sc, ok := m.configs[serverName]
-	workDir := m.workDir
-	lazy := m.opts.LazyMount
-	statePath := m.statePath
-	m.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("mcp server %q has no config for reconnect", serverName)
+
+	releaseMount := func() {
+		m.mu.Lock()
+		if st := m.servers[serverName]; st != nil && st.mounting == waitCh {
+			st.mounting = nil
+		}
+		m.mu.Unlock()
+		close(waitCh)
 	}
+
 	if failed != nil {
 		_ = failed.Close()
 	}
 	fresh, toolList, err := connectServer(ctx, serverName, sc, workDir, lazy)
 	if err != nil {
+		releaseMount()
 		return nil, err
 	}
 	now := m.now()
 	m.mu.Lock()
 	if m.closed {
+		if st := m.servers[serverName]; st != nil && st.mounting == waitCh {
+			st.mounting = nil
+		}
 		m.mu.Unlock()
+		close(waitCh)
 		_ = fresh.Close()
 		return nil, fmt.Errorf("MCP manager is closed")
 	}
@@ -529,17 +566,10 @@ func (m *Manager) ensureClient(ctx context.Context, serverName string, failed *C
 		st = &serverState{}
 		m.servers[serverName] = st
 	}
-	if st.client != nil && st.client != failed && st.client.Alive() {
-		if trackInflight {
-			st.inflight++
-		}
-		st.lastUsed = now
-		current := st.client
-		m.mu.Unlock()
-		_ = fresh.Close()
-		return current, nil
-	}
 	st.client = fresh
+	if st.mounting == waitCh {
+		st.mounting = nil
+	}
 	if trackInflight {
 		st.inflight++
 	}
@@ -548,6 +578,7 @@ func (m *Manager) ensureClient(ctx context.Context, serverName string, failed *C
 		m.registerServerTools(serverName, toolList)
 	}
 	m.mu.Unlock()
+	close(waitCh)
 
 	if lazy && toolList != nil {
 		if hash := hashServerConfig(sc); hash != "" {

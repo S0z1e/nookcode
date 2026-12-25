@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"nook/internal/llm"
 	"nook/internal/session"
 	"nook/internal/textutil"
+	"nook/internal/tools"
 )
 
 // Compaction (P0-2d). When the context used by the last LLM call reaches
@@ -583,6 +585,25 @@ func isPrunableCompletedJob(m llm.Message) bool {
 	return true
 }
 
+func normalizeCompactPath(exec *tools.Executor, p string) string {
+	clean := filepath.Clean(p)
+	if exec != nil && exec.Root != "" && filepath.IsAbs(clean) {
+		if rel, err := filepath.Rel(exec.Root, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(clean)
+}
+
+func supersededReadPlaceholder(path, reason string) string {
+	s := fmt.Sprintf("[earlier read of %s superseded by later %s]", path, reason)
+	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
+	if len(s) > prunedPlaceholderMaxBytes {
+		return "[earlier read output superseded by later " + reason + "]"
+	}
+	return s
+}
+
 // pruneCheckpoint is attempted only at the context-budget boundary, never
 // while rendering a normal request. Bound delegate receipts and preserve the
 // latest batch's other tool outputs. Once a prefix rewrite is triggered, prune
@@ -669,12 +690,116 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 		}
 	}
 	callNames := make(map[string]string)
+	type readMeta struct {
+		path   string
+		offset int
+		limit  int
+	}
+	type touchInfo struct {
+		at     int
+		reason string
+	}
+	readCalls := make(map[string]readMeta)
+	writePaths := make(map[string][]string)
+	for i := range out {
+		for _, call := range out[i].ToolCalls {
+			name := call.Function.Name
+			callNames[call.ID] = name
+			if name == "read" {
+				var a struct {
+					Path   string `json:"path"`
+					Offset int    `json:"offset"`
+					Limit  int    `json:"limit"`
+				}
+				if json.Unmarshal([]byte(call.Function.Arguments), &a) == nil && a.Path != "" {
+					readCalls[call.ID] = readMeta{
+						path:   normalizeCompactPath(c.Exec, a.Path),
+						offset: a.Offset,
+						limit:  a.Limit,
+					}
+				}
+			} else if name == "write" || name == "edit" {
+				var a struct {
+					Path string `json:"path"`
+				}
+				if json.Unmarshal([]byte(call.Function.Arguments), &a) == nil && a.Path != "" {
+					writePaths[call.ID] = []string{normalizeCompactPath(c.Exec, a.Path)}
+				}
+			} else if name == tools.ApplyPatchTool {
+				var a tools.ApplyPatchArgs
+				if json.Unmarshal([]byte(call.Function.Arguments), &a) == nil && a.Patch != "" {
+					var paths []string
+					for _, p := range tools.PatchTargetPaths(a.Patch) {
+						if p != "" {
+							paths = append(paths, normalizeCompactPath(c.Exec, p))
+						}
+					}
+					if len(paths) > 0 {
+						writePaths[call.ID] = paths
+					}
+				}
+			}
+		}
+	}
+	// Pass 0: prioritize superseded read outputs (later successful edit/write/patch
+	// to the same file, or later full/identical read of the same file) before
+	// evicting unique earlier observations.
+	if !reclaimed && newestBatch > 0 {
+		latestWrite := make(map[string]touchInfo)
+		latestRead := make(map[readMeta]int)
+		latestFullRead := make(map[string]int)
+		for i := range out {
+			m := out[i]
+			if m.Role != "tool" || m.ToolError || m.Kind == guidanceDeferredKind || m.Kind == notExecutedKind || m.Kind == stopPendingKind {
+				continue
+			}
+			if paths, ok := writePaths[m.ToolCallID]; ok {
+				for _, p := range paths {
+					latestWrite[p] = touchInfo{at: i, reason: "edit"}
+				}
+			}
+			if rm, ok := readCalls[m.ToolCallID]; ok {
+				latestRead[rm] = max(latestRead[rm], i)
+				if rm.offset == 0 && rm.limit == 0 {
+					latestFullRead[rm.path] = max(latestFullRead[rm.path], i)
+				}
+			}
+		}
+		for i := 0; !reclaimed && i < newestBatch; i++ {
+			m := out[i]
+			if m.Role != "tool" || m.ToolError || m.Kind == session.SubtaskResultKind {
+				continue
+			}
+			rm, ok := readCalls[m.ToolCallID]
+			if !ok {
+				continue
+			}
+			stoppedFailure := false
+			for _, completed := range m.Observation.JobCompletions() {
+				stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
+			}
+			if stoppedFailure {
+				continue
+			}
+			reason := ""
+			if wt, ok := latestWrite[rm.path]; ok && wt.at > i {
+				reason = wt.reason
+			} else if latestFullRead[rm.path] > i || latestRead[rm] > i {
+				reason = "read"
+			}
+			if reason == "" {
+				continue
+			}
+			placeholder := supersededReadPlaceholder(rm.path, reason)
+			if len(m.Content) <= len(placeholder) {
+				continue
+			}
+			pruneAt(i, placeholder)
+		}
+	}
 	// Pass 1: prune eligible older successful tool outputs and completed
 	// successful background job outputs.
 	for i := 0; !reclaimed && i < newestBatch; i++ {
-		for _, call := range out[i].ToolCalls {
-			callNames[call.ID] = call.Function.Name
-		}
 		if isPrunableCompletedJob(out[i]) {
 			placeholder := prunedJobPlaceholder(out[i])
 			if len(out[i].Content) > len(placeholder) {

@@ -94,3 +94,21 @@ func TestPartitionDeferredToolsWithCustomCore(t *testing.T) {
 		t.Fatalf("IsToolDisabled mismatch")
 	}
 }
+
+func TestBuildDeferredDirectoryBoundsSize(t *testing.T) {
+	defs := make([]llm.ToolDef, 200)
+	for i := range defs {
+		defs[i] = llm.Tool(
+			"mcp__server__tool_"+strings.Repeat("x", 10)+string(rune('a'+(i%26))),
+			"Perform a detailed remote operation with long descriptive text for testing bounds.",
+			`{"type":"object"}`,
+		)
+	}
+	dir := BuildDeferredDirectory(defs)
+	if len(dir) > maxDeferredDirectoryBytes+256 {
+		t.Fatalf("BuildDeferredDirectory too large: %d bytes", len(dir))
+	}
+	if !strings.Contains(dir, "more deferred tools") {
+		t.Fatalf("expected truncation summary in deferred directory")
+	}
+}

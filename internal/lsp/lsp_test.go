@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"nook/internal/lsp"
 	"nook/internal/tools"
@@ -259,5 +260,54 @@ func TestLSPManagerAndToolDispatchEndToEnd(t *testing.T) {
 	// 7. Workspace jail rejects path traversal
 	if _, err := exec.Dispatch(ctx, tools.LSPTool, `{"action":"diagnostics","path":"../escape.mock"}`); err == nil {
 		t.Fatal("expected workspace escape error")
+	}
+}
+
+func TestLSPManagerIdleUnloadAndRestart(t *testing.T) {
+	root := t.TempDir()
+	sample := filepath.Join(root, "main.mock")
+	if err := os.WriteFile(sample, []byte("func Greet() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := lsp.NewManager(root, map[string]lsp.ServerConfig{
+		"mock": {
+			Command:    exe,
+			Args:       []string{"-test.run=^TestHelperMockLSPServer$"},
+			Extensions: []string{".mock"},
+			LanguageID: "mock",
+			Env:        map[string]string{"NOOK_MOCK_LSP_SERVER": "1", "NOOK_MOCK_LSP_SAMPLE": sample},
+		},
+	})
+	mgr.SetIdleTimeout(60*time.Millisecond, 15*time.Millisecond)
+	defer mgr.Close()
+
+	ctx := context.Background()
+	out, err := mgr.Query(ctx, "hover", sample, 1, 6, "")
+	if err != nil || out != "func Greet() string" {
+		t.Fatalf("first hover = (%q, %v)", out, err)
+	}
+	if mgr.RunningCount() != 1 {
+		t.Fatalf("RunningCount = %d, want 1", mgr.RunningCount())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for mgr.RunningCount() > 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mgr.RunningCount() != 0 {
+		t.Fatalf("expected idle LSP server to unload, RunningCount = %d", mgr.RunningCount())
+	}
+
+	// Next query transparently restarts the server.
+	out, err = mgr.Query(ctx, "hover", sample, 1, 6, "")
+	if err != nil || out != "func Greet() string" {
+		t.Fatalf("hover after restart = (%q, %v)", out, err)
+	}
+	if mgr.RunningCount() != 1 {
+		t.Fatalf("RunningCount after restart = %d, want 1", mgr.RunningCount())
 	}
 }

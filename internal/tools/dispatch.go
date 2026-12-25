@@ -185,7 +185,7 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 	}
 	if e.MCP != nil && e.MCP.Has(name) {
 		out, err := e.MCP.Call(ctx, name, argsJSON)
-		return ToolResult{Text: out}, err
+		return e.spillToolOutput("mcp", out), err
 	}
 	if e.Plugins != nil && e.Plugins.Has(name) {
 		out, err := e.Plugins.Call(ctx, name, argsJSON)
