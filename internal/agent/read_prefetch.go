@@ -20,27 +20,47 @@ type readOnlyPrefetch struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	slots  map[int]chan prefetchedToolResult
+	end    int
 }
 
 func isParallelReadOnlyTool(name string) bool {
 	switch name {
-	case "read", "grep", "glob":
+	case "read", "grep", "glob", tools.LSPTool:
 		return true
 	default:
 		return false
 	}
 }
 
-// startReadOnlyPrefetch speculatively executes a leading batch of pure
-// read-only tool calls (read, grep, glob) concurrently when there are at least
-// two consecutive calls and no plugins/hooks that could rewrite or deny them.
-// The main loop still processes every tool call in strict original order,
-// preserving event ordering, persistence, steering, and doom-loop semantics.
-func (t *taskRun) startReadOnlyPrefetch(calls []llm.ToolCall) func() {
-	if len(calls) < 2 || t.c.Exec == nil || t.c.Exec.Plugins != nil || t.c.Exec.Hooks != nil {
-		return func() {}
+func (t *taskRun) stopReadOnlyPrefetch() {
+	if t.prefetch == nil {
+		return
 	}
-	batchEnd := 0
+	p := t.prefetch
+	t.prefetch = nil
+	p.cancel()
+	p.wg.Wait()
+}
+
+// maybeStartReadOnlyPrefetch speculatively executes the contiguous run of pure
+// read-only tool calls (read, grep, glob, lsp) starting at start when there are
+// at least two consecutive calls and no plugins/hooks that could rewrite or
+// deny them. Calling it before each index allows mixed batches such as
+// [edit A, read B, read C, lsp D] to run read-only segments concurrently after
+// each barrier. The main loop still processes every tool call in strict
+// original order, preserving event ordering, persistence, steering, and
+// doom-loop semantics.
+func (t *taskRun) maybeStartReadOnlyPrefetch(calls []llm.ToolCall, start int) {
+	if t.prefetch != nil {
+		if start < t.prefetch.end {
+			return
+		}
+		t.stopReadOnlyPrefetch()
+	}
+	if len(calls)-start < 2 || t.c.Exec == nil || t.c.Exec.Plugins != nil || t.c.Exec.Hooks != nil {
+		return
+	}
+	batchEnd := start
 	for batchEnd < len(calls) {
 		tc := calls[batchEnd]
 		name := tc.Function.Name
@@ -52,17 +72,18 @@ func (t *taskRun) startReadOnlyPrefetch(calls []llm.ToolCall) func() {
 		}
 		batchEnd++
 	}
-	if batchEnd < 2 {
-		return func() {}
+	if batchEnd-start < 2 {
+		return
 	}
 
 	pctx, cancel := context.WithCancel(t.ctx)
 	p := &readOnlyPrefetch{
 		cancel: cancel,
-		slots:  make(map[int]chan prefetchedToolResult, batchEnd),
+		slots:  make(map[int]chan prefetchedToolResult, batchEnd-start),
+		end:    batchEnd,
 	}
 	sem := make(chan struct{}, maxParallelReadOnlyTools)
-	for i := 0; i < batchEnd; i++ {
+	for i := start; i < batchEnd; i++ {
 		ch := make(chan prefetchedToolResult, 1)
 		p.slots[i] = ch
 		tc := calls[i]
@@ -81,11 +102,6 @@ func (t *taskRun) startReadOnlyPrefetch(calls []llm.ToolCall) func() {
 		}(tc.Function.Name, tc.Function.Arguments, ch)
 	}
 	t.prefetch = p
-	return func() {
-		p.cancel()
-		p.wg.Wait()
-		t.prefetch = nil
-	}
 }
 
 func (t *taskRun) takePrefetched(callIndex int, argsJSON string) (tools.ToolResult, error, bool) {

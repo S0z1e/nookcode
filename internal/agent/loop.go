@@ -226,18 +226,18 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			continue
 		}
 
-		stopPrefetch := t.startReadOnlyPrefetch(assistant.ToolCalls)
 		for i := range assistant.ToolCalls {
+			t.maybeStartReadOnlyPrefetch(assistant.ToolCalls, i)
 			action, err := t.executeToolCall(&assistant, assistantIdx, i, offeredGuidance, canContinue)
 			if action == toolAbortTurn {
-				stopPrefetch()
+				t.stopReadOnlyPrefetch()
 				return t.lastText, t.total, err
 			}
 			if action == toolBreakBatch {
 				break
 			}
 		}
-		stopPrefetch()
+		t.stopReadOnlyPrefetch()
 
 		if ctx.Err() == nil {
 			if stopped, err := t.drainIfBlocked(false); stopped {
