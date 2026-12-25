@@ -819,3 +819,53 @@ func (e *Executor) newBashOutput(_ context.Context) (*bashOutputFile, error) {
 	}
 	return &bashOutputFile{path: path, file: f}, nil
 }
+
+const mcpOutputInlineMaxBytes = 8 * 1024
+
+// spillToolOutput writes oversized tool outputs to e.OutputDir and returns a
+// bounded UTF-8-safe head+tail preview referencing the saved file so large MCP
+// responses do not bloat context or session transcripts.
+func (e *Executor) spillToolOutput(prefix, out string) ToolResult {
+	limit := mcpOutputInlineMaxBytes
+	if len(out) <= limit || e == nil || e.OutputDir == "" {
+		return ToolResult{Text: out}
+	}
+	dir, err := filepath.Abs(e.OutputDir)
+	if err != nil {
+		return ToolResult{Text: out}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ToolResult{Text: out}
+	}
+	name := fmt.Sprintf("%s-%s.log", prefix, rand.Text())
+	path := filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return ToolResult{Text: out}
+	}
+	data := out
+	capped := false
+	if len(data) > OutputFileMaxBytes {
+		data = textutil.Prefix(data, OutputFileMaxBytes)
+		capped = true
+	}
+	_, werr := f.WriteString(data)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(path)
+		return ToolResult{Text: out}
+	}
+	headBudget := limit * 3 / 4
+	tailBudget := limit - headBudget
+	head := textutil.Prefix(out, headBudget)
+	tail := textutil.Suffix(out, tailBudget)
+	note := fmt.Sprintf("\n... [truncated: %d bytes total; full output saved to %s — use read or grep on that path] ...\n", len(out), path)
+	if capped {
+		note = fmt.Sprintf("\n... [truncated: %d bytes total; first %d bytes saved to %s — use read or grep on that path] ...\n", len(out), len(data), path)
+	}
+	return ToolResult{
+		Text:       head + note + tail,
+		OutputFile: path,
+		Truncated:  true,
+	}
+}
