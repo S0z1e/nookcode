@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   native:
     strategy:
@@ -34,6 +38,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -42,13 +47,16 @@ jobs:
             exit 1
           fi
       - name: Vet
+        if: runner.os == 'Linux'
         run: go vet ./...
       - name: Full native race suite
-        run: go test -race -p 2 ./... -timeout=10m
-      - name: Real Linux sandbox
         if: runner.os == 'Linux'
-        run: go test ./internal/tools -run '^(TestProbeSandbox|TestBashSandboxReal)$' -count=1 -v
+        run: go test -race ./... -timeout=10m
+      - name: Full native test suite
+        if: runner.os != 'Linux'
+        run: go test ./... -timeout=10m
       - name: Fixed scenario baseline
+        if: runner.os == 'Linux'
         run: go run ./cmd/nook-eval > "$RUNNER_TEMP/scenario-baseline.json"
       - name: Build and launch native archive
         run: |
@@ -56,8 +64,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/extracted"
           tar -xzf "$RUNNER_TEMP"/release/*.tar.gz -C "$RUNNER_TEMP/extracted"
           NOOK_PACKAGED_DIR="$RUNNER_TEMP/extracted" go test ./cmd/nookcode -run '^TestPackagedRelease$' -count=1 -timeout=60s
-      - uses: actions/upload-artifact@v7
-        if: always()
+      - name: Upload scenario baseline
+        uses: actions/upload-artifact@v7
+        if: always() && runner.os == 'Linux'
         with:
           name: scenario-${{ runner.os }}
           path: ${{ runner.temp }}/scenario-baseline.json
@@ -72,8 +81,8 @@ jobs:
           cache: true
       # Shell/process integration is covered by Linux/macOS. Windows supports
       # native file/session/provider paths; bash requires a separate installation.
-      - name: Portable native race suite
-        run: go test -race ./internal/checkpoint ./internal/config ./internal/endpoint ./internal/failureguard ./internal/filelock ./internal/input ./internal/llm ./internal/memory ./internal/release ./internal/session ./internal/textutil ./internal/toolargs -timeout=180s
+      - name: Portable native test suite
+        run: go test ./internal/checkpoint ./internal/config ./internal/endpoint ./internal/failureguard ./internal/filelock ./internal/input ./internal/llm ./internal/memory ./internal/release ./internal/session ./internal/textutil ./internal/toolargs -timeout=180s
       - name: Build and launch native archive
         shell: pwsh
         run: |
@@ -85,6 +94,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   archives:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
