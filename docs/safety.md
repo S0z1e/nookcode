@@ -83,6 +83,13 @@ What is enforced:
   cannot create a sandbox here (unprivileged user namespaces
   disabled). read/write/edit run in-process and are jailed by the
   harness itself, not by bwrap.
+  Host-side Git that reads a writable delegate's worktree after the child
+  ran (change summary, saved patch, `team_task` `accept`) passes the
+  worktree's Git directory recorded at creation and the work tree
+  explicitly, with `core.fsmonitor` and hooks off and external diff
+  drivers disabled, so a child that rewrites the worktree's `.git` file
+  cannot point it at configuration that runs programs on the host.
+  Writable delegation is refused in an untrusted workspace.
   The fixed `git_status` lookup in a trusted workspace also runs on the host
   so linked worktrees can read their Git metadata. With the Bash sandbox
   enabled, the approval gate covers this lookup except in `full-access`

@@ -176,3 +176,41 @@ func TestReadTeamMailboxTailSkipsCorruptLine(t *testing.T) {
 		t.Fatalf("expected both valid messages and truncated=true, got %+v truncated=%v", msgs, truncated)
 	}
 }
+
+func TestSendTeamMessageCompactsFullMailbox(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	s, err := New("team-mb-compact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	body := strings.Repeat("x", maxTeamMessageBytes-16)
+	n := maxTeamMailboxFileBytes/maxTeamMessageBytes + 20
+	for i := range n {
+		if _, err := s.SendTeamMessage("lead", "worker", fmt.Sprintf("%05d%s", i, body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(s.familyDirLocked(), teamDirName, teamMailboxDir, "worker.jsonl")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > maxTeamMailboxFileBytes {
+		t.Fatalf("mailbox file is %d bytes, over the %d cap", info.Size(), maxTeamMailboxFileBytes)
+	}
+	msgs, _, err := s.ReadTeamMailboxTail("worker")
+	if err != nil || len(msgs) == 0 {
+		t.Fatalf("read after compaction: %d msgs, %v", len(msgs), err)
+	}
+	if last := msgs[len(msgs)-1].Body; !strings.HasPrefix(last, fmt.Sprintf("%05d", n-1)) {
+		t.Fatalf("newest message must survive compaction, got prefix %q", last[:5])
+	}
+	data, _ := os.ReadFile(path)
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var m TeamMessage
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("line %d is not a whole message after compaction: %v", i, err)
+		}
+	}
+}

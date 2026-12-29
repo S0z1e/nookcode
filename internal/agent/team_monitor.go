@@ -31,6 +31,9 @@ type TeamHealthReport struct {
 	// re-delegate, or complete them.
 	UnattendedTasks  []string `json:"unattended_tasks,omitempty"`
 	PendingWorktrees []string `json:"pending_worktrees,omitempty"`
+	// UnreachableTasks are pending and depend, directly or transitively, on a
+	// discarded or missing task, so they can never start.
+	UnreachableTasks []string `json:"unreachable_tasks,omitempty"`
 	BlockedDeadlock  bool     `json:"blocked_deadlock,omitempty"`
 	CheckedAt        string   `json:"checked_at"`
 }
@@ -70,6 +73,9 @@ func (c *Config) CheckTeamHealthFor(store *session.Store, stallThreshold time.Du
 			report.Tasks.Pending++
 			if session.TeamTaskBlocked(t, byID) {
 				report.Tasks.Blocked++
+				if session.TeamTaskUnreachable(t, byID) {
+					report.UnreachableTasks = append(report.UnreachableTasks, t.ID)
+				}
 			}
 		case session.TeamTaskInProgress:
 			report.Tasks.InProgress++

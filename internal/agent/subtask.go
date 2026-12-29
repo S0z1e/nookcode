@@ -272,12 +272,23 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		if !toolOffered(c.Tools, tools.TeamSendTool) {
 			return res, nil, false, nil, errors.New("member requires team mode; omit member or turn team mode on")
 		}
+		if member == teamLead {
+			return res, nil, false, nil, fmt.Errorf("member name %q is reserved for the lead", teamLead)
+		}
+	}
+	if strings.TrimSpace(args.TaskID) != "" && !toolOffered(c.Tools, tools.TeamTaskTool) {
+		return res, nil, false, nil, errors.New("task_id requires team mode; omit task_id or turn team mode on")
 	}
 	if args.KeepWorktree && !args.Writable {
 		return res, nil, false, nil, errors.New("keep_worktree requires writable=true")
 	}
 	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(c.Tools, "write") && !toolOffered(c.Tools, "edit") && !toolOffered(c.Tools, "bash"))) {
 		return res, nil, false, nil, errors.New("writable delegation is not available in read-only mode")
+	}
+	if args.Writable && c.Exec.UntrustedWorkspace {
+		// Creating the worktree runs the repository's Git hooks and configured
+		// programs on the host, like any Git command in that repository.
+		return res, nil, false, nil, errors.New("writable delegation runs Git in the repository and is not available in an untrusted workspace")
 	}
 	if args.Background && c.background != nil && c.background.pending >= c.backgroundLimit() {
 		return res, nil, false, nil, fmt.Errorf("all %d background investigation slots are occupied", c.backgroundLimit())
@@ -482,15 +493,6 @@ func (d *delegation) run() subtaskCompletion {
 	case errors.Is(cancelErr, context.DeadlineExceeded):
 		report.Status, report.Reason = "failed", "child_deadline"
 	}
-	if d.wt != nil && d.taskID == "" && d.parent != nil && d.parent.Exec != nil {
-		// Without a team task there is no accept step; save the full change
-		// set where the parent can read it, and track a kept worktree so it
-		// is removed with the session.
-		d.wt.savePatch(context.Background(), d.parent.Exec.OutputDir)
-		if d.wt.keep {
-			d.parent.keptWorktrees.register(d.wt)
-		}
-	}
 	baseResult, baseTruncated := report.Result, report.Truncated
 	withWorktreeSummary := func() (string, bool) {
 		if d.wt == nil {
@@ -500,24 +502,30 @@ func (d *delegation) run() subtaskCompletion {
 		return merged, baseTruncated || truncated
 	}
 	// A completed team task stores the summary that names the kept worktree.
-	// If completion fails (for example the lead settled the task mid-run) and
-	// nothing else keeps the worktree, it is released and summarized again.
-	taskDone, summarized := false, false
+	taskDone := false
 	if d.taskID != "" && report.Status == "completed" && d.parent != nil && d.parent.Session != nil {
 		report.Result, report.Truncated = withWorktreeSummary()
-		summarized = true
 		owner := d.member
 		if owner == "" {
 			owner = inv.ID
 		}
 		taskDone = d.completeTeamTask(owner, report.Result)
 	}
-	if d.taskID != "" && !taskDone && d.wt != nil && d.wt.keep && !d.keepWorktree {
-		d.wt.keep = false
-		summarized = false
-	}
 	d.releaseTeamTask(taskDone)
-	if !summarized {
+	if d.wt != nil && !taskDone {
+		// No task holds the changes (there is none, the run did not complete
+		// it, or the lead settled it mid-run). Keep the worktree only when
+		// asked, save the full change set where the parent can read it, and
+		// track a kept worktree so it is removed with the session.
+		if d.taskID != "" && !d.keepWorktree {
+			d.wt.keep = false
+		}
+		if d.parent != nil && d.parent.Exec != nil {
+			d.wt.savePatch(context.Background(), d.parent.Exec.OutputDir)
+		}
+		if d.wt.keep && d.parent != nil {
+			d.parent.keptWorktrees.register(d.wt)
+		}
 		report.Result, report.Truncated = withWorktreeSummary()
 	}
 	var wtID string
