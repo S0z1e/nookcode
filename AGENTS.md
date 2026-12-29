@@ -56,14 +56,13 @@ Also read the relevant doc when touching its area:
   and `graceCall`, keep project guidance append-only across turns, maintain
   deterministic ordering for memory index / MCP tools / custom servers, and
   isolate prompt cache state for approval review and subagents.
-  One deliberate, configurable exception: when `deferredTools` is enabled,
-  `mountSearchedTools` defaults to `true` and a `tool_search` that finds new
-  tools extends the wire `tools` list on the next request. On providers that
-  place `tools` before the system prompt (such as Anthropic), that invalidates
-  the cached prefix; this is an intentional trade-off for calling searched
-  tools directly. Setting `"mountSearchedTools": false` restores an immutable
-  wire tool list (searched tools stay callable through `tool_call` only).
-  When mounting is enabled, prefer batching parallel `tool_search` calls to
+  When `deferredTools` is enabled, `mountSearchedTools` is an explicit opt-in
+  (`true`): a `tool_search` that finds new tools then extends the wire `tools`
+  list on the next request. On providers that place `tools` before the system
+  prompt (such as Anthropic), that invalidates the cached prefix, so mounting
+  is disabled by default (`false`/omitted) and the wire tool list stays
+  immutable (searched tools stay callable through `tool_call` only). When
+  mounting is enabled, prefer batching parallel `tool_search` calls to
   minimize prefix invalidations.
 
 ## Feature checklist

@@ -193,9 +193,9 @@ type File struct {
 	// static deferred registry accessed via tool_search and tool_call.
 	DeferredTools *bool `json:"deferredTools,omitempty"`
 	// MountSearchedTools controls whether deferred tools returned by tool_search
-	// are mounted into the wire tool list for the next request. Nil/true mounts
-	// them (default); false keeps the wire tool list immutable and leaves
-	// searched tools callable through tool_call.
+	// are mounted into the wire tool list for the next request. Nil/false keeps
+	// the wire tool list immutable (default) and leaves searched tools callable
+	// through tool_call; true opts into mounting them on the next request.
 	MountSearchedTools *bool `json:"mountSearchedTools,omitempty"`
 	// EagerTools keeps matching tools (exact name or prefix ending with "*")
 	// registered directly on the wire even when deferredTools is enabled.

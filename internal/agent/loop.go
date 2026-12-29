@@ -284,8 +284,8 @@ func graceClosingInstruction(instruction string, isWorker bool) string {
 
 // graceCall makes one final wrap-up call after the step cap (or a blocked turn).
 // It leaves msgs[0] and the current wire c.Tools unchanged to preserve the warm
-// prompt KV cache (mountSearchedTools=false keeps tools immutable across
-// searches; the default true grows them only on tool_search, never here),
+// prompt KV cache (mountSearchedTools=false, the default, keeps tools immutable
+// across searches; opt-in true grows them only on tool_search, never here),
 // instructs the model in the appended user message not to call tools, and never
 // executes any tool calls returned in the response.
 func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction string, guidanceState *guidanceTurn) (string, llm.Usage, error) {

@@ -848,20 +848,28 @@ func TestConfigExampleJSONValid(t *testing.T) {
 	if mdl.PromptCacheRetention != "5m" {
 		t.Fatalf("example-model PromptCacheRetention = %q, want 5m", mdl.PromptCacheRetention)
 	}
-	if f.MountSearchedTools == nil || !*f.MountSearchedTools {
-		t.Fatalf("config.example.json mountSearchedTools = %v, want explicit true", f.MountSearchedTools)
+	if f.MountSearchedTools == nil || *f.MountSearchedTools {
+		t.Fatalf("config.example.json mountSearchedTools = %v, want explicit false", f.MountSearchedTools)
 	}
 }
 
 func TestMountSearchedToolsConfig(t *testing.T) {
 	dir := t.TempDir()
-	defaultPath := write(t, dir, "default.json", `{}`)
+	defaultPath := write(t, dir, "default.json", `{"deferredTools": true}`)
 	f, err := LoadExplicit(defaultPath)
 	if err != nil {
 		t.Fatalf("LoadExplicit(default): %v", err)
 	}
 	if f.MountSearchedTools != nil {
-		t.Fatalf("mountSearchedTools default = %v, want nil", *f.MountSearchedTools)
+		t.Fatalf("mountSearchedTools default = %v, want nil (disabled)", *f.MountSearchedTools)
+	}
+	truePath := write(t, dir, "true.json", `{"deferredTools": true, "mountSearchedTools": true}`)
+	f, err = LoadExplicit(truePath)
+	if err != nil {
+		t.Fatalf("LoadExplicit(true): %v", err)
+	}
+	if f.MountSearchedTools == nil || !*f.MountSearchedTools {
+		t.Fatalf("mountSearchedTools explicit true = %v, want true", f.MountSearchedTools)
 	}
 
 	falsePath := write(t, dir, "false.json", `{"deferredTools": true, "mountSearchedTools": false}`)

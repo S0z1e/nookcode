@@ -15,16 +15,18 @@ import (
 const searchedToolsKind = "searched_tools"
 
 // Deferred tool loading contract: a deferred tool becomes callable only after
-// tool_search returns its schema. With MountSearchedTools true (the default),
-// searched tools are merged append-only into wire c.Tools so subsequent
-// requests can call them directly; c.Tools order is always baseTools order
-// followed by newly loaded tools in DeferredTools order, which keeps repeated
-// renders byte-identical once no new tool was found. With MountSearchedTools
-// explicitly false, c.Tools stays identical to baseTools and searched deferred
-// tools remain callable through the tool_call proxy only.
+// tool_search returns its schema. By default (MountSearchedTools omitted or
+// false), c.Tools stays identical to baseTools across searches, which keeps the
+// prompt-cache prefix stable; tool_search returns full schemas and searched
+// deferred tools remain callable through the tool_call proxy only. With
+// MountSearchedTools explicitly true (opt-in), searched tools are merged
+// append-only into wire c.Tools so subsequent requests can call them directly;
+// c.Tools order is always baseTools order followed by newly loaded tools in
+// DeferredTools order, which keeps repeated renders byte-identical once no new
+// tool was found.
 
 func (c *Config) mountSearchedToolsEnabled() bool {
-	return c == nil || c.MountSearchedTools == nil || *c.MountSearchedTools
+	return c != nil && c.MountSearchedTools != nil && *c.MountSearchedTools
 }
 
 // rebuildToolsLocked is the single runtime writer of c.Tools. Callers must hold
@@ -77,10 +79,10 @@ func (c *Config) deferredToolsSnapshot() []llm.ToolDef {
 	return slices.Clone(c.DeferredTools)
 }
 
-// subtaskOfferedTools returns the complete tool universe a child subtask may
-// pick from: the explicit base tool list plus the full deferred registry. It
-// intentionally ignores what the parent happened to mount via tool_search so
-// child capabilities do not depend on the parent's search history.
+// subtaskOfferedTools returns the base tool list a child subtask may pick from.
+// It intentionally ignores the deferred registry and whatever the parent
+// happened to mount via tool_search: children get the same eager/base tools as
+// on main, and child capabilities do not depend on the parent's search history.
 func (c *Config) subtaskOfferedTools() []llm.ToolDef {
 	if c == nil {
 		return nil
@@ -93,16 +95,9 @@ func (c *Config) subtaskOfferedTools() []llm.ToolDef {
 		// treat their initial wire list as the base universe.
 		base = c.Tools
 	}
-	out := make([]llm.ToolDef, 0, len(base)+len(c.DeferredTools))
+	out := make([]llm.ToolDef, 0, len(base))
 	seen := make(map[string]bool, cap(out))
 	for _, d := range base {
-		if d.Function.Name == "" || seen[d.Function.Name] {
-			continue
-		}
-		seen[d.Function.Name] = true
-		out = append(out, d)
-	}
-	for _, d := range c.DeferredTools {
 		if d.Function.Name == "" || seen[d.Function.Name] {
 			continue
 		}
@@ -153,16 +148,13 @@ func (c *Config) captureRequestTools() ([]llm.ToolDef, requestToolSnapshot) {
 // request-start snapshot. Direct calls must appear in the wire tools sent with
 // that request. tool_call proxy calls may target any tool in those wire tools or
 // any deferred tool already searched when the request started, which keeps
-// searched tools reachable when mountSearchedTools is false.
+// searched tools reachable when mountSearchedTools is false. Without a
+// request-start snapshot it fails closed so a future caller cannot bypass the
+// same-response gate.
 func (t *taskRun) toolCallAllowedInRequest(toolName, args string) bool {
 	snap := t.requestTools
 	if snap == nil {
-		if toolName == tools.ToolCallTool {
-			if target, _, err := unwrapToolCallProxy(args); err == nil {
-				return t.isEagerTool(target) || t.c.isSearchedDeferred(target)
-			}
-		}
-		return t.isEagerTool(toolName) || t.c.isSearchedDeferred(toolName)
+		return false
 	}
 	if !snap.defs[toolName] {
 		return false
@@ -181,7 +173,7 @@ func (t *taskRun) toolCallAllowedInRequest(toolName, args string) bool {
 func (t *taskRun) proxyTargetAllowedInRequest(target string) bool {
 	snap := t.requestTools
 	if snap == nil {
-		return t.isEagerTool(target) || t.c.isSearchedDeferred(target)
+		return false
 	}
 	return snap.defs[target] || snap.searched[target]
 }
@@ -454,6 +446,22 @@ func withCompactSearchedTools(c *Config, msgs []llm.Message) []llm.Message {
 	return slices.Insert(out, idx, stMeta)
 }
 
+// unmountedSearchedToolSchema returns the deferred JSON schema for a searched
+// tool that is intentionally not on the wire tool list (mountSearchedTools
+// disabled). Direct-call denials and invalid-args messages re-emit it so the
+// model is not left guessing tool_call arguments after compaction/resume.
+func (t *taskRun) unmountedSearchedToolSchema(name string) string {
+	if t.c == nil || t.c.mountSearchedToolsEnabled() || !t.c.isSearchedDeferred(name) {
+		return ""
+	}
+	t.ensureToolIndex()
+	schema, ok := t.deferredSchemas[name]
+	if !ok || len(schema) == 0 {
+		return ""
+	}
+	return string(schema)
+}
+
 func (t *taskRun) denyUnloadedTool(tc llm.ToolCall, wireArgs string) {
 	name := tc.Function.Name
 	label := name
@@ -466,9 +474,20 @@ func (t *taskRun) denyUnloadedTool(tc llm.ToolCall, wireArgs string) {
 	_, isDeferred := t.deferredSchemas[label]
 	_, isEager := t.eagerSchemas[label]
 	searchedNow := t.c.isSearchedDeferred(label)
+	if t.requestTools == nil {
+		obs := fmt.Sprintf("Tool %q is not available because this request has no tool snapshot. Do not retry this tool call; retry in a new request.", label)
+		t.denyPolicyTool(tc, name, wireArgs, tools.AuditSourcePolicy,
+			"tool request snapshot missing: "+label,
+			"tool request snapshot missing: "+label, obs,
+			fmt.Errorf("tool %s is not available without a request tool snapshot", label))
+		return
+	}
 	if snap := t.requestTools; snap != nil && !snap.defs[label] && (isEager || searchedNow) {
 		if snap.searched[label] {
 			obs := fmt.Sprintf("Tool %q is not mounted in this request's tools list because mountSearchedTools is disabled. Call it through tool_call with its name and arguments.", label)
+			if schema := t.unmountedSearchedToolSchema(label); schema != "" {
+				obs += " Schema: " + schema
+			}
 			t.denyPolicyTool(tc, name, wireArgs, tools.AuditSourcePolicy,
 				"tool not mounted (mountSearchedTools=false): "+label,
 				"tool not mounted (mountSearchedTools=false): "+label, obs,

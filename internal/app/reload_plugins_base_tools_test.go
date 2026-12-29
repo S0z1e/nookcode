@@ -27,14 +27,16 @@ harness.registerTool("plugin_x_eager", "Plugin X eager tool.", {type: "object"},
 `)
 
 	deferOn := true
+	mountOn := true
 	a := &App{
 		Root:             root,
 		WorkspaceTrusted: true,
 		Config:           &config.File{DeferredTools: &deferOn, EagerTools: []string{"plugin_x_eager", "plugin_y_eager"}},
 		baseSystem:       "BASE SYSTEM",
 		Cfg: &agent.Config{
-			Exec:   &tools.Executor{Root: root},
-			System: "BASE SYSTEM",
+			Exec:               &tools.Executor{Root: root},
+			System:             "BASE SYSTEM",
+			MountSearchedTools: &mountOn,
 		},
 	}
 	a.SetTeamMode(true)

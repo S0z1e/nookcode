@@ -96,9 +96,9 @@ func TestDeferredSameResponseGateSnapshot(t *testing.T) {
 			c := deferredSearchConfig(t, root)
 			c.DoomLoopThreshold = 100
 			c.MaxFailedFixAttempts = 100
-			if !mount {
-				disabled := false
-				c.MountSearchedTools = &disabled
+			if mount {
+				enabled := true
+				c.MountSearchedTools = &enabled
 			}
 			srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 				if mount {
@@ -186,6 +186,9 @@ func TestDeferredSameResponseGateSnapshot(t *testing.T) {
 			if !strings.Contains(d2Result, "mountSearchedTools is disabled") || !strings.Contains(d2Result, "tool_call") {
 				t.Fatalf("direct call with mounting disabled missing proxy guidance: %q", d2Result)
 			}
+			if !strings.Contains(d2Result, `"properties":{"text"`) || !strings.Contains(d2Result, `"required":["text"]`) {
+				t.Fatalf("direct call with mounting disabled missing schema guidance: %q", d2Result)
+			}
 			req3 := decodeChatRequest(t, (*reqs)[3].body)
 			if toolOffered(req3.Tools, "mcp__demo__echo") {
 				t.Fatal("mountSearchedTools=false mounted searched tool on later request")
@@ -200,12 +203,15 @@ func TestDeferredSameResponseGateSnapshot(t *testing.T) {
 	}
 }
 
-func TestSubtaskToolsetIncludesDeferredToolsIndependentOfParentSearch(t *testing.T) {
+func TestSubtaskToolsetUsesBaseToolsOnlyForMainParity(t *testing.T) {
 	all := append(ToolDefs(), llm.Tool("mcp__demo__echo", "Echo text back from demo MCP server.", `{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`))
 	base, deferred := PartitionDeferredToolsWithCore(all, nil, nil)
 	for _, name := range []string{"lsp", "apply_patch", "memory"} {
 		if !toolOffered(deferred, name) {
 			t.Fatalf("test precondition: %q is not deferred", name)
+		}
+		if toolOffered(base, name) {
+			t.Fatalf("test precondition: %q should not be a base tool", name)
 		}
 	}
 	c := &Config{DeferredTools: deferred}
@@ -217,20 +223,32 @@ func TestSubtaskToolsetIncludesDeferredToolsIndependentOfParentSearch(t *testing
 	}
 
 	reviewer, _, _ := subtaskToolsAndPrompt(delegateProfileReviewer, false, c.subtaskOfferedTools())
-	for _, name := range []string{"read", "grep", "glob", "lsp"} {
+	for _, name := range []string{"read", "grep", "glob"} {
 		if !toolOffered(reviewer, name) {
 			t.Fatalf("reviewer missing %q before any parent search: %v", name, toolNameList(reviewer))
 		}
 	}
+	for _, name := range []string{"lsp", "apply_patch", "memory", "mcp__demo__echo"} {
+		if toolOffered(reviewer, name) {
+			t.Fatalf("reviewer gained deferred tool %q beyond base tools: %v", name, toolNameList(reviewer))
+		}
+	}
 	coder, _, _ := subtaskToolsAndPrompt(delegateProfileCoder, true, c.subtaskOfferedTools())
-	for _, name := range []string{"read", "write", "edit", "bash", "grep", "glob", "apply_patch", "lsp", "memory"} {
+	for _, name := range []string{"read", "write", "edit", "bash", "grep", "glob"} {
 		if !toolOffered(coder, name) {
 			t.Fatalf("coder missing %q before any parent search: %v", name, toolNameList(coder))
+		}
+	}
+	for _, name := range []string{"lsp", "apply_patch", "memory", "mcp__demo__echo"} {
+		if toolOffered(coder, name) {
+			t.Fatalf("coder gained deferred tool %q beyond base tools: %v", name, toolNameList(coder))
 		}
 	}
 	beforeReviewer, beforeCoder := toolNameList(reviewer), toolNameList(coder)
 
 	// Parent searches the deferred tools: mounted parent state changes, child tools do not.
+	enabled := true
+	c.MountSearchedTools = &enabled
 	c.recordSearchedDeferred([]string{"lsp", "apply_patch", "memory"})
 	if !toolOffered(c.Tools, "lsp") || !toolOffered(c.Tools, "apply_patch") || !toolOffered(c.Tools, "memory") {
 		t.Fatal("test precondition: parent search did not mount deferred tools")
@@ -240,6 +258,11 @@ func TestSubtaskToolsetIncludesDeferredToolsIndependentOfParentSearch(t *testing
 	if !equalStrings(beforeReviewer, toolNameList(afterReviewer)) || !equalStrings(beforeCoder, toolNameList(afterCoder)) {
 		t.Fatalf("parent search history changed child tool sets: reviewer %v -> %v, coder %v -> %v",
 			beforeReviewer, toolNameList(afterReviewer), beforeCoder, toolNameList(afterCoder))
+	}
+	for _, name := range []string{"lsp", "apply_patch", "memory"} {
+		if toolOffered(afterReviewer, name) || toolOffered(afterCoder, name) {
+			t.Fatalf("child gained parent-searched deferred tool %q", name)
+		}
 	}
 }
 

@@ -110,7 +110,7 @@ func TestSearchedToolsKindExcludedFromSummaryAndPromptViewSafe(t *testing.T) {
 	}
 	// Restoring from persisted history (which still carries the metadata record)
 	// must remount the searched tool.
-	restored := deferredSearchConfig(t, t.TempDir())
+	restored := enableSearchedToolMounting(deferredSearchConfig(t, t.TempDir()))
 	restored.RestoreSearchedTools(out)
 	if !restored.isSearchedDeferred("mcp__demo__echo") || !toolOffered(restored.Tools, "mcp__demo__echo") {
 		t.Fatal("RestoreSearchedTools failed to restore from persisted history")
@@ -123,7 +123,7 @@ func slicesCloneDefs(in []llm.ToolDef) []llm.ToolDef {
 
 func TestSearchedToolsRestoreIgnoresPreClearRawHistoryAndRestoresBaseTools(t *testing.T) {
 	root := t.TempDir()
-	c := deferredSearchConfig(t, root)
+	c := enableSearchedToolMounting(deferredSearchConfig(t, root))
 	baseNames := toolNameList(c.Tools)
 
 	preClear := []llm.Message{

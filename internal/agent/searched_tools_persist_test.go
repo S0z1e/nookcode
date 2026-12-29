@@ -12,7 +12,7 @@ import (
 
 func TestSearchedToolsSurviveCompactionResumeAndMultiCompact(t *testing.T) {
 	root := t.TempDir()
-	c := deferredSearchConfig(t, root)
+	c := enableSearchedToolMounting(deferredSearchConfig(t, root))
 	c.ContextLimit = 64000
 	c.CompactHistory = func(context.Context, []llm.Message) (string, llm.Usage, error) {
 		return "summary body", llm.Usage{}, nil
@@ -40,7 +40,7 @@ func TestSearchedToolsSurviveCompactionResumeAndMultiCompact(t *testing.T) {
 	}
 
 	// Simulate a brand-new process resuming the compacted session.
-	fresh1 := deferredSearchConfig(t, root)
+	fresh1 := enableSearchedToolMounting(deferredSearchConfig(t, root))
 	fresh1.RestoreSearchedTools(out1)
 	if !fresh1.isSearchedDeferred("mcp__demo__echo") || !toolOffered(fresh1.Tools, "mcp__demo__echo") {
 		t.Fatalf("after compact resume: isSearched=%v tools=%v", fresh1.isSearchedDeferred("mcp__demo__echo"), toolNamesOf(fresh1.Tools))
@@ -74,7 +74,7 @@ func TestSearchedToolsSurviveCompactionResumeAndMultiCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Compact failed: %v", err)
 	}
-	fresh2 := deferredSearchConfig(t, root)
+	fresh2 := enableSearchedToolMounting(deferredSearchConfig(t, root))
 	fresh2.RestoreSearchedTools(out2)
 	if !fresh2.isSearchedDeferred("mcp__demo__echo") || !toolOffered(fresh2.Tools, "mcp__demo__echo") {
 		t.Fatal("second consecutive compaction lost searched tool on resume")

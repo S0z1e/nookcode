@@ -81,6 +81,9 @@ func (t *taskRun) abortIfCancelled(skipped []llm.ToolCall, startedInv ...string)
 }
 
 func (t *taskRun) recordInvalidArgs(tc llm.ToolCall, keyArgs string, kind failureguard.Kind, err error) {
+	if schema := t.unmountedSearchedToolSchema(tc.Function.Name); schema != "" {
+		err = fmt.Errorf("%w (schema for %s: %s)", err, tc.Function.Name, schema)
+	}
 	t.msgs = t.c.invalidArgs(t.msgs, tc, err)
 	t.c.progressFailure(CanonicalToolKey(tc.Function.Name, keyArgs), kind)
 	recordLastError(&t.c.progress.lastErrors, err.Error())

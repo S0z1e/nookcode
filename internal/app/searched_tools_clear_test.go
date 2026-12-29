@@ -10,6 +10,8 @@ import (
 func TestClearAndNewSessionDropMountedSearchedTools(t *testing.T) {
 	a, r, _ := setupWithPlan(t)
 	defer a.Store.Close()
+	mountOn := true
+	a.Cfg.MountSearchedTools = &mountOn
 
 	mcpDef := llm.Tool("mcp__clearchk__ping", "Ping check", `{"type":"object","properties":{"msg":{"type":"string"}}}`)
 	a.Cfg.DeferredTools = append(a.Cfg.DeferredTools, mcpDef)

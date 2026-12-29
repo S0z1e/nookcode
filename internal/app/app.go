@@ -70,7 +70,7 @@ type App struct {
 	teamMode atomic.Bool
 	// allTools is the full base tool list passed to Cfg.SetBaseTools so it stays
 	// stable across mode switches; Cfg.Tools is that base plus searched deferred
-	// tools when mountSearchedTools is enabled (the default), or base only when false.
+	// tools when mountSearchedTools is opted in, or base only by default.
 	allTools []llm.ToolDef
 	// baseSystem is the startup system prompt before the deferred-tool directory is appended.
 	baseSystem string
@@ -279,7 +279,8 @@ func (a *App) SetTeamMode(enabled bool) {
 }
 
 // SetToolMode switches the loop's tool policy between turns without changing the
-// base tool list; searched deferred tools stay mounted when mountSearchedTools is enabled.
+// base tool list; searched deferred tools stay mounted only when mountSearchedTools
+// is opted in.
 func (a *App) SetToolMode(m agent.ToolMode) error {
 	if !m.Valid() {
 		return fmt.Errorf("unknown tool mode %q (want default or plan)", string(m))

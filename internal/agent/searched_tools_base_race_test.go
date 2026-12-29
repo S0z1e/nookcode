@@ -12,7 +12,7 @@ import (
 )
 
 func TestCollectSearchedToolNamesSharedAcrossRestoreAndCompact(t *testing.T) {
-	c := deferredSearchConfig(t, t.TempDir())
+	c := enableSearchedToolMounting(deferredSearchConfig(t, t.TempDir()))
 	c.DeferredTools = append(c.DeferredTools,
 		llm.Tool("mcp__demo__stat", "Stat demo.", `{"type":"object"}`),
 		llm.Tool("mcp__demo__alpha", "Alpha demo.", `{"type":"object"}`),
@@ -62,7 +62,7 @@ func TestCollectSearchedToolNamesSharedAcrossRestoreAndCompact(t *testing.T) {
 
 	// Path 2: RestoreSearchedTools must mount the same names (filtered by current
 	// DeferredTools availability).
-	freshRestore := deferredSearchConfig(t, t.TempDir())
+	freshRestore := enableSearchedToolMounting(deferredSearchConfig(t, t.TempDir()))
 	freshRestore.DeferredTools = slices.Clone(c.DeferredTools)
 	freshRestore.RestoreSearchedTools(history)
 	freshRestore.toolsMu.RLock()
@@ -96,7 +96,7 @@ func TestCollectSearchedToolNamesSharedAcrossRestoreAndCompact(t *testing.T) {
 }
 
 func TestSetBaseToolsUnionsSearchedDeferredAndKeepsTeamTools(t *testing.T) {
-	c := deferredSearchConfig(t, t.TempDir())
+	c := enableSearchedToolMounting(deferredSearchConfig(t, t.TempDir()))
 	c.recordSearchedDeferred([]string{"mcp__demo__echo"})
 	if !toolOffered(c.toolsSnapshot(), "mcp__demo__echo") {
 		t.Fatal("precondition: echo not mounted")
@@ -153,7 +153,7 @@ func TestSetBaseToolsUnionsSearchedDeferredAndKeepsTeamTools(t *testing.T) {
 }
 
 func TestEnsureSearchedToolsMountedBeforeBuildingCurrentRequestDefs(t *testing.T) {
-	c := deferredSearchConfig(t, t.TempDir())
+	c := enableSearchedToolMounting(deferredSearchConfig(t, t.TempDir()))
 	srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		return 200, textSSE("done")
 	})
@@ -192,7 +192,7 @@ func TestEnsureSearchedToolsMountedBeforeBuildingCurrentRequestDefs(t *testing.T
 }
 
 func TestSearchedToolsConcurrentMountAndDefsSnapshot(t *testing.T) {
-	c := deferredSearchConfig(t, t.TempDir())
+	c := enableSearchedToolMounting(deferredSearchConfig(t, t.TempDir()))
 	srv, _ := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		return 200, textSSE("ok")
 	})
