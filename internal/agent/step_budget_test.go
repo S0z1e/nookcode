@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,14 +24,46 @@ func decodeWireMessages(t *testing.T, body string) []llm.Message {
 	return payload.Messages
 }
 
-func stepBudgetTestConfig(srvURL string) *Config {
+// stepBudgetTestConfig isolates each run in its own workspace. Scanning the
+// shared OS temp root can fail on unrelated unreadable entries (e.g. root-owned
+// snap directories on Linux CI), tripping the failure guard before the step cap.
+func stepBudgetTestConfig(t *testing.T, srvURL string) *Config {
+	t.Helper()
+	root := t.TempDir()
+	var content strings.Builder
+	for i := 1; i <= 32; i++ {
+		fmt.Fprintf(&content, "line %d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(root, "work.txt"), []byte(content.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return &Config{
 		Client:   &llm.Client{API: "chat", APIKey: "k", Model: "m", BaseURL: srvURL, MaxTokens: 128},
-		Exec:     &tools.Executor{Root: "/tmp"},
+		Exec:     &tools.Executor{Root: root},
 		Tools:    ToolDefs(),
 		Mode:     "auto",
 		MaxSteps: 10,
 	}
+}
+
+// stepBudgetToolArgs reads a different line on each step so calls succeed with
+// fresh results and never look like repeated identical or failing attempts.
+func stepBudgetToolArgs(i int) string {
+	return fmt.Sprintf(`{"path":"work.txt","offset":%d,"limit":1}`, i%32+1)
+}
+
+func lastStepBudgetToolErrors(t *testing.T, reqs []scriptedRequest) []string {
+	t.Helper()
+	if len(reqs) == 0 {
+		return nil
+	}
+	var errs []string
+	for _, m := range decodeWireMessages(t, reqs[len(reqs)-1].body) {
+		if m.Role == "tool" && strings.HasPrefix(m.Content, "Error:") {
+			errs = append(errs, m.Content)
+		}
+	}
+	return errs
 }
 
 func countWireContent(msgs []llm.Message, needle string) int {
@@ -68,20 +102,23 @@ func TestStepBudgetDefaultsMatchLegacyMaxStepsBehavior(t *testing.T) {
 	t.Run("default wrapup hits maxSteps grace without reminders", func(t *testing.T) {
 		srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 			if i < 3 {
-				return 200, toolCallSSE(fmt.Sprintf("g%d", i), "glob", `{"pattern":"*"}`)
+				return 200, toolCallSSE(fmt.Sprintf("r%d", i), "read", stepBudgetToolArgs(i))
 			}
 			return 200, textSSE("grace wrap-up")
 		})
 		defer srv.Close()
-		c := stepBudgetTestConfig(srv.URL)
+		c := stepBudgetTestConfig(t, srv.URL)
 		c.MaxSteps = 3
 		text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
-		if err == nil || c.LastTerminalReason != TerminalMaxTurns || len(*reqs) != 4 || text != "grace wrap-up" {
-			t.Fatalf("text=%q err=%v reason=%s requests=%d, want 3 tool steps + 1 grace = 4", text, err, c.LastTerminalReason, len(*reqs))
+		if err == nil || !strings.Contains(err.Error(), "step cap reached (3)") || c.LastTerminalReason != TerminalMaxTurns || len(*reqs) != 4 || text != "grace wrap-up" {
+			t.Fatalf("text=%q err=%v reason=%s requests=%d toolErrors=%q, want 3 tool steps + 1 grace = 4", text, err, c.LastTerminalReason, len(*reqs), lastStepBudgetToolErrors(t, *reqs))
 		}
 		msgs := decodeWireMessages(t, (*reqs)[3].body)
 		if countWireContent(msgs, "Step budget reminder:") != 0 || countWireContent(msgs, "one-time grace") != 0 || countWireContent(msgs, "Before ending this turn, check your work") != 0 {
 			t.Fatalf("default settings must not inject budget reminders or self-checks")
+		}
+		if countWireContent(msgs, "You have reached the step limit.") != 1 || countWireContent(msgs, "The task was blocked:") != 0 {
+			t.Fatalf("expected step-limit grace instruction and no blocked-turn grace instruction")
 		}
 		assertWireToolPairing(t, msgs)
 	})
@@ -91,7 +128,7 @@ func TestStepBudgetDefaultsMatchLegacyMaxStepsBehavior(t *testing.T) {
 			return 200, textSSE("done right away")
 		})
 		defer srv.Close()
-		c := stepBudgetTestConfig(srv.URL)
+		c := stepBudgetTestConfig(t, srv.URL)
 		c.MaxSteps = 10
 		c.StepCapOverAction = "wrapup"
 		text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
@@ -104,18 +141,18 @@ func TestStepBudgetDefaultsMatchLegacyMaxStepsBehavior(t *testing.T) {
 func TestStepReminderRemainingInjectionAndBoundaries(t *testing.T) {
 	srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if i%6 < 5 {
-			return 200, toolCallSSE(fmt.Sprintf("g%d_%d", i/6, i), "glob", `{"pattern":"*"}`)
+			return 200, toolCallSSE(fmt.Sprintf("r%d_%d", i/6, i), "read", stepBudgetToolArgs(i))
 		}
 		return 200, textSSE("turn finished")
 	})
 	defer srv.Close()
-	c := stepBudgetTestConfig(srv.URL)
+	c := stepBudgetTestConfig(t, srv.URL)
 	c.MaxSteps = 6
 	c.StepReminderRemaining = 2
 
-	_, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "turn 1"}})
-	if err != nil || len(*reqs) != 6 {
-		t.Fatalf("turn 1: err=%v requests=%d, want 6", err, len(*reqs))
+	text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "turn 1"}})
+	if err != nil || text != "turn finished" || c.LastTerminalReason != TerminalEndTurn || len(*reqs) != 6 {
+		t.Fatalf("turn 1: text=%q err=%v reason=%s requests=%d toolErrors=%q, want 6", text, err, c.LastTerminalReason, len(*reqs), lastStepBudgetToolErrors(t, *reqs))
 	}
 	// Steps 1..4 (requests 0..3) must not have the reminder yet; step 5 (request 4)
 	// enters the final 2 steps and injects it once.
@@ -132,9 +169,9 @@ func TestStepReminderRemainingInjectionAndBoundaries(t *testing.T) {
 	}
 
 	// Next user turn resets the flag.
-	_, _, err = c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "turn 2"}})
-	if err != nil || len(*reqs) != 12 {
-		t.Fatalf("turn 2: err=%v requests=%d, want 12", err, len(*reqs))
+	text, _, err = c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "turn 2"}})
+	if err != nil || text != "turn finished" || c.LastTerminalReason != TerminalEndTurn || len(*reqs) != 12 {
+		t.Fatalf("turn 2: text=%q err=%v reason=%s requests=%d toolErrors=%q, want 12", text, err, c.LastTerminalReason, len(*reqs), lastStepBudgetToolErrors(t, *reqs))
 	}
 	if n := countWireContent(decodeWireMessages(t, (*reqs)[10].body), "Step budget reminder:"); n != 1 {
 		t.Fatalf("turn 2 step 5 reminders = %d, want 1 after reset", n)
@@ -157,17 +194,17 @@ func TestStepReminderRemainingInjectionAndBoundaries(t *testing.T) {
 	// Uncapped end-to-end: no reminder even in the tail.
 	srv2, reqs2 := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if i < 8 {
-			return 200, toolCallSSE(fmt.Sprintf("u%d", i), "glob", `{"pattern":"*"}`)
+			return 200, toolCallSSE(fmt.Sprintf("u%d", i), "read", stepBudgetToolArgs(i))
 		}
 		return 200, textSSE("uncapped done")
 	})
 	defer srv2.Close()
-	u := stepBudgetTestConfig(srv2.URL)
+	u := stepBudgetTestConfig(t, srv2.URL)
 	u.MaxSteps = -1 // unlimited in agent.Config (config file maxSteps=0 resolves to -1)
 	u.StepReminderRemaining = 3
-	text, _, err := u.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
+	text, _, err = u.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
 	if err != nil || text != "uncapped done" || len(*reqs2) != 9 {
-		t.Fatalf("uncapped run: text=%q err=%v requests=%d, want 8 tool + 1 = 9", text, err, len(*reqs2))
+		t.Fatalf("uncapped run: text=%q err=%v requests=%d toolErrors=%q, want 8 tool + 1 = 9", text, err, len(*reqs2), lastStepBudgetToolErrors(t, *reqs2))
 	}
 	if n := countWireContent(decodeWireMessages(t, (*reqs2)[8].body), "Step budget reminder:"); n != 0 {
 		t.Fatalf("uncapped run injected %d reminders, want 0", n)
@@ -177,24 +214,27 @@ func TestStepReminderRemainingInjectionAndBoundaries(t *testing.T) {
 func TestStepCapOverActionExtendExtendsOnceThenGrace(t *testing.T) {
 	srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if i < 5 {
-			return 200, toolCallSSE(fmt.Sprintf("g%d", i), "glob", `{"pattern":"*"}`)
+			return 200, toolCallSSE(fmt.Sprintf("r%d", i), "read", stepBudgetToolArgs(i))
 		}
 		return 200, textSSE("grace at extended hard cap")
 	})
 	defer srv.Close()
 
-	c := stepBudgetTestConfig(srv.URL)
+	c := stepBudgetTestConfig(t, srv.URL)
 	c.MaxSteps = 3
 	c.StepCapOverAction = "extend"
 	c.StepCapExtendSteps = 2 // hard cap = 5
 
 	text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
-	if err == nil || c.LastTerminalReason != TerminalMaxTurns || text != "grace at extended hard cap" || len(*reqs) != 6 {
-		t.Fatalf("extend: text=%q err=%v reason=%s requests=%d, want 5 tool steps + 1 grace = 6", text, err, c.LastTerminalReason, len(*reqs))
+	if err == nil || !strings.Contains(err.Error(), "step cap reached (5)") || c.LastTerminalReason != TerminalMaxTurns || text != "grace at extended hard cap" || len(*reqs) != 6 {
+		t.Fatalf("extend: text=%q err=%v reason=%s requests=%d toolErrors=%q, want 5 tool steps + 1 grace = 6", text, err, c.LastTerminalReason, len(*reqs), lastStepBudgetToolErrors(t, *reqs))
 	}
 	last := decodeWireMessages(t, (*reqs)[5].body)
 	if n := countWireContent(last, "You have a one-time grace of"); n != 1 {
 		t.Fatalf("extend grace notices = %d, want exactly 1", n)
+	}
+	if countWireContent(last, "The task was blocked:") != 0 {
+		t.Fatal("extend grace must not carry a blocked-turn instruction")
 	}
 	assertWireToolPairing(t, last)
 
@@ -214,18 +254,18 @@ func TestStepCapOverActionExtendExtendsOnceThenGrace(t *testing.T) {
 	// extend is ignored when maxSteps is unlimited.
 	srv3, reqs3 := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
 		if i < 14 {
-			return 200, toolCallSSE(fmt.Sprintf("u%d", i), "glob", `{"pattern":"*"}`)
+			return 200, toolCallSSE(fmt.Sprintf("u%d", i), "read", stepBudgetToolArgs(i))
 		}
 		return 200, textSSE("uncapped finished normally")
 	})
 	defer srv3.Close()
-	u := stepBudgetTestConfig(srv3.URL)
+	u := stepBudgetTestConfig(t, srv3.URL)
 	u.MaxSteps = -1
 	u.StepCapOverAction = "extend"
 	u.StepCapExtendSteps = 5
 	text, _, err = u.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
 	if err != nil || text != "uncapped finished normally" || len(*reqs3) != 15 {
-		t.Fatalf("uncapped extend run: text=%q err=%v requests=%d, want 15", text, err, len(*reqs3))
+		t.Fatalf("uncapped extend run: text=%q err=%v requests=%d toolErrors=%q, want 15", text, err, len(*reqs3), lastStepBudgetToolErrors(t, *reqs3))
 	}
 	if n := countWireContent(decodeWireMessages(t, (*reqs3)[14].body), "You have a one-time grace of"); n != 0 {
 		t.Fatalf("uncapped extend injected %d grace notices, want 0", n)
@@ -245,7 +285,7 @@ func TestEarlyFinishActionVerifyFiniteUnlimitedAndReset(t *testing.T) {
 				return 200, textSSE(fmt.Sprintf("attempt finish %d", i+1))
 			})
 			defer srv.Close()
-			c := stepBudgetTestConfig(srv.URL)
+			c := stepBudgetTestConfig(t, srv.URL)
 			c.MaxSteps = tc.maxSteps
 			c.EarlyFinishAction = "verify"
 
@@ -272,7 +312,7 @@ func TestEarlyFinishActionVerifyFiniteUnlimitedAndReset(t *testing.T) {
 		return 200, textSSE("allowed finish")
 	})
 	defer srv.Close()
-	c := stepBudgetTestConfig(srv.URL)
+	c := stepBudgetTestConfig(t, srv.URL)
 	c.EarlyFinishAction = "allow"
 	text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
 	if err != nil || text != "allowed finish" || len(*reqs) != 1 {
