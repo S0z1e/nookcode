@@ -177,7 +177,6 @@ func configureExecutor(a *App, p Params, cfg *config.File, identity workspace.Id
 	executor := &tools.Executor{
 		Root: absRoot, UntrustedWorkspace: !trusted,
 		ImageInput: slices.Contains(mdl.Input, "image"),
-		VideoInput: slices.Contains(mdl.Input, "video"),
 		Plugins:    pluginReg, Hooks: hookRunner, Memory: memStore,
 		WebSearchConfig: cfg.WebSearch, Undo: undoStack,
 		BashEnv: cfg.BashEnv, OutputDir: store.OutputDir(), OutputID: store.OutputID(),
@@ -388,6 +387,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	executor.VideoInput = modelVideoInput(rp.model, rp.apiMode)
 
 	var mcpTools []llm.ToolDef
 	if mcpMgr != nil {

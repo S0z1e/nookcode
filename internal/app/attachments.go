@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"nook/internal/config"
 	"nook/internal/llm"
 	"nook/internal/session"
 	"nook/internal/tools"
@@ -44,6 +45,9 @@ func (a *App) AttachVideo(path string) (llm.Video, error) {
 	if len(a.PendingVideos) >= tools.MaxVideosPerMessage {
 		return llm.Video{}, fmt.Errorf("at most %d videos per message", tools.MaxVideosPerMessage)
 	}
+	if slices.Contains(a.Model.Input, "video") && a.Cfg.Client != nil && a.Cfg.Client.Mode() != "chat" {
+		return llm.Video{}, fmt.Errorf("video input requires api \"chat\"; the active api is %q (set by -api or OPENAI_API_MODE?)", a.Cfg.Client.Mode())
+	}
 	vid, err := a.Cfg.Exec.LoadVideo(path)
 	if err != nil {
 		return llm.Video{}, err
@@ -54,6 +58,14 @@ func (a *App) AttachVideo(path string) (llm.Video, error) {
 	}
 	a.PendingVideos = pending
 	return vid, nil
+}
+
+// modelVideoInput reports whether video parts can reach the model: it must
+// declare "video" input and run over api "chat", the only wire shape that
+// serializes video_url. -api and OPENAI_API_MODE override the config API at
+// runtime, so config validation alone cannot guarantee this.
+func modelVideoInput(mdl config.Model, apiMode string) bool {
+	return slices.Contains(mdl.Input, "video") && apiMode == "chat"
 }
 
 // AttachFile queues a snapshot of a text file for the next task.

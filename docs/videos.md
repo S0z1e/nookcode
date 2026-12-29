@@ -6,7 +6,9 @@ Only `api: "chat"` (OpenAI Chat Completions) serializes video content; the
 other API shapes refuse newly attached videos with a clear error before any
 network request rather than dropping them or treating them as text. Config
 validation rejects `"video"` input on a model whose effective `api` is not
-`"chat"` at load time.
+`"chat"` at load time. If `-api` or `OPENAI_API_MODE` switches the running
+client to another API, `-video`, `/video` and `attach_video` refuse the
+attachment.
 
 Three ways in:
 - `-video <path>` (repeatable) attaches videos to the first turn,

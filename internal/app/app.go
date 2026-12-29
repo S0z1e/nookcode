@@ -201,7 +201,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	if !imageInput && len(a.PendingImages) > 0 {
 		return "", "", "", fmt.Errorf("cannot switch to text-only model %q while %d image(s) are pending", mdl.ID, len(a.PendingImages))
 	}
-	videoInput := slices.Contains(mdl.Input, "video")
+	videoInput := modelVideoInput(mdl, apiMode)
 	if !videoInput && len(a.PendingVideos) > 0 {
 		return "", "", "", fmt.Errorf("cannot switch to model %q without video input while %d video(s) are pending", mdl.ID, len(a.PendingVideos))
 	}
