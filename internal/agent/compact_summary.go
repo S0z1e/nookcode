@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -135,10 +136,10 @@ func (c *Config) replacementContentByteBudget(system []llm.Message, defs []llm.T
 	if prepare != nil && prepare.closing != nil {
 		base = append(base, *prepare.closing)
 	}
-	baseBytes, _ := estimatePromptStats(c.promptView(base), defs)
+	baseTokens := estimatePromptTokens(c.promptView(base), defs)
 	// 4 KiB reserve covers per-message framing of replacement entries,
 	// checkpointNotice, "Previous conversation summary:" prefix and rounding.
-	avail := budget*3 - baseBytes - 4096
+	avail := (budget-baseTokens)*3 - 4096
 	if avail < 0 {
 		return 0
 	}
@@ -526,114 +527,37 @@ func buildCompactPromptWithStats(history []llm.Message, extras []string, maxByte
 
 }
 
-func summaryEntry(m llm.Message, limit int, preserveText bool) (string, error) {
+func truncateForSummary(s string, limit int) string {
+	const marker = "\n[truncated in summary prompt]\n"
+	if len(s) <= limit {
+		return s
+	}
+	if limit <= len(marker) {
+		return textutil.Prefix(s, max(0, limit))
+	}
+	body := limit - len(marker)
+	return textutil.Prefix(s, body/2) + marker + textutil.Suffix(s, body-body/2)
+}
 
-	var b strings.Builder
-
-	switch m.Role {
-
-	case "user", "assistant", "tool":
-
-		if m.Content != "" {
-
-			bodyLimit := limit / 2
-
-			if m.Role == "tool" {
-
-				if bodyLimit >= 1200 {
-
-					b.WriteString("[tool] ")
-
-					b.WriteString(truncateToolSummaryOutput(m.Content, 1200))
-
-					b.WriteByte('\n')
-
-				} else {
-
-					bodyLimit = min(1200, bodyLimit)
-
-					fmt.Fprintf(&b, "[tool] %s\n", truncateForSummary(m.Content, bodyLimit))
-
-				}
-
-				bodyLimit = 0
-
-			} else if preserveText {
-
-				if len(m.Content)+len(m.Role)+4 > limit {
-
-					return "", fmt.Errorf("source text exceeds summary input budget without structured facts")
-
-				}
-
-				bodyLimit = len(m.Content)
-
-			}
-
-			if bodyLimit > 0 {
-
-				fmt.Fprintf(&b, "[%s] %s\n", m.Role, truncateForSummary(m.Content, bodyLimit))
-
-			}
-
+// shouldFallbackFromFork reports whether a forked summary failure is specific
+// to the live prefix shape/size (so the toolless flattened summary may succeed)
+// rather than an auth, rate-limit, server, or transport error that already
+// exhausted retries.
+func shouldFallbackFromFork(err error) bool {
+	if err == nil {
+		return true
+	}
+	if llm.IsContextLengthExceeded(err) {
+		return true
+	}
+	var apiErr *llm.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.StatusCode {
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+			return true
+		default:
+			return false
 		}
-
-	default:
-
-		return "", nil
-
 	}
-
-	for _, call := range m.ToolCalls {
-
-		if b.Len()+128 > limit {
-
-			b.WriteString("[additional tool calls omitted]\n")
-
-			break
-
-		}
-
-		fmt.Fprintf(&b, "[assistant tool call] %s %s\n", truncateForSummary(call.Function.Name, 128), truncateForSummary(call.Function.Arguments, min(500, limit-b.Len()-64)))
-
-	}
-
-	for _, img := range m.Images {
-
-		if b.Len()+128 > limit {
-
-			b.WriteString("[additional image references omitted]\n")
-
-			break
-
-		}
-
-		fmt.Fprintf(&b, "[image reference] %s sha256=%s media=%s\n", truncateForSummary(img.Path, 256), truncateForSummary(img.Digest, 64), truncateForSummary(img.MediaType, 64))
-
-	}
-
-	for _, file := range m.Files {
-
-		remaining := limit - b.Len()
-
-		if remaining < 128 {
-
-			break
-
-		}
-
-		b.WriteString(truncateForSummary(file.PromptText(), min(2048, remaining-1)))
-
-		b.WriteByte('\n')
-
-	}
-
-	if preserveText && m.Role != "tool" && b.Len() > limit {
-
-		return "", fmt.Errorf("summary source message exceeds input budget")
-
-	}
-
-	return truncateForSummary(b.String(), limit), nil
-
+	return false
 }

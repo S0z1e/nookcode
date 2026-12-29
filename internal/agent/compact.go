@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"nook/internal/checkpoint"
 	"nook/internal/llm"
 	"nook/internal/session"
-	"nook/internal/textutil"
 	"nook/internal/tools"
 )
 
@@ -64,16 +62,61 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 	return prompt, err
 }
 
-func truncateForSummary(s string, limit int) string {
-	const marker = "\n[truncated in summary prompt]\n"
-	if len(s) <= limit {
-		return s
+func summaryEntry(m llm.Message, limit int, preserveText bool) (string, error) {
+	var b strings.Builder
+	switch m.Role {
+	case "user", "assistant", "tool":
+		if m.Content != "" {
+			bodyLimit := limit / 2
+			if m.Role == "tool" {
+				if bodyLimit >= 1200 {
+					b.WriteString("[tool] ")
+					b.WriteString(truncateToolSummaryOutput(m.Content, 1200))
+					b.WriteByte('\n')
+				} else {
+					bodyLimit = min(1200, bodyLimit)
+					fmt.Fprintf(&b, "[tool] %s\n", truncateForSummary(m.Content, bodyLimit))
+				}
+				bodyLimit = 0
+			} else if preserveText {
+				if len(m.Content)+len(m.Role)+4 > limit {
+					return "", fmt.Errorf("source text exceeds summary input budget without structured facts")
+				}
+				bodyLimit = len(m.Content)
+			}
+			if bodyLimit > 0 {
+				fmt.Fprintf(&b, "[%s] %s\n", m.Role, truncateForSummary(m.Content, bodyLimit))
+			}
+		}
+	default:
+		return "", nil
 	}
-	if limit <= len(marker) {
-		return textutil.Prefix(s, max(0, limit))
+	for _, call := range m.ToolCalls {
+		if b.Len()+128 > limit {
+			b.WriteString("[additional tool calls omitted]\n")
+			break
+		}
+		fmt.Fprintf(&b, "[assistant tool call] %s %s\n", truncateForSummary(call.Function.Name, 128), truncateForSummary(call.Function.Arguments, min(500, limit-b.Len()-64)))
 	}
-	body := limit - len(marker)
-	return textutil.Prefix(s, body/2) + marker + textutil.Suffix(s, body-body/2)
+	for _, img := range m.Images {
+		if b.Len()+128 > limit {
+			b.WriteString("[additional image references omitted]\n")
+			break
+		}
+		fmt.Fprintf(&b, "[image reference] %s sha256=%s media=%s\n", truncateForSummary(img.Path, 256), truncateForSummary(img.Digest, 64), truncateForSummary(img.MediaType, 64))
+	}
+	for _, file := range m.Files {
+		remaining := limit - b.Len()
+		if remaining < 128 {
+			break
+		}
+		b.WriteString(truncateForSummary(file.PromptText(), min(2048, remaining-1)))
+		b.WriteByte('\n')
+	}
+	if preserveText && m.Role != "tool" && b.Len() > limit {
+		return "", fmt.Errorf("summary source message exceeds input budget")
+	}
+	return truncateForSummary(b.String(), limit), nil
 }
 
 // Compact asks the model to summarise history. It is one extra LLM call
@@ -87,29 +130,6 @@ func Compact(ctx context.Context, client *llm.Client, history []llm.Message, ext
 // through the legacy CompactHistory callback, whose zero usage otherwise means
 // an unmetered attempt rather than a known preflight rejection.
 type summaryInputError struct{ error }
-
-// shouldFallbackFromFork reports whether a forked summary failure is specific
-// to the live prefix shape/size (so the toolless flattened summary may succeed)
-// rather than an auth, rate-limit, server, or transport error that already
-// exhausted retries.
-func shouldFallbackFromFork(err error) bool {
-	if err == nil {
-		return true
-	}
-	if llm.IsContextLengthExceeded(err) {
-		return true
-	}
-	var apiErr *llm.APIError
-	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-			return true
-		default:
-			return false
-		}
-	}
-	return false
-}
 
 // Summarize generates a summary using the same bounded retry policy as a step.
 // When called with a live conversation prefix (either via compactMessagesPrepared's
@@ -361,54 +381,6 @@ func (p *checkpointPreparation) apply(ctx context.Context, c *Config, candidate 
 	return candidate, nil
 }
 
-func (c *Config) compactInLoop(ctx context.Context, msgs []llm.Message, prepare *checkpointPreparation) ([]llm.Message, llm.Usage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, llm.Usage{}, err
-	}
-	started := time.Now()
-	defs := prepare.tools(c)
-	beforeMsgs := countNonSystemMessages(msgs)
-	beforeTokens := c.contextTokens(c.promptView(c.requestMessagesForEstimate(msgs)), defs)
-	if pruned, prunedCount, ok := c.pruneCheckpointWithStats(msgs, defs); ok {
-		stats := CompactStats{
-			Mode:           "prune",
-			BeforeMessages: beforeMsgs,
-			BeforeTokens:   beforeTokens,
-			PrunedOutputs:  prunedCount,
-		}
-		if prepare == nil {
-			return c.commitCheckpointWithStats(pruned, llm.Usage{}, "", defs, stats, started)
-		}
-		prepared, err := prepare.apply(ctx, c, pruned, defs)
-		if err := ctx.Err(); err != nil {
-			return nil, llm.Usage{}, err
-		}
-		if err == nil {
-			return c.commitCheckpointWithStats(prepared, llm.Usage{}, "", defs, stats, started)
-		}
-	}
-	out, usage, err := c.compactMessagesPrepared(ctx, msgs, true, prepare)
-	if err != nil && errors.Is(err, errCompactionBudget) && ctx.Err() == nil && c.persistErr == nil {
-		if fb, fbUsage, fbErr := c.commitMinimalBudgetCheckpoint(ctx, msgs, usage, prepare, started); fbErr == nil {
-			return fb, fbUsage, nil
-		} else if !errors.Is(fbErr, errCompactionBudget) {
-			return nil, usage, fbErr
-		}
-		return nil, usage, err
-	}
-	return out, usage, err
-}
-
-func countNonSystemMessages(msgs []llm.Message) int {
-	n := 0
-	for i := range msgs {
-		if msgs[i].Role != "system" {
-			n++
-		}
-	}
-	return n
-}
-
 func isPrunableCompletedJob(m llm.Message) bool {
 	if m.Role != "user" || m.Kind != "job" || m.ToolError || m.Observation == nil {
 		return false
@@ -428,16 +400,6 @@ func isPrunableCompletedJob(m llm.Message) bool {
 		}
 	}
 	return true
-}
-
-func normalizeCompactPath(exec *tools.Executor, p string) string {
-	clean := filepath.Clean(p)
-	if exec != nil && exec.Root != "" && filepath.IsAbs(clean) {
-		if rel, err := filepath.Rel(exec.Root, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return filepath.ToSlash(clean)
 }
 
 func supersededReadPlaceholder(path, reason string) string {
@@ -844,52 +806,53 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	if mode == "" {
 		mode = "summary"
 	}
-	tryCommitCandidate := func(replacement []llm.Message, keepTurnTail bool) ([]llm.Message, error) {
-		if keepTurnTail && keepTask {
-			// Context hooks may replace the task message entirely. The app's
-			// current snapshot is appended after those hooks, so retain it
-			// independently of whether a task marker remains in the view.
-			for i := len(history) - 1; i >= 0; i-- {
-				if history[i].Kind == "turn_context" {
-					replacement = append(replacement, history[i])
-					for _, msg := range history[i+1:] {
-						if msg.Kind == "steering" {
-							replacement = append(replacement, msg)
-						}
+	replacement := c.buildCompactReplacement(history, beforeTask, task, facts, summary, rulesBlock, roleBlock)
+	if keepTask {
+		// Context hooks may replace the task message entirely. The app's
+		// current snapshot is appended after those hooks, so retain it
+		// independently of whether a task marker remains in the view.
+		for i := len(history) - 1; i >= 0; i-- {
+			if history[i].Kind == "turn_context" {
+				replacement = append(replacement, history[i])
+				for _, msg := range history[i+1:] {
+					if msg.Kind == "steering" {
+						replacement = append(replacement, msg)
 					}
-					break
 				}
+				break
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		// Read immutable image blobs rather than the mutable original paths. The
-		// next request in this turn needs the retained task's bytes too.
-		session.HydrateImages(replacement)
-		candidate := append(append([]llm.Message{}, system...), replacement...)
-		defs := prepareToolsOrConfig(c, prepare)
-		if prepare != nil {
-			prepared, err := prepare.apply(ctx, c, candidate, defs)
-			if cancelled := ctx.Err(); cancelled != nil {
-				return nil, cancelled
-			}
-			if err != nil {
-				return nil, wrapBudgetErr(err)
-			}
-			candidate = prepared
-		}
-		stats := CompactStats{
-			Mode:           mode,
-			BeforeMessages: beforeMsgs,
-			BeforeTokens:   beforeTokens,
-		}
-		out, _, commitErr := c.commitCheckpointWithStats(candidate, usage, archiveName, defs, stats, started)
-		return out, commitErr
 	}
-
-	fullReplacement := c.buildCompactReplacement(history, beforeTask, task, facts, summary, rulesBlock, roleBlock)
-	committed, commitErr := tryCommitCandidate(fullReplacement, true)
+	if err := ctx.Err(); err != nil {
+		return nil, usage, err
+	}
+	// Read immutable image blobs rather than the mutable original paths. The
+	// next request in this turn needs the retained task's bytes too.
+	session.HydrateImages(replacement)
+	candidate := append(system, replacement...)
+	// The summary callback may update the normal request's tools, so
+	// read the definitions only after it has returned.
+	defs := prepareToolsOrConfig(c, prepare)
+	stats := CompactStats{
+		Mode:           mode,
+		BeforeMessages: beforeMsgs,
+		BeforeTokens:   beforeTokens,
+	}
+	var committed []llm.Message
+	var commitErr error
+	if prepare != nil {
+		prepared, err := prepare.apply(ctx, c, candidate, defs)
+		if cancelled := ctx.Err(); cancelled != nil {
+			return nil, usage, cancelled
+		}
+		if err != nil {
+			commitErr = wrapBudgetErr(err)
+		} else {
+			committed, _, commitErr = c.commitCheckpointWithStats(prepared, usage, archiveName, defs, stats, started)
+		}
+	} else {
+		committed, _, commitErr = c.commitCheckpointWithStats(candidate, usage, archiveName, defs, stats, started)
+	}
 	if commitErr == nil {
 		return committed, usage, nil
 	}
@@ -968,7 +931,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		tightRules := collectUserHardRulesBounded(history, rulesCap)
 		tightRole := boundRoleContextBlock(roleBlock, roleCap)
 		tightReplacement := c.buildCompactReplacement(history, checkpoint.State{}, tightTask, tightFactsMsg, tightSummary, tightRules, tightRole)
-		if out, err := tryCommitCandidate(tightReplacement, false); err == nil {
+		if out, err := c.tryCommitCompactReplacement(ctx, system, tightReplacement, prepare, usage, archiveName, mode, beforeMsgs, beforeTokens, started); err == nil {
 			c.emit(Event{Kind: EventNotice, Text: "Compaction preserved context was trimmed to fit the trigger budget; fresh summary and hard rules retained."})
 			return out, usage, nil
 		} else if !errors.Is(err, errCompactionBudget) {
@@ -982,37 +945,6 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 // current system prompt and tools, before adding any conversation history.
 func (c *Config) FreshTurnFits(task, turnContext llm.Message) bool {
 	return c.checkpointContextFits([]llm.Message{task, turnContext}, c.Tools)
-}
-
-func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) bool {
-	return c.checkpointContextFitsBudget(msgs, defs, c.contextBudget())
-}
-
-func (c *Config) checkpointContextFitsBudget(msgs []llm.Message, defs []llm.ToolDef, budget int) bool {
-	if c.ContextLimit <= 0 {
-		return true
-	}
-	request := msgs
-	if !slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
-		request = append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
-	}
-	return estimatePromptTokens(c.promptView(request), defs) < budget
-}
-
-// commitCheckpointNamed validates before writing either the archive or the
-// durable session marker. Transient request instructions were checked separately.
-func (c *Config) commitCheckpointNamed(msgs []llm.Message, usage llm.Usage, archiveName string, defs []llm.ToolDef) ([]llm.Message, llm.Usage, error) {
-	return c.commitCheckpointWithStats(msgs, usage, archiveName, defs, CompactStats{Mode: "summary"}, time.Now())
-}
-
-func (c *Config) requestMessagesForEstimate(msgs []llm.Message) []llm.Message {
-	if slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
-		return msgs
-	}
-	if c.System == "" && c.Verification == nil {
-		return msgs
-	}
-	return append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
 }
 
 func (c *Config) commitCheckpointWithStats(msgs []llm.Message, usage llm.Usage, archiveName string, defs []llm.ToolDef, stats CompactStats, started time.Time) ([]llm.Message, llm.Usage, error) {

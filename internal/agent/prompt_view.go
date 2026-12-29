@@ -142,6 +142,50 @@ func lastCheckpointIndex(msgs []llm.Message) int {
 	return -1
 }
 
+// estimateRepairedPromptStats computes the exact estimatePromptStats of
+// c.promptViewRepaired(repaired) without allocating a copy when repaired has
+// no anchored stopped-job displays.
+func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled bool) (int, int) {
+	totalBytes, images := toolDefsByteLen(defs), 0
+	lastCP := lastCheckpointIndex(repaired)
+	for i := range repaired {
+		m := &repaired[i]
+		if m.Kind == "checkpoint" && i < lastCP {
+			continue
+		}
+		contentLen := len(m.Content)
+		if m.Role == "tool" {
+			contentLen = cappedTextLen(m.Content, toolResultMaxChars)
+		}
+		switch m.Kind {
+		case "checkpoint":
+			contentLen += len(checkpointNotice)
+		case guidanceMessageKind, guidanceChunkKind:
+			if !guidanceEnabled {
+				contentLen = len(unavailableGuidancePlaceholder)
+			}
+		}
+		b, img := messageBaseBytes(m, contentLen)
+		totalBytes += b
+		images += img
+	}
+	return totalBytes, images
+}
+
+func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
+	totalBytes, images := estimatePromptStats(msgs, defs)
+	return (totalBytes+2)/3 + images*2048
+}
+
+func hasAnchoredJob(msgs []llm.Message) bool {
+	for i := range msgs {
+		if m := &msgs[i]; m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
 	out := stoppedResultsView(session.RepairToolBatches(msgs))
 	if c.toolOutputPruningEnabled() {
@@ -216,98 +260,6 @@ type promptViewCache struct {
 	hasAnchored      bool
 	hasSubtaskStart  bool
 	valid            bool
-}
-
-func (p *promptViewCache) invalidate() {
-	p.valid = false
-	p.srcLen = 0
-	p.lastBoundarySrc = 0
-	p.lastBoundaryView = 0
-	p.hasAnchored = false
-	p.hasSubtaskStart = false
-	p.view = nil
-}
-
-func isRepairBoundary(m llm.Message) bool {
-	return m.Role == "assistant" || (m.Role == "user" && session.IsTurnStart(m))
-}
-
-func (p *promptViewCache) rebuild(c *Config, msgs []llm.Message, guidanceEnabled bool) []llm.Message {
-	p.hasAnchored = false
-	p.hasSubtaskStart = false
-	lastSrc := 0
-	for i := range msgs {
-		m := msgs[i]
-		if m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "" {
-			p.hasAnchored = true
-		}
-		if m.Role == "__subtask_start__" {
-			p.hasSubtaskStart = true
-		}
-		if isRepairBoundary(m) {
-			lastSrc = i
-		}
-	}
-	p.view = c.promptView(msgs)
-	lastView := 0
-	for i := len(p.view) - 1; i >= 0; i-- {
-		if isRepairBoundary(p.view[i]) {
-			lastView = i
-			break
-		}
-	}
-	p.srcLen = len(msgs)
-	p.lastBoundarySrc = lastSrc
-	p.lastBoundaryView = lastView
-	p.guidanceEnabled = guidanceEnabled
-	p.valid = true
-	return p.view
-}
-
-func (p *promptViewCache) render(c *Config, msgs []llm.Message) []llm.Message {
-	guidanceEnabled := c.Exec.GuidanceEnabled()
-	if !p.valid || p.guidanceEnabled != guidanceEnabled || len(msgs) < p.srcLen || p.hasAnchored || p.hasSubtaskStart {
-		return p.rebuild(c, msgs, guidanceEnabled)
-	}
-	if len(msgs) == p.srcLen {
-		return p.view
-	}
-	if c.toolOutputPruningEnabled() {
-		// Protection windows and the 8000-char batch threshold depend on the
-		// whole history tail, so re-render from scratch whenever new messages
-		// arrive. pruneDailyToolOutputs is deterministic on original content,
-		// so already-replaced placeholders never get re-wrapped.
-		return p.rebuild(c, msgs, guidanceEnabled)
-	}
-	added := msgs[p.srcLen:]
-	for i := range added {
-		m := &added[i]
-		if (m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "") || m.Role == "__subtask_start__" || m.Kind == "checkpoint" {
-			return p.rebuild(c, msgs, guidanceEnabled)
-		}
-	}
-	fromSrc := p.lastBoundarySrc
-	fromView := p.lastBoundaryView
-	if isRepairBoundary(added[0]) {
-		fromSrc = p.srcLen
-		fromView = len(p.view)
-	}
-	tail := c.promptView(msgs[fromSrc:])
-	p.view = append(p.view[:fromView], tail...)
-	for i := len(msgs) - 1; i >= fromSrc; i-- {
-		if isRepairBoundary(msgs[i]) {
-			p.lastBoundarySrc = i
-			break
-		}
-	}
-	for i := len(tail) - 1; i >= 0; i-- {
-		if isRepairBoundary(tail[i]) {
-			p.lastBoundaryView = fromView + i
-			break
-		}
-	}
-	p.srcLen = len(msgs)
-	return p.view
 }
 
 // sessionSyncState caches the last verified match between in-memory repaired
