@@ -44,7 +44,8 @@ Also read the relevant doc when touching its area:
   on UTF-8 rune boundaries. Preserve hard caps on undo memory, SSE/LSP/MCP
   payloads, `pendingSteers`, and resume reads.
 - **Synchronized state & tool wiring.** `ReloadPlugins` must update
-  `Cfg.Tools` directly, preserve `tools.TeamToolDefs()`, and rebuild the
+  `Cfg.Tools` via `SetBaseTools` (which preserves `tools.TeamToolDefs()` and
+  searched deferred tools through `rebuildToolsLocked`), and rebuild the
   deferred tool directory from `baseSystem`. Snapshot mutable state (plugins,
   `teamMode` as `atomic.Bool`, `Job.ProcessID`) across goroutines so
   `-race` stays clean. Always unwrap deferred `tool_call` proxy arguments

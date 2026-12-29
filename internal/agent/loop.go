@@ -17,7 +17,7 @@ import (
 func ToolDefs() []llm.ToolDef { return tools.Defs() }
 
 func (c *Config) validateArgs(name, args string) error {
-	for _, def := range c.Tools {
+	for _, def := range c.toolsSnapshot() {
 		if def.Function.Name == name {
 			return toolargs.Validate(def.Function.Parameters, args)
 		}
@@ -183,7 +183,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			offeredGuidance = guidanceOffers(apiMsgs)
 		}
 		c.LastPromptTokens = usage.PromptTokens
-		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, c.Tools)
+		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, c.toolsSnapshot())
 		if usage.PromptTokens > 0 && c.compactThrash.verify(usage.PromptTokens, c.contextBudget()) {
 			c.emit(Event{
 				Kind: EventNotice,
@@ -293,7 +293,7 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 	instructionMsg := llm.Message{Role: "user", Kind: "grace", Content: graceClosingInstruction(instruction, c.worker != nil)}
 	graceMsgs := append(msgs[:len(msgs):len(msgs)], instructionMsg)
 	var total llm.Usage
-	if c.ContextLimit > 0 && c.contextTokens(c.promptView(graceMsgs), c.Tools) >= c.contextBudget() {
+	if c.ContextLimit > 0 && c.contextTokens(c.promptView(graceMsgs), c.toolsSnapshot()) >= c.contextBudget() {
 		compacted, u, err := c.compactInLoop(graceCtx, msgs, &checkpointPreparation{guidance: guidanceState, closing: &instructionMsg})
 		c.addObservedUsage(&total, u)
 		c.emit(Event{Kind: EventStepUsage, Usage: u})
@@ -301,18 +301,18 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 			return "", total, err
 		}
 		graceMsgs = append(compacted, instructionMsg)
-		if !c.checkpointContextFits(graceMsgs, c.Tools) {
+		if !c.checkpointContextFits(graceMsgs, c.toolsSnapshot()) {
 			return "", total, errors.New("grace call does not fit the context budget")
 		}
 	}
 	apiMsgs := c.promptView(graceMsgs)
 	// Bound grace calls to a single attempt without mutating c.MaxLLMAttempts.
-	result, err := c.streamVisibleStep(graceCtx, apiMsgs, c.Tools, 1)
+	result, err := c.streamVisibleStep(graceCtx, apiMsgs, c.toolsSnapshot(), 1)
 	final, usage, spent := result.assistant, result.usage, result.spent
 	c.addObservedUsage(&total, spent)
 	if usage.PromptTokens > 0 {
 		c.LastPromptTokens = usage.PromptTokens
-		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, c.Tools)
+		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, c.toolsSnapshot())
 	}
 	c.emit(Event{Kind: EventStepUsage, Usage: spent})
 	if err != nil {

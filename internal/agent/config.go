@@ -59,18 +59,23 @@ type Config struct {
 	// key is looked up again, so a later defaultProvider does not retarget it.
 	// ConfigPath is an explicit config file; empty reloads the trust-filtered
 	// global and project files at delegation time.
-	ProviderName   string
-	ConfigPath     string
-	Exec           *tools.Executor
-	Tools          []llm.ToolDef
-	DeferredTools  []llm.ToolDef
-	System         string
-	modeMu         sync.RWMutex
-	Mode           string   // see internal/approvalmode
-	ToolMode       ToolMode // see toolmode.go (default when empty)
-	ContextLimit   int
-	CompactHistory func(context.Context, []llm.Message) (string, llm.Usage, error)
-	OnCompact      func(history []llm.Message, usage llm.Usage, archive string)
+	ProviderName  string
+	ConfigPath    string
+	Exec          *tools.Executor
+	Tools         []llm.ToolDef
+	DeferredTools []llm.ToolDef
+	// Deferred tool schemas mounted via tool_search (see searched_tools.go).
+	toolsMu          sync.RWMutex
+	baseTools        []llm.ToolDef
+	baseToolsSet     bool
+	searchedDeferred map[string]bool
+	System           string
+	modeMu           sync.RWMutex
+	Mode             string   // see internal/approvalmode
+	ToolMode         ToolMode // see toolmode.go (default when empty)
+	ContextLimit     int
+	CompactHistory   func(context.Context, []llm.Message) (string, llm.Usage, error)
+	OnCompact        func(history []llm.Message, usage llm.Usage, archive string)
 	// MaxSteps bounds model steps per turn: 0 applies DefaultMaxSteps (50),
 	// positive values set that cap, and negative values disable the cap (unlimited).
 	MaxSteps int
@@ -285,6 +290,7 @@ func (c *Config) ResetSessionState() {
 	c.sessionSync = nil
 	c.lastSummaryMode = ""
 	c.compactThrash = compactThrashState{}
+	c.ResetSearchedTools()
 }
 
 // storeAppend is the session write persist uses. Tests replace it to fail one record.

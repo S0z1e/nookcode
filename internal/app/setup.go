@@ -467,6 +467,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 			return nil, fmt.Errorf("-attach %q: %w", path, err)
 		}
 	}
+	a.Cfg.RestoreSearchedTools(a.History)
 	if err := ctx.Err(); err != nil {
 		setupComplete = true
 		return nil, errors.Join(err, a.Close())

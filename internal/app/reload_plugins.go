@@ -59,8 +59,11 @@ func (a *App) ReloadPlugins(ctx context.Context) []error {
 			all = append(all, tools.TeamToolDefs()...)
 		}
 		a.allTools = all
-		a.Cfg.Tools = a.allTools
-		a.Cfg.DeferredTools = deferred
+		// Route through SetDeferredTools/SetBaseTools so rebuildToolsLocked is
+		// the sole writer of Cfg.Tools and searched deferred tools are unioned
+		// over the fresh base list (never resurrecting removed plugin tools).
+		a.Cfg.SetDeferredTools(deferred)
+		a.Cfg.SetBaseTools(a.allTools)
 		if a.baseSystem != "" {
 			a.Cfg.System = a.baseSystem + agent.BuildDeferredDirectory(deferred)
 		}

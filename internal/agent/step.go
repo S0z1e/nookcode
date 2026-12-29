@@ -176,7 +176,9 @@ func (c *Config) streamTurnStep(ctx context.Context, history, initialView []llm.
 				Content: nudge,
 			})
 		}
-		result, err := c.streamVisibleStep(ctx, request, c.Tools, 0)
+		// Mount searched tools before building defs so this request's wire
+		// tools include them; defs comes from a toolsMu-guarded snapshot.
+		result, err := c.streamVisibleStep(ctx, request, c.mountedToolsSnapshot(), 0)
 		c.addObservedUsage(total, result.spent)
 		c.emit(Event{Kind: EventStepUsage, Usage: result.spent})
 		var runaway *llm.RunawayToolInputError

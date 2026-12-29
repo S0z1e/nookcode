@@ -192,19 +192,20 @@ func (t *taskRun) drainIfBlocked(recollect bool) (bool, error) {
 }
 
 func (t *taskRun) ensureToolIndex() {
-	if t.eagerSchemas != nil && t.eagerCount == len(t.c.Tools) && t.deferredCount == len(t.c.DeferredTools) {
+	toolsDefs, deferred := t.c.toolsIndexSnapshot()
+	if t.eagerSchemas != nil && t.eagerCount == len(toolsDefs) && t.deferredCount == len(deferred) {
 		return
 	}
-	t.eagerSchemas = make(map[string]json.RawMessage, len(t.c.Tools))
-	for _, d := range t.c.Tools {
+	t.eagerSchemas = make(map[string]json.RawMessage, len(toolsDefs))
+	for _, d := range toolsDefs {
 		t.eagerSchemas[d.Function.Name] = d.Function.Parameters
 	}
-	t.deferredSchemas = make(map[string]json.RawMessage, len(t.c.DeferredTools))
-	for _, d := range t.c.DeferredTools {
+	t.deferredSchemas = make(map[string]json.RawMessage, len(deferred))
+	for _, d := range deferred {
 		t.deferredSchemas[d.Function.Name] = d.Function.Parameters
 	}
-	t.eagerCount = len(t.c.Tools)
-	t.deferredCount = len(t.c.DeferredTools)
+	t.eagerCount = len(toolsDefs)
+	t.deferredCount = len(deferred)
 }
 
 func (t *taskRun) isEagerTool(name string) bool {
@@ -510,12 +511,8 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	}
 
 	argsJSON := tc.Function.Arguments
-	if !t.isEagerTool(tc.Function.Name) {
-		t.denyPolicyTool(*tc, tc.Function.Name, argsJSON, tools.AuditSourcePolicy,
-			"tool not offered in this turn",
-			"tool not offered: "+tc.Function.Name,
-			fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name),
-			fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
+	if !t.isEagerTool(tc.Function.Name) && !t.c.isSearchedDeferred(tc.Function.Name) {
+		t.denyUnloadedTool(*tc, argsJSON)
 		return toolSkipNext, nil
 	}
 	if isProxy {
@@ -528,12 +525,8 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 			return toolSkipNext, nil
 		}
-		if !t.isDeferredOrEagerTool(targetName) {
-			t.denyPolicyTool(*tc, targetName, targetArgs, tools.AuditSourcePolicy,
-				"deferred tool not offered in this turn",
-				"tool not offered: "+targetName,
-				fmt.Sprintf("Deferred tool %s is not available in this turn. Use tool_search to find available tools.", targetName),
-				fmt.Errorf("deferred tool %s not offered in this turn", targetName))
+		if !t.isEagerTool(targetName) && !t.c.isSearchedDeferred(targetName) {
+			t.denyUnloadedTool(*tc, argsJSON)
 			return toolSkipNext, nil
 		}
 		unwrapped := *tc

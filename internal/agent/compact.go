@@ -66,7 +66,7 @@ func BuildCompactPrompt(history []llm.Message, extras []string) (string, error) 
 }
 
 func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (string, error) {
-	prompt, _, err := buildCompactPromptWithStats(history, extras, maxBytes)
+	prompt, _, err := buildCompactPromptWithStats(withoutSearchedToolsMessages(history), extras, maxBytes)
 	return prompt, err
 }
 
@@ -341,7 +341,7 @@ func (c *Config) forkPrefixForSummary(ctx context.Context, history []llm.Message
 		if g := c.newGuidanceTurn(); g != nil {
 			msgs = g.restoreHistory(msgs)
 		}
-		return compactionForkPrefix{msgs: msgs, defs: c.Tools}, true
+		return compactionForkPrefix{msgs: msgs, defs: c.toolsSnapshot()}, true
 	}
 	return compactionForkPrefix{}, false
 }
@@ -484,7 +484,7 @@ func (c *Config) contextTokens(view []llm.Message, defs []llm.ToolDef) int {
 }
 
 func (c *Config) needsCompact(msgs []llm.Message) bool {
-	return c.contextTokens(c.promptView(msgs), c.Tools) >= c.contextBudget()
+	return c.contextTokens(c.promptView(msgs), c.toolsSnapshot()) >= c.contextBudget()
 }
 
 type checkpointPreparation struct {
@@ -499,7 +499,7 @@ type checkpointPreparation struct {
 }
 
 func (p *checkpointPreparation) tools(c *Config) []llm.ToolDef {
-	return c.Tools
+	return c.mountedToolsSnapshot()
 }
 
 func (p *checkpointPreparation) apply(ctx context.Context, c *Config, candidate []llm.Message, defs []llm.ToolDef) ([]llm.Message, error) {
@@ -903,7 +903,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		}
 	}
 	beforeMsgs := len(history)
-	beforeTokens := c.contextTokens(c.promptView(c.requestMessagesForEstimate(msgs)), c.Tools)
+	beforeTokens := c.contextTokens(c.promptView(c.requestMessagesForEstimate(msgs)), c.toolsSnapshot())
 	sources, err := c.checkpointSources(history)
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("load compaction sources: %w", err)
@@ -938,7 +938,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			summaryHistory = append(summaryHistory, m)
 		}
 	}
-	summaryHistory = append(summaryHistory, facts)
+	summaryHistory = append(withoutSearchedToolsMessages(summaryHistory), facts)
 	summaryCtx := ctx
 	if prepare == nil || !prepare.skipFork {
 		livePrefix := make([]llm.Message, 0, len(history)+max(1, len(system)))
@@ -953,7 +953,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 				livePrefix = g.restoreHistory(livePrefix)
 			}
 		}
-		summaryCtx = withCompactionForkPrefix(ctx, livePrefix, c.Tools)
+		summaryCtx = withCompactionForkPrefix(ctx, livePrefix, c.toolsSnapshot())
 	}
 	var summary string
 	var usage llm.Usage
@@ -1034,7 +1034,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 // FreshTurnFits checks whether a task and its turn context fit with the
 // current system prompt and tools, before adding any conversation history.
 func (c *Config) FreshTurnFits(task, turnContext llm.Message) bool {
-	return c.checkpointContextFits([]llm.Message{task, turnContext}, c.Tools)
+	return c.checkpointContextFits([]llm.Message{task, turnContext}, c.toolsSnapshot())
 }
 
 func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) bool {
@@ -1070,7 +1070,7 @@ func (c *Config) requestMessagesForEstimate(msgs []llm.Message) []llm.Message {
 
 func (c *Config) commitCheckpointWithStats(msgs []llm.Message, usage llm.Usage, archiveName string, defs []llm.ToolDef, stats CompactStats, started time.Time) ([]llm.Message, llm.Usage, error) {
 	var system, replacement []llm.Message
-	for _, m := range msgs {
+	for _, m := range withCompactSearchedTools(c, msgs) {
 		if m.Role == "system" {
 			system = append(system, m)
 		} else {
