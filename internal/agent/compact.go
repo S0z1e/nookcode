@@ -23,15 +23,6 @@ const (
 	CompactThreshold = 0.7
 )
 
-// ShouldCompact reports whether the last call's prompt tokens (the current
-// context size, since history is resent in full each time) hit the trigger.
-func ShouldCompact(lastPromptTokens, contextLimit int) bool {
-	if contextLimit <= 0 {
-		contextLimit = DefaultContextLimit
-	}
-	return lastPromptTokens >= int(float64(contextLimit)*CompactThreshold)
-}
-
 // ClampOutputLimit ensures maxTokens leaves usable input budget within
 // contextLimit. Some model catalogs set maxTokens equal to contextWindow
 // (meaning a shared total limit); reserving the entire window for output
@@ -320,14 +311,6 @@ func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extra
 	return msg.Content, spent, nil
 }
 
-func (c *Config) contextBudget() int {
-	budget := int(float64(c.ContextLimit) * c.effectiveCompactThreshold())
-	if c.Client != nil {
-		budget = min(budget, c.ContextLimit-c.Client.OutputTokenLimit())
-	}
-	return budget
-}
-
 // contextTokens combines measured usage with estimated changes since the last
 // request. It also accounts for removed content when evaluating a checkpoint.
 func (c *Config) contextTokens(view []llm.Message, defs []llm.ToolDef) int {
@@ -365,10 +348,10 @@ func (p *checkpointPreparation) apply(ctx context.Context, c *Config, candidate 
 		}
 		return c.checkpointContextFitsBudget(msgs, defs, limit)
 	}
-	budget := c.contextBudget()
+	budget := c.checkpointContextBudget()
 	fits := func(msgs []llm.Message) bool { return fitsBudget(msgs, budget) }
 	// When guidance previews must be shortened to fit a checkpoint, target
-	// 85% of the trigger budget so the very next tool step does not
+	// 85% of the checkpoint budget so the very next tool step does not
 	// immediately re-trigger compaction thrashing.
 	headroom := int(float64(budget) * 0.85)
 	fitsHeadroom := func(msgs []llm.Message) bool { return fitsBudget(msgs, headroom) }
@@ -414,9 +397,9 @@ func supersededReadPlaceholder(path, reason string) string {
 // pruneCheckpoint is attempted only at the context-budget boundary, never
 // while rendering a normal request. Bound delegate receipts and preserve the
 // latest batch's other tool outputs. Once a prefix rewrite is triggered, prune
-// eligible older tool outputs down to 35% of the trigger budget to buy a longer
-// append-only cache runway; still accept raw pruning (avoiding summary
-// compaction) whenever the result fits within 60% of the trigger budget.
+// eligible older tool outputs down to 35% of the default checkpoint budget to
+// buy a longer append-only cache runway; still accept raw pruning (avoiding
+// summary compaction) whenever the result fits within 60% of that budget.
 func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, bool) {
 	out, _, ok := c.pruneCheckpointWithStats(msgs, defs)
 	return out, ok
@@ -438,7 +421,7 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 			break
 		}
 	}
-	budget := c.contextBudget()
+	budget := c.checkpointContextBudget()
 	reclaimTarget := budget * 7 / 20
 	acceptCeiling := budget * 3 / 5
 	guidanceEnabled := c.Exec.GuidanceEnabled()

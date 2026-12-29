@@ -74,8 +74,12 @@ var errSummaryTruncated = errors.New("summary was truncated by the model output 
 const summaryDesiredMaxTokens = 16384
 
 // summaryOutputBudget returns MaxTokens and reasoning Effort for a summary call
-// given its estimated input tokens. Effort is forced to "low" to curb reasoning
-// burn, and MaxTokens is bounded by remaining context window headroom.
+// given its estimated input tokens. Effort is lowered to "low" only when the
+// client already has a non-empty Effort: forcing it on a plain Chat Completions
+// model breaks providers that reject reasoning_effort, and turns on Anthropic
+// thinking for models that never had it (breaking prompt caching and hitting
+// the >1024 max_tokens thinking minimum). MaxTokens stays bounded by remaining
+// context window headroom.
 func (c *Config) summaryOutputBudget(inTokens int) (maxTokens int, effort string) {
 	maxTokens = summaryDesiredMaxTokens
 	if c.Client != nil && c.Client.MaxTokens > maxTokens {
@@ -89,7 +93,10 @@ func (c *Config) summaryOutputBudget(inTokens int) (maxTokens int, effort string
 			maxTokens = max(128, room)
 		}
 	}
-	return maxTokens, "low"
+	if c.Client != nil && c.Client.Effort != "" {
+		effort = "low"
+	}
+	return maxTokens, effort
 }
 
 // errCompactionBudget marks compaction failures caused by preserved context or
@@ -121,11 +128,12 @@ func (c *Config) effectiveCompactThreshold() float64 {
 }
 
 // replacementContentByteBudget returns how many replacement content bytes fit
-// inside contextBudget() according to estimatePromptTokens (which estimates
-// (totalBytes+2)/3 tokens over promptView plus tool schemas). It accounts for
-// system messages, tool schemas, closing instructions and per-message framing.
+// inside the default 0.7 checkpoint budget according to estimatePromptTokens
+// (which estimates (totalBytes+2)/3 tokens over promptView plus tool schemas).
+// It accounts for system messages, tool schemas, closing instructions and
+// per-message framing.
 func (c *Config) replacementContentByteBudget(system []llm.Message, defs []llm.ToolDef, prepare *checkpointPreparation) int {
-	budget := c.contextBudget()
+	budget := c.checkpointContextBudget()
 	if c.ContextLimit <= 0 || budget <= 0 {
 		return 1 << 20
 	}

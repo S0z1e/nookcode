@@ -158,14 +158,14 @@ func TestUserHardRulesAndRoleContextSurviveMultipleCompactions(t *testing.T) {
 	// Second compaction: original task/rule was folded out of narration, yet verbatim rules carry forward.
 	hist2 := append(append([]llm.Message(nil), out1...),
 		llm.Message{Role: "user", Kind: "task", Content: "继续下一部分"},
-		llm.Message{Role: "user", Kind: "task", Content: "Never push to main without approval"},
+		llm.Message{Role: "user", Kind: "task", Content: "Must never push to main without approval"},
 	)
 	out2, _, err := c.Compact(context.Background(), hist2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b2 := findKind(out2, userHardRulesKind)
-	if !strings.Contains(b2, ruleVerbatim) || !strings.Contains(b2, "Never push to main without approval") {
+	if !strings.Contains(b2, ruleVerbatim) || !strings.Contains(b2, "Must never push to main without approval") {
 		t.Fatalf("hard rules lost or corrupted across second compaction: %q", b2)
 	}
 	if strings.Count(b2, ruleVerbatim) != 1 {
@@ -279,13 +279,18 @@ func TestCompactThrashSuspendsAndRearms(t *testing.T) {
 	}
 }
 
-func TestUserHardRulesBudgetNeverCutsSingleRule(t *testing.T) {
+func TestUserHardRulesBoundsOversizedSingleRule(t *testing.T) {
 	longRule := "必须保留这条完整原话：" + strings.Repeat("abcdefghij", 600) // 6000+ chars, no keywords needed after first
 	hist := []llm.Message{{Role: "user", Kind: "task", Content: longRule}}
 	block := collectUserHardRules(hist)
-	// longRule has 必须 so also in hard rules; block may skip single oversized rule only if > maxHardRuleBytes (48KB).
 	norm := normalizeRuleLine(longRule)
-	if !strings.Contains(block, norm) {
-		t.Fatal("block truncated a single rule entry")
+	if len(block) > maxHardRuleBytes {
+		t.Fatalf("block = %d bytes, want <= %d", len(block), maxHardRuleBytes)
+	}
+	if len(block) >= len(norm) || !strings.Contains(block, "rule entry truncated") {
+		t.Fatalf("oversized single rule was not bounded: len=%d", len(block))
+	}
+	if !strings.Contains(block, "必须保留这条完整原话") || !strings.Contains(block, strings.Repeat("abcdefghij", 5)) {
+		t.Fatal("bounded excerpt lost the rule's beginning or tail")
 	}
 }

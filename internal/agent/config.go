@@ -108,6 +108,10 @@ type Config struct {
 	// ToolOutputPruning: nil enables conservative daily prompt-view pruning of
 	// old tool outputs; false disables it (checkpoint pruning still applies).
 	ToolOutputPruning *bool
+	// dailyPruneCleared records tool results already replaced by an applied
+	// pruning batch so the next batch only counts newly reclaimable chars.
+	dailyPruneMu      sync.Mutex
+	dailyPruneCleared map[string]bool
 	// CompactGapPass: nil enables the post-summary LLM gap check; false skips it
 	// (code-attached preservation blocks remain in place either way).
 	CompactGapPass *bool

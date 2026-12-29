@@ -8,7 +8,7 @@ import (
 )
 
 func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) bool {
-	return c.checkpointContextFitsBudget(msgs, defs, c.contextBudget())
+	return c.checkpointContextFitsBudget(msgs, defs, c.checkpointContextBudget())
 }
 
 func (c *Config) checkpointContextFitsBudget(msgs []llm.Message, defs []llm.ToolDef, budget int) bool {

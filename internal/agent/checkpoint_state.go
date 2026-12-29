@@ -427,7 +427,7 @@ func (c *Config) checkpointByteBudgets() (preferred, ceiling int) {
 	if c.ContextLimit <= 0 {
 		return checkpoint.MaxBytes, checkpoint.MaxBytes
 	}
-	budget := c.contextBudget()
+	budget := c.checkpointContextBudget()
 	if budget <= 0 {
 		return checkpoint.MaxBytes, checkpoint.MaxBytes
 	}

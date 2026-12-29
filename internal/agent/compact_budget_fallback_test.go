@@ -14,17 +14,22 @@ import (
 
 func TestCheckpointByteBudgetsTokenToByteScale(t *testing.T) {
 	c := &Config{ContextLimit: 60000, CompactThreshold: 0.25}
-	budget := c.contextBudget()
-	if budget != 15000 {
-		t.Fatalf("contextBudget = %d, want 15000", budget)
+	triggerBudget := c.contextBudget()
+	if triggerBudget != 15000 {
+		t.Fatalf("contextBudget = %d, want 15000", triggerBudget)
+	}
+	checkpointBudget := c.checkpointContextBudget()
+	if checkpointBudget != 42000 {
+		t.Fatalf("checkpointContextBudget = %d, want default 0.7 budget 42000", checkpointBudget)
 	}
 	preferred, ceiling := c.checkpointByteBudgets()
 	// Explicit 4 bytes/token conversion with self-consistent shares of the
-	// trigger byte budget: preferred 25% (15000*4*0.25 = budget) and ceiling 50%
-	// (15000*4*0.5 = 2*budget). Previously ceiling was only budget*1.5 = 22500B.
-	if preferred != budget || ceiling != 2*budget {
+	// fixed default checkpoint byte budget: preferred 25% (42000*4*0.25 = budget)
+	// and ceiling 50% (42000*4*0.5 = 2*budget). A low trigger threshold does not
+	// shrink this checkpoint validation budget.
+	if preferred != checkpointBudget || ceiling != 2*checkpointBudget {
 		t.Fatalf("checkpointByteBudgets(%d tokens) = preferred %d, ceiling %d; want %d and %d",
-			budget, preferred, ceiling, budget, 2*budget)
+			checkpointBudget, preferred, ceiling, checkpointBudget, 2*checkpointBudget)
 	}
 	if preferred > ceiling || preferred <= 0 {
 		t.Fatalf("inconsistent preferred/ceiling: %d / %d", preferred, ceiling)

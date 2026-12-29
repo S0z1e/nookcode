@@ -268,6 +268,11 @@ configuration.
 automatic compaction (default `0.7`). Omit it, set it to `null`, or set it
 to `0` to use `0.7`. Any other value must satisfy `0 < compactThreshold < 1`;
 out-of-range values (negative, `1` or above) fail configuration validation.
+The configured value controls only the trigger (and `ShouldCompact` when passed
+the configured threshold). Checkpoint/replacement size validation and
+`checkpointContextFits` use a fixed default `0.7` window budget independent of
+`compactThreshold`, so a low trigger such as `0.3` starts compaction earlier
+without shrinking the budget the compacted checkpoint must fit into.
 
 
 ## Tool output pruning (`toolOutputPruning`)
@@ -285,9 +290,12 @@ Daily cleanup only replaces a tool output when all rules hold:
   output).
 - The single tool output is longer than **600 characters** and is not already a
   placeholder.
-- The batch of candidates to prune saves at least **8000 characters** in total
-  (avoids frequent prefix rewrites for tiny savings). Already-replaced placeholders
-  are deterministic and never re-wrapped.
+- A new batch is applied only when candidates newly eligible since the last
+  applied batch reclaim at least **8000 characters** in total (avoids frequent
+  prefix rewrites for tiny savings). Outputs cleared by an earlier batch stay
+  cleared and are not recounted, so crossing 8000 once does not make every later
+  small output prune immediately. Already-replaced placeholders are deterministic
+  and never re-wrapped.
 - Exempt results: tool errors (`ToolError`), subtask receipts
   (`SubtaskResultKind`), stopped-job/failure observations, `ask_user`,
   `send_message`, `delegate`, `subagent`, `list_agents`, `wait_agent`, and
@@ -295,8 +303,11 @@ Daily cleanup only replaces a tool output when all rules hold:
 - The placeholder is
   `[earlier tool output cleared to save context: N chars; output file: <path>]`
   (the `; output file: ...` part is included only when `Observation.OutputFile`
-  is available). `promptViewCache` re-renders when new messages arrive while this
-  is enabled so protection windows and cache state stay consistent.
+  is available). While pruning is enabled (the default), `promptViewCache`
+  rebuilds the full prompt view whenever messages are appended so protection
+  windows and clearing state stay consistent, instead of taking the incremental
+  append path; long sessions pay this extra per-render rebuild cost. Setting
+  `toolOutputPruning: false` restores the incremental path.
 
 
 ## Compaction summary, user hard rules & gap pass
@@ -315,18 +326,29 @@ the summary prompt). On the second and later compactions the previous summary is
 passed inside `<previous-summary>` for incremental merging.
 
 - **Mechanical `<user-hard-rules>`**: code (not the summary model) collects the
-  first real user instruction and user messages containing hard-rule markers
-  (`必须`, `不准`, `不得`, `禁止`, `不要`, `不能`, `优先`, `记住`, `很重要`, `一定要`,
-  `务必`, `must`, `never`, `do not`, `always`, etc.), normalizes whitespace,
-  deduplicates, and places `<user-hard-rules>` in its own user message immediately
-  after the summary message. Individual rules are **never cut mid-sentence**; if
-  the item/byte budget caps the block, only an omitted-count line is added.
-  Previous `<user-hard-rules>` blocks are merged back in on every compaction so
-  early rules survive repeated compactions. It is a non-tool user message so tool
-  output pruning never removes it.
+  first real user instruction and real user instruction messages containing
+  high-confidence hard-rule markers only (`必须`, `严禁`, `禁止`, `不得`, `不准`,
+  `记住`, `请记住`, `一定要`, `务必`, `很重要`, `不可违反`; English directive phrases
+  `must never`, `never allow`, `never permit`, `remember to`, `important:`,
+  `important：`, `hard rule`, `hard requirement`, `do not ever`). Conversational
+  bare words such as `不要`/`不能`/`优先` or `don't`/`do not`/`always`/`must`/`never`
+  do not trigger collection. Normalized rules are deduplicated and placed in
+  `<user-hard-rules>` immediately after the summary message, capped at **24
+  items**, **16 KiB** total, and **4 KiB** per entry (oversized entries keep a
+  bounded excerpt; overflow adds an omitted-count line). Previously compacted
+  rule blocks are carried forward only from messages with the internal
+  `user_hard_rules` kind. It is a non-tool user message so tool output pruning
+  never removes it.
 - **Persona preservation**: `<nookchat_role_context>...</nookchat_role_context>`
-  found in user messages is also kept verbatim in a baseline user message and
-  survives repeated compactions. `system.md` stays minimal.
+  is kept verbatim in a baseline user message and survives repeated compactions,
+  but is read only from real user/system messages or the internal `role_context`
+  message — never from tool results, errors, or other untrusted history content
+  that embeds the tag text. `system.md` stays minimal.
+- **Summary reasoning effort**: summary calls (`summarizeFork` / `summarizeFlat`)
+  lower reasoning effort to `low` only when the configured model has a non-empty
+  `effort`; when no effort is configured, no `reasoning_effort` or Anthropic
+  `thinking` override is sent, preserving the model/provider default and prompt
+  cache behavior.
 - **Truncated summary protection**: if the summary response stops at its output
   token limit (`length` / `max_tokens` / `incomplete`), the incomplete draft is
   discarded and never installed. Compaction emits a notice and falls back to a
