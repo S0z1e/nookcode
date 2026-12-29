@@ -590,9 +590,6 @@ func TestSubtaskIsolatesPromptCacheAndPreservesParentTrace(t *testing.T) {
 func TestDelegateViaToolCallProxyUnwrapsArgsAndPreservesWireFormat(t *testing.T) {
 	c := subtaskConfig(t)
 	c.Tools, c.DeferredTools = PartitionDeferredTools(ToolDefs(), nil)
-	if _, err := c.searchDeferredTools(`{"query":"delegate","limit":5}`); err != nil {
-		t.Fatal(err)
-	}
 	const wantTask = "find sky blue references"
 	const wantContext = "check theme palette"
 	proxyArgs, err := json.Marshal(map[string]any{

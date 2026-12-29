@@ -475,7 +475,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	a.Cfg.CompactThreshold = resolveCompactThreshold(cfg.CompactThreshold)
 	a.Cfg.ToolOutputPruning = cfg.ToolOutputPruning
 	a.Cfg.CompactGapPass = cfg.CompactGapPass
-	a.Cfg.RestoreSearchedTools(a.History)
 	if a.Hooks != nil {
 		if _, err := a.Hooks.Run(ctx, hooks.Payload{
 			Event: hooks.EventSessionStart, SessionID: store.ID, Workspace: absRoot,

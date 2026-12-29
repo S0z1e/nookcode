@@ -471,8 +471,12 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	}
 
 	argsJSON := tc.Function.Arguments
-	if !t.isEagerTool(tc.Function.Name) && !t.c.isSearchedDeferred(tc.Function.Name) {
-		t.denyUnloadedTool(*tc, argsJSON)
+	if !t.isEagerTool(tc.Function.Name) {
+		t.denyPolicyTool(*tc, tc.Function.Name, argsJSON, tools.AuditSourcePolicy,
+			"tool not offered in this turn",
+			"tool not offered: "+tc.Function.Name,
+			fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name),
+			fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
 		return toolSkipNext, nil
 	}
 	if isProxy {
@@ -485,8 +489,12 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 			return toolSkipNext, nil
 		}
-		if !t.isEagerTool(targetName) && !t.c.isSearchedDeferred(targetName) {
-			t.denyUnloadedTool(*tc, argsJSON)
+		if !t.isDeferredOrEagerTool(targetName) {
+			t.denyPolicyTool(*tc, targetName, targetArgs, tools.AuditSourcePolicy,
+				"deferred tool not offered in this turn",
+				"tool not offered: "+targetName,
+				fmt.Sprintf("Deferred tool %s is not available in this turn. Use tool_search to find available tools.", targetName),
+				fmt.Errorf("deferred tool %s not offered in this turn", targetName))
 			return toolSkipNext, nil
 		}
 		unwrapped := *tc
@@ -669,78 +677,6 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		return toolAbortTurn, abortErr
 	}
 	return t.recordToolOutcome(tc, argsJSON, guardArgs, callKey, inv, attempt, outcome, assistant.ToolCalls[i+1:])
-}
-
-func (t *taskRun) handleContinuation(tc *llm.ToolCall, argsJSON string, inv *llm.ToolInvocation, remaining []llm.ToolCall, recordInvocation func(string) error, startTool func(string)) (string, toolCallAction, error) {
-	useArgs, allowed, contSource, contErr := t.c.checkRepeatedCall(t.ctx, tc.Function.Name, argsJSON)
-	if errors.Is(contErr, ErrApprovalDetached) {
-		t.c.rejectSkippedTools(remaining, contErr)
-		_, _, _ = t.fail(TerminalAbort, contErr)
-		return argsJSON, toolAbortTurn, contErr
-	}
-	if err := t.abortIfCancelled(remaining); err != nil {
-		return argsJSON, toolAbortTurn, err
-	}
-	if errors.Is(contErr, ErrApprovalTimedOut) || (!allowed && contErr == nil) {
-		timedOut := errors.Is(contErr, ErrApprovalTimedOut)
-		if err := recordInvocation(argsJSON); err != nil {
-			return argsJSON, toolAbortTurn, err
-		}
-		threshold := t.c.DoomLoop().Threshold()
-		obs := RepeatedToolCallMessage(tc.Function.Name, threshold)
-		toolErr := ErrRepeatedToolCallDenied
-		auditEntry := tools.AuditEntry{
-			ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(),
-			Kind: tools.AuditKindContinuation, Tool: tc.Function.Name,
-			Args:     truncate(tc.Function.Arguments, 500),
-			Decision: tools.AuditDispositionDenied, Disposition: tools.AuditDispositionDenied,
-			OutcomeSource: contSource, Approver: contSource,
-			ExitCode: -1, Error: "repeated tool call denied",
-		}
-		if timedOut {
-			obs = ContinuationTimedOutMessage(tc.Function.Name, threshold)
-			toolErr = contErr
-			auditEntry.Decision = tools.AuditDispositionTimedOut
-			auditEntry.Disposition = tools.AuditDispositionTimedOut
-			auditEntry.OutcomeSource = tools.AuditSourceTimeout
-			auditEntry.Approver = tools.AuditSourceTimeout
-			auditEntry.Reason = "continuation prompt timed out"
-			auditEntry.Error = contErr.Error()
-		}
-		if t.c.Session != nil {
-			_ = t.c.Session.Audit(auditEntry)
-		}
-		startTool(argsJSON)
-		t.msgs = t.c.appendToolError(t.msgs, *tc, inv.ID, obs, toolErr, false)
-		if !timedOut && t.warnOnDoomLoop && t.ctx.Err() == nil {
-			t.warnOnDoomLoop = false
-			t.c.DoomLoop().clearStreak()
-			return argsJSON, toolSkipNext, nil
-		}
-		reason := TerminalRepeatedToolCallDenied
-		termErr := fmt.Errorf("%w: %s repeated %d times with identical input", ErrRepeatedToolCallDenied, tc.Function.Name, threshold)
-		if timedOut {
-			reason = TerminalContinuationTimedOut
-			termErr = fmt.Errorf("%s repeated %d times with identical input: %w", tc.Function.Name, threshold, contErr)
-		}
-		if len(remaining) > 1 {
-			t.c.rejectSkippedTools(remaining[1:], toolErr)
-		}
-		if len(t.pending) > 0 {
-			_, _ = t.c.drainPending(t.ctx, t.msgs, t.pending)
-		}
-		_, _, _ = t.fail(reason, termErr)
-		return argsJSON, toolAbortTurn, termErr
-	}
-	if contErr != nil {
-		t.c.rejectSkippedTools(remaining, contErr)
-		_, _, _ = t.fail(TerminalError, contErr)
-		return argsJSON, toolAbortTurn, contErr
-	}
-	if useArgs != argsJSON {
-		inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "continuation", Arguments: useArgs})
-	}
-	return useArgs, toolProceed, nil
 }
 
 func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvocation, protected bool, callKey string, remaining []llm.ToolCall) (toolCallAction, error) {

@@ -117,7 +117,6 @@ func (r *Runner) ClearHistory() error {
 	r.historyLoadErr = nil
 	if r.App.Cfg != nil {
 		r.App.Cfg.ResetPromptTokenState()
-		r.App.Cfg.ResetSearchedTools()
 		if r.App.Cfg.Exec != nil {
 			r.App.Cfg.Exec.ClearTodos()
 		}

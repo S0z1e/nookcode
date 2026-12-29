@@ -149,7 +149,6 @@ func prepareToolsOrConfig(c *Config, prepare *checkpointPreparation) []llm.ToolD
 	if prepare != nil {
 		return prepare.tools(c)
 	}
-	c.ensureSearchedToolsMounted()
 	return c.Tools
 }
 
@@ -174,9 +173,6 @@ func (c *Config) buildCompactReplacement(history []llm.Message, beforeTask check
 		replacement = append(replacement, llm.Message{Role: "user", Kind: userHardRulesKind, Content: rulesBlock})
 	}
 	replacement = append(replacement, facts)
-	if stMeta, ok := c.compactSearchedToolsMessage(history); ok {
-		replacement = append(replacement, stMeta)
-	}
 	return replacement
 }
 
@@ -474,7 +470,7 @@ func buildCompactPromptWithStats(history []llm.Message, extras []string, maxByte
 
 		}
 
-		if m.Kind == "checkpoint" || m.Role == "system" || m.Kind == "summary" || m.Kind == userHardRulesKind || m.Kind == roleContextKind || m.Kind == searchedToolsKind {
+		if m.Kind == "checkpoint" || m.Role == "system" || m.Kind == "summary" || m.Kind == userHardRulesKind || m.Kind == roleContextKind {
 
 			continue
 

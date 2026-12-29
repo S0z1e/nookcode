@@ -272,7 +272,7 @@ func (a *App) SetTeamMode(enabled bool) {
 	}
 	a.allTools = filtered
 	if a.Cfg != nil {
-		a.Cfg.SetBaseTools(a.allTools)
+		a.Cfg.Tools = a.allTools
 	}
 }
 
@@ -359,7 +359,6 @@ func (a *App) activateSession(old, store *session.Store, history []llm.Message, 
 	if a.Cfg != nil {
 		a.Cfg.Session = store
 		a.Cfg.ResetSessionState()
-		a.Cfg.RestoreSearchedTools(history)
 		if a.Cfg.Client != nil {
 			a.Cfg.Client.PromptCacheKey = store.ID
 		}

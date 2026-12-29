@@ -401,7 +401,7 @@ Enable or customize the `websearch` tool by configuring a provider (`brave`,
 
 ## Tool Loading & Context Optimization
 
-To reduce initial prompt token overhead—especially when many MCP servers or built-in tools are present—`nookcode` supports tool filtering and a **deferred tool registry** backed by `tool_search` and `tool_call`:
+To reduce initial prompt token overhead—especially when many MCP servers or built-in tools are present—`nookcode` supports tool filtering and a **static deferred tool proxy** that keeps the wire `tools` array immutable across turns (preserving Prompt KV Cache across all providers):
 
 ```json
 {
@@ -414,11 +414,7 @@ To reduce initial prompt token overhead—especially when many MCP servers or bu
 ```
 
 - **`disabledTools`**: Array of tool names or `*`-suffixed prefixes (e.g. `"memory"`, `"mcp__foo__*"`) to completely omit from registration and execution. When `"memory"` is disabled, `nookcode` also skips injecting the built-in `~/.nook/memory/` `PromptIndex` into the system prompt.
-- **`deferredTools`**: When `true`, non-core built-in tools (`lsp`, `delegate`, `apply_patch`, `webfetch`, `websearch`, `todo_write`, `ask_user`, `read_guidance`, etc.) and external MCP tools are moved into a deferred registry. The system prompt receives a compact one-line-per-tool directory, and the wire registers `tool_search(query, limit)` and `tool_call(name, arguments)`. **Loading rule (hard gate):** a deferred tool can only be called after `tool_search` returns its schema.
-  - A successful `tool_search` mounts the returned tool schemas into the wire `tools` array (deduplicated, append-only in deterministic order). From the next step onward those tools can be called **directly** by name or via `tool_call`.
-  - Calling an unsearched deferred tool directly **or** through `tool_call` is rejected before hooks/approval/execution with `Tool "X" has not been loaded via tool_search. Call tool_search first to load its schema.` Tools not in the deferred registry (e.g. filtered out by plan mode) keep the normal not-available rejection. Eager tools and `tool_search` itself are unaffected.
-  - Loaded schemas stay in `c.Tools` across context compaction (no need for the summary model to copy schemas), are rebuilt on `--resume` / session load by re-scanning historical `tool_search` results against the current `DeferredTools` list (ignoring disabled/removed tools and zero-match results), and are cleared along with `searchedDeferred` on `/clear` or a new session (restoring the base wire tool list, never leaking loaded tools past `/clear`).
-  - **KV cache note:** the initial `tools` array stays stable across turns until a new search mounts tools not previously loaded. The first request after mounting new tools extends the `tools` array (a one-time prefix cache miss from the tools section onward); repeat searches that find only already-mounted tools do not rewrite `c.Tools` or trigger that miss.
+- **`deferredTools`**: When `true`, non-core built-in tools (`lsp`, `delegate`, `apply_patch`, `webfetch`, `websearch`, `todo_write`, `ask_user`, `read_guidance`, etc.) and external MCP tools are moved into a deferred registry. The system prompt receives a compact one-line-per-tool directory, and the wire registers two fixed proxy tools: `tool_search(query, limit)` (returns full JSON schemas on demand) and `tool_call(name, arguments)` (unwraps and executes the target tool through the full `ToolMode`, plugin hook, `PreToolUse` hook, and approval pipeline).
 - **`coreTools`**: Optional override for the default 7 eager built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `load_skill`) when `deferredTools` is enabled. For minimal chat/assistant roles, set e.g. `["read", "bash", "load_skill"]`.
 - **`eagerTools`**: Additional tool names or `*`-suffixed prefixes kept directly on the wire even when `deferredTools` is enabled (e.g. high-frequency host MCP tools).
 - **`disableSkillListing`**: When `true`, omits the auto-injected `.agents/skills/` listing from the system prompt (useful when an embedding host app injects its own skill list).

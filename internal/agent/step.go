@@ -140,7 +140,6 @@ func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, o
 }
 
 func (c *Config) streamVisibleStep(ctx context.Context, request []llm.Message, defs []llm.ToolDef, maxAttempts int) (result streamedStep, err error) {
-	c.ensureSearchedToolsMounted()
 	// Thinking is display-only and each attempt starts with a clean buffer.
 	var thinking strings.Builder
 	result.attempts, result.spent, err = c.streamStep(ctx, "LLM call", maxAttempts, request, defs, func(text string) {
@@ -166,10 +165,16 @@ func (c *Config) streamTurnStep(ctx context.Context, history, initialView []llm.
 	compactions := 0
 	runawayRetries := 0
 	nudge := ""
+	var retryView []llm.Message
 	for {
-		request := initialView
-		if compactions > 0 || request == nil {
+		var request []llm.Message
+		if retryView != nil {
+			// Request-only truncated view: never assign it to history or msgsAfterStep.
+			request = c.promptView(retryView)
+		} else if compactions > 0 || initialView == nil {
 			request = c.promptView(history)
+		} else {
+			request = initialView
 		}
 		if nudge != "" {
 			request = append(request[:len(request):len(request)], llm.Message{
@@ -201,15 +206,16 @@ func (c *Config) streamTurnStep(ctx context.Context, history, initialView []llm.
 		}
 		if compactErr != nil {
 			if errors.Is(compactErr, errCompactionBudget) && ctx.Err() == nil && c.persistErr == nil {
-				// Last resort: retry the model with a bounded in-memory view of
-				// standalone messages (no orphaned tool pairs, no bad checkpoint
-				// committed to the session).
-				history = boundedRetryView(history, max(4096, (c.ContextLimit-c.Client.OutputTokenLimit())*3/4))
+				// Last resort: retry this model call with a bounded standalone-message
+				// view (no orphaned tool pairs, no bad checkpoint committed). Keep the
+				// view request-only so history/t.msgs/transcript stay untouched.
+				retryView = boundedRetryView(history, max(4096, (c.ContextLimit-c.Client.OutputTokenLimit())*3/4))
 				c.emit(Event{Kind: EventNotice, Text: "Emergency compaction exceeded budget; retrying model call with a truncated in-memory context view (transcript unchanged)."})
 				continue
 			}
 			return result, request, history, compactions > 0, fmt.Errorf("emergency compaction after context overflow: %w (original: %v)", compactErr, err)
 		}
+		retryView = nil
 		history = compacted
 	}
 }

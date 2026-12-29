@@ -88,7 +88,7 @@ func collectGapCandidates(history []llm.Message, checkpointContent string) []str
 	var ruleShort []string
 	for i := range history {
 		m := &history[i]
-		if m.Kind == userHardRulesKind || m.Kind == roleContextKind || m.Kind == searchedToolsKind {
+		if m.Kind == userHardRulesKind || m.Kind == roleContextKind {
 			continue
 		}
 		corpus.WriteByte('\n')

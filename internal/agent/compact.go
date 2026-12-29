@@ -335,7 +335,6 @@ type checkpointPreparation struct {
 }
 
 func (p *checkpointPreparation) tools(c *Config) []llm.ToolDef {
-	c.ensureSearchedToolsMounted()
 	return c.Tools
 }
 
@@ -785,9 +784,8 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	// and all previous snapshots are already included in this validated state.
 	var summaryHistory []llm.Message
 	for _, m := range WithoutHistoricalGuidance(history) {
-		// Receipt text and references already appear in the consolidated facts;
-		// searched_tools is code-maintained metadata, never summary prose.
-		if m.Kind != "checkpoint" && m.Kind != session.SubtaskResultKind && m.Kind != searchedToolsKind {
+		// Receipt text and references already appear in the consolidated facts.
+		if m.Kind != "checkpoint" && m.Kind != session.SubtaskResultKind {
 			summaryHistory = append(summaryHistory, m)
 		}
 	}
