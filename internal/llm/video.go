@@ -58,25 +58,41 @@ func VideoText(vids []Video) string {
 // provider on every step of a turn.
 const MaxRequestVideoBytes = 100 << 20
 
-func requestVideoBytes(v *Video) int {
+// VideoRequestBytes returns the inline payload bytes carried by v in a
+// request. Videos whose blob is missing (Data == "", sent as a text
+// placeholder) do not count toward the request cap.
+func VideoRequestBytes(v Video) int {
+	if v.Data == "" {
+		return 0
+	}
 	if v.Bytes > 0 {
 		return v.Bytes
 	}
-	if v.Data != "" {
-		return len(v.Data) * 3 / 4
+	return len(v.Data) * 3 / 4
+}
+
+func requestVideoBytes(v *Video) int {
+	if v == nil {
+		return 0
 	}
-	return 0
+	return VideoRequestBytes(*v)
+}
+
+// RequestVideoBytes sums the inline video payload bytes carried by messages.
+func RequestVideoBytes(messages []Message) int {
+	total := 0
+	for i := range messages {
+		for j := range messages[i].Videos {
+			total += VideoRequestBytes(messages[i].Videos[j])
+		}
+	}
+	return total
 }
 
 // CheckRequestVideoCap refuses a request whose videos exceed MaxRequestVideoBytes
 // before any network request is sent.
 func CheckRequestVideoCap(messages []Message) error {
-	total := 0
-	for i := range messages {
-		for j := range messages[i].Videos {
-			total += requestVideoBytes(&messages[i].Videos[j])
-		}
-	}
+	total := RequestVideoBytes(messages)
 	if total > MaxRequestVideoBytes {
 		return fmt.Errorf("request videos total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); attach fewer or smaller videos or start a new session",
 			total, float64(total)/(1<<20), MaxRequestVideoBytes, MaxRequestVideoBytes>>20)

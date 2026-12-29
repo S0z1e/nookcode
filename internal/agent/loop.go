@@ -136,6 +136,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 	}
 
+	var videoCap videoCapRecoveryState
 	for step := 0; !hasCap || step < steps; step++ {
 		canContinue := !hasCap || step+1 < steps
 		t.receiveSteering(false, nil)
@@ -151,6 +152,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			return t.lastText, t.total, c.persistErr
 		}
 		if err := t.maybeCompact(); err != nil {
+			return t.lastText, t.total, err
+		}
+		if err := t.ensureVideoRequestCap(&videoCap); err != nil {
 			return t.lastText, t.total, err
 		}
 

@@ -43,7 +43,16 @@ to `attach_file` for videos.
 
 Videos count toward the context budget like images, and each model request is
 capped at 100 MiB (`llm.MaxRequestVideoBytes`) of raw video bytes across all
-carried messages; a request over the cap is refused before the network call.
+carried messages. The cap is checked when attaching a video and again before
+every model request.
+Attaching a video rejects the candidate when history videos plus the pending
+queue and candidate would exceed the cap. If history later exceeds the cap
+(for example after resuming an older session), the next request first tries
+normal summary compaction and then replaces the oldest historical videos with
+`[video omitted: request video byte limit exceeded]` in the request view only;
+the current turn's videos are never omitted, and an over-cap current turn is
+refused with a clear error before any network call. Videos whose blob is
+missing (`Data == ""`) are sent as text and do not count toward the cap.
 When the active model or API cannot accept video input, the per-request view
 replaces historical videos with
 `[video omitted: <path>: active model does not support video input]` text while

@@ -179,6 +179,11 @@ func (c *Config) streamTurnStep(ctx context.Context, history, initialView []llm.
 				Content: nudge,
 			})
 		}
+		fitted, _, fitErr := fitVideoRequestCap(request)
+		if fitErr != nil {
+			return streamedStep{}, request, history, compactions > 0, fitErr
+		}
+		request = fitted
 		result, err := c.streamVisibleStep(ctx, request, c.Tools, 0)
 		c.addObservedUsage(total, result.spent)
 		c.emit(Event{Kind: EventStepUsage, Usage: result.spent})

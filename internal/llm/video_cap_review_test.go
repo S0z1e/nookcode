@@ -50,3 +50,19 @@ func TestStreamVideoCapRefusesBeforeNetwork(t *testing.T) {
 		t.Fatalf("expected 1 HTTP call at exact cap, got %d", calls.Load())
 	}
 }
+
+func TestRequestVideoBytesIgnoresUnavailableBlob(t *testing.T) {
+	messages := []Message{{Role: "user", Content: "watch", Videos: []Video{
+		{Path: "missing.mp4", MediaType: "video/mp4", Bytes: 80 << 20},
+		{Path: "present.mp4", MediaType: "video/mp4", Bytes: 70 << 20, Data: "QUJD"},
+	}}}
+	if got := RequestVideoBytes(messages); got != 70<<20 {
+		t.Fatalf("RequestVideoBytes = %d, want only inline video bytes %d", got, 70<<20)
+	}
+	if err := CheckRequestVideoCap(messages); err != nil {
+		t.Fatalf("CheckRequestVideoCap counted unavailable blob: %v", err)
+	}
+	if got := VideoRequestBytes(Video{Path: "missing.mp4", Bytes: 80 << 20}); got != 0 {
+		t.Fatalf("VideoRequestBytes(unavailable) = %d, want 0", got)
+	}
+}

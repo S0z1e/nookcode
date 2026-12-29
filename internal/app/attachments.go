@@ -53,11 +53,29 @@ func (a *App) AttachVideo(path string) (llm.Video, error) {
 		return llm.Video{}, err
 	}
 	pending := slices.Concat(a.PendingVideos, []llm.Video{vid})
+	if err := a.checkRequestVideoCap(pending); err != nil {
+		return llm.Video{}, err
+	}
 	if err := a.checkAttachmentContext(llm.Message{Role: "user", Kind: "task", Images: a.PendingImages, Videos: pending, Files: a.PendingFiles}); err != nil {
 		return llm.Video{}, err
 	}
 	a.PendingVideos = pending
 	return vid, nil
+}
+
+// checkRequestVideoCap refuses a video attachment that would make the next
+// request exceed the provider-independent payload cap, combining inline videos
+// already in history with the pending queue and the candidate video.
+func (a *App) checkRequestVideoCap(pending []llm.Video) error {
+	total := llm.RequestVideoBytes([]llm.Message{{Videos: pending}})
+	for i := range a.History {
+		total += llm.RequestVideoBytes(a.History[i : i+1])
+	}
+	if total > llm.MaxRequestVideoBytes {
+		return fmt.Errorf("video attachments would make the request total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); remove attached videos, start a new session, or wait for compaction to drop older videos",
+			total, float64(total)/(1<<20), llm.MaxRequestVideoBytes, llm.MaxRequestVideoBytes>>20)
+	}
+	return nil
 }
 
 // modelVideoInput reports whether video parts can reach the model: it must
