@@ -242,3 +242,49 @@ func TestNestedBackgroundChainUsesBackgroundRelayPool(t *testing.T) {
 		t.Fatalf("background nested chain consumed foreground relay slot: occupancy=%d", len(fg))
 	}
 }
+
+// Back-to-back foreground children on the default HTTP client must both reach
+// the provider: the completed child's relay stream releases the single
+// foreground slot before the next child's reservePost waits past the stop
+// grace and fails with child_transport_limit.
+func TestDefaultHTTPBackToBackForegroundChildren(t *testing.T) {
+	var firstHits, secondHits atomic.Int32
+	srv, _ := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
+		isRoot := strings.Contains(req.body, `"name":"delegate"`)
+		switch {
+		case isRoot && !strings.Contains(req.body, "first child answer") && !strings.Contains(req.body, "second child answer"):
+			return 200, toolCallSSE("b2b-1", tools.DelegateTool, `{"task":"first child","context":"","profile":"explore"}`)
+		case isRoot && strings.Contains(req.body, "first child answer") && !strings.Contains(req.body, "second child answer"):
+			return 200, toolCallSSE("b2b-2", tools.DelegateTool, `{"task":"second child","context":"","profile":"explore"}`)
+		case isRoot:
+			if !strings.Contains(req.body, "second child answer") {
+				t.Errorf("final root request missing second child answer")
+			}
+			return 200, textSSE("root b2b done")
+		}
+		if strings.Contains(req.body, "second child") {
+			secondHits.Add(1)
+			return 200, textSSE("second child answer")
+		}
+		firstHits.Add(1)
+		return 200, textSSE("first child answer")
+	})
+	c := subtaskConfig(t)
+	c.SubtaskMaxDepth = 1
+	c.Client = defaultHTTPClient(srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ans, _, err := c.Run(ctx, []llm.Message{{Role: "user", Content: "root-b2b"}})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if ans != "root b2b done" {
+		t.Fatalf("answer = %q", ans)
+	}
+	if firstHits.Load() != 1 || secondHits.Load() != 1 {
+		t.Fatalf("back-to-back foreground child provider hits = %d/%d, want 1/1", firstHits.Load(), secondHits.Load())
+	}
+	if n := len(c.providerRelays.slots(false, c.backgroundLimit())); n != 0 {
+		t.Fatalf("foreground relay slot leaked: %d", n)
+	}
+}

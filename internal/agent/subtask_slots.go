@@ -2,8 +2,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
+
+// errSlotOwnerOutsideSubtree rejects slot frames whose pipe-owner chain does
+// not terminate at the root host's own pipe owner.
+var errSlotOwnerOutsideSubtree = errors.New("slot owner is outside this host subtree")
 
 // nestedDepthSubtaskConcurrency is the global cap on live worker OS processes
 // at every nesting depth >= 2. Together with the per-depth pools in
@@ -46,9 +51,10 @@ func maxSubtaskProcesses(maxDepth, baseConcurrency int) int {
 }
 
 type subtaskPipeOwner struct {
-	parent string
-	counts map[int]int
-	closed bool
+	parent   string
+	children map[string]struct{}
+	counts   map[int]int
+	closed   bool
 }
 
 // subtaskSlotBroker lives only in the root supervisor process. Root memory
@@ -98,14 +104,23 @@ func (b *subtaskSlotBroker) acquireLocal(ctx context.Context, baseConcurrency in
 	return func() { once.Do(func() { <-pool }) }, nil
 }
 
-// ensureOwnerLocked registers an owner and its ancestry. A closed tombstone is
-// never deleted, so a late request arriving after a pipe closed is rejected
-// instead of creating a fresh unclosed owner that would hold a token forever.
+// ensureOwnerLocked registers an owner and its ancestry. A closed tombstone
+// rejects a late request arriving after a pipe closed instead of creating a
+// fresh unclosed owner that would hold a token forever. Top-level subtrees are
+// pruned when their root-side pipe closes, which also deletes these tombstones.
 func (b *subtaskSlotBroker) ensureOwnerLocked(owner string, ancestors []string) (*subtaskPipeOwner, error) {
 	b.initLocked()
 	ids := make([]string, 0, 1+len(ancestors))
 	ids = append(ids, owner)
 	ids = append(ids, ancestors...)
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if st := b.owners[id]; st != nil && st.closed {
+			return nil, context.Canceled
+		}
+	}
 	for i, id := range ids {
 		if id == "" {
 			continue
@@ -126,9 +141,18 @@ func (b *subtaskSlotBroker) ensureOwnerLocked(owner string, ancestors []string) 
 		if id == "" {
 			continue
 		}
-		if st := b.owners[id]; st.closed {
-			return nil, context.Canceled
+		st := b.owners[id]
+		if st.parent == "" {
+			continue
 		}
+		parent := b.owners[st.parent]
+		if parent == nil {
+			continue
+		}
+		if parent.children == nil {
+			parent.children = make(map[string]struct{})
+		}
+		parent.children[id] = struct{}{}
 	}
 	return b.owners[owner], nil
 }
@@ -189,27 +213,33 @@ func (b *subtaskSlotBroker) releasePipe(owner string, depth int) {
 	}
 }
 
-// closePipeOwner marks the owner closed (retaining the tombstone) and returns
-// every token held by it and by any nested pipe owner beneath it.
-func (b *subtaskSlotBroker) closePipeOwner(owner string) {
+// closePipeOwner marks an intermediate owner closed (retaining the tombstone
+// until its top-level pipe closes) and returns every token held by it and by
+// any nested pipe owner beneath it.
+func (b *subtaskSlotBroker) closePipeOwner(owner string, ancestors []string) {
 	if owner == "" {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.closeOwnerLocked(owner)
+	b.closeOwnerLocked(owner, ancestors)
 }
 
-func (b *subtaskSlotBroker) closeOwnerLocked(owner string) {
+func (b *subtaskSlotBroker) closeOwnerLocked(owner string, ancestors []string) {
 	b.initLocked()
-	st := b.owners[owner]
-	if st == nil {
-		st = &subtaskPipeOwner{closed: true}
-		b.owners[owner] = st
+	if _, err := b.ensureOwnerLocked(owner, ancestors); err != nil {
+		// An ancestor is already closed; its tombstone covers this subtree.
+		return
 	}
+	st := b.owners[owner]
 	if st.closed {
 		return
 	}
+	b.markClosedLocked(st)
+	b.closeChildrenLocked(st)
+}
+
+func (b *subtaskSlotBroker) markClosedLocked(st *subtaskPipeOwner) {
 	st.closed = true
 	for depth, n := range st.counts {
 		pool := b.pools[depth]
@@ -224,14 +254,55 @@ func (b *subtaskSlotBroker) closeOwnerLocked(owner string) {
 		}
 	}
 	st.counts = nil
-	var children []string
-	for id, child := range b.owners {
-		if id != owner && child.parent == owner && !child.closed {
-			children = append(children, id)
+}
+
+func (b *subtaskSlotBroker) closeChildrenLocked(st *subtaskPipeOwner) {
+	for id := range st.children {
+		child := b.owners[id]
+		if child == nil || child.closed {
+			continue
+		}
+		b.markClosedLocked(child)
+		b.closeChildrenLocked(child)
+	}
+}
+
+// prunePipeOwner drops a closed top-level (root-side) pipe owner and its whole
+// subtree, including tombstones, after returning every token they hold. Once
+// the root-side pipe is closed no descendant can send frames anymore, so no
+// tombstones are needed and the owner map cannot grow with every delegation.
+func (b *subtaskSlotBroker) prunePipeOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.initLocked()
+	st := b.owners[owner]
+	if st == nil {
+		return
+	}
+	if st.parent != "" {
+		if parent := b.owners[st.parent]; parent != nil {
+			delete(parent.children, owner)
 		}
 	}
+	b.dropOwnerLocked(owner)
+}
+
+func (b *subtaskSlotBroker) dropOwnerLocked(owner string) {
+	st := b.owners[owner]
+	if st == nil {
+		return
+	}
+	children := make([]string, 0, len(st.children))
+	for id := range st.children {
+		children = append(children, id)
+	}
+	b.markClosedLocked(st)
+	delete(b.owners, owner)
 	for _, id := range children {
-		b.closeOwnerLocked(id)
+		b.dropOwnerLocked(id)
 	}
 }
 
@@ -317,7 +388,13 @@ func (h *investigationHost) forwardSlotRequest(ctx context.Context, req investig
 	if h.parent == nil {
 		return nil
 	}
+	if h.slotClosed.Load() {
+		return context.Canceled
+	}
 	if h.parent.worker == nil {
+		if !h.slotChainOwned(req.Owner, req.Ancestors) {
+			return errSlotOwnerOutsideSubtree
+		}
 		if req.Kind == "subtask_slot_acquire" {
 			return h.parent.subtaskSlots.acquirePipe(ctx, req.Owner, req.Ancestors, req.Depth, h.parent.backgroundLimit())
 		}

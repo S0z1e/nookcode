@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -101,7 +102,7 @@ func TestSubtaskSlotBrokerClosedOwnerTombstoneRejectsLateAcquire(t *testing.T) {
 	if err := b.acquirePipe(ctx, "root-owner", nil, 2, base); err != nil {
 		t.Fatal(err)
 	}
-	b.closePipeOwner("root-owner")
+	b.closePipeOwner("root-owner", nil)
 	if err := b.acquirePipe(ctx, "root-owner", nil, 2, base); !errors.Is(err, context.Canceled) {
 		t.Fatalf("late acquire for closed owner = %v, want context.Canceled", err)
 	}
@@ -133,7 +134,7 @@ func TestSubtaskSlotBrokerClosingOwnerReturnsRacingGrant(t *testing.T) {
 	go func() { done <- b.acquirePipe(ctx, "closing-owner", []string{"root-owner"}, 2, base) }()
 	waitBrokerOwner(t, b, "closing-owner")
 	// The pipe closes while handleSlotRequest is already blocked in the broker.
-	b.closePipeOwner("closing-owner")
+	b.closePipeOwner("closing-owner", []string{"root-owner"})
 	b.releasePipe("inflight-holder", 2)
 	select {
 	case err := <-done:
@@ -166,7 +167,7 @@ func TestSubtaskSlotBrokerClosingIntermediatePipeReleasesDescendantTokens(t *tes
 		}
 	}
 	// depth-2 worker behind mid-pipe is killed while its parent stays alive.
-	b.closePipeOwner("mid-pipe")
+	b.closePipeOwner("mid-pipe", []string{"root-pipe"})
 	for _, depth := range []int{3, 4} {
 		for i := 0; i < 3; i++ {
 			fresh := "fresh-" + string(rune('a'+depth)) + "-" + string(rune('a'+i))
@@ -187,7 +188,7 @@ func TestSubtaskSlotBrokerClosingIntermediatePipeReleasesDescendantTokens(t *tes
 	if err := b.acquirePipe(short, "root-overflow", nil, 2, base); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("root token unexpectedly released: %v", err)
 	}
-	b.closePipeOwner("root-pipe")
+	b.closePipeOwner("root-pipe", nil)
 	short2, stop2 := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop2()
 	if err := b.acquirePipe(short2, "after-root-close", nil, 2, base); err != nil {
@@ -323,12 +324,167 @@ func TestSlotOwnerPathPropagatesAndRootClosesIntermediateOwner(t *testing.T) {
 	}
 	// The intermediate worker's pipe closure arrives at the root host as an
 	// owner_closed frame; all tokens owned by that pipe are returned at once.
-	h0.handleSlotOwnerClosed(h1.slotOwner)
+	h0.handleSlotOwnerClosed(h1.slotOwner, []string{h0.slotOwner})
 	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
 	for i := 0; i < 3; i++ {
 		if err := root.subtaskSlots.acquirePipe(short, "replacement-"+string(rune('a'+i)), nil, 3, root.backgroundLimit()); err != nil {
 			t.Fatalf("intermediate owner close leaked token %d: %v", i, err)
 		}
+	}
+}
+
+// Each top-level (root-side) pipe close must drop its whole owner subtree,
+// including tombstones for intermediate pipes that never acquired, so owners
+// cannot grow with every delegation in a long session.
+func TestRootHostCloseSlotOwnerPrunesSubtreeWithoutGrowth(t *testing.T) {
+	root := &Config{}
+	ctx := context.Background()
+	for i := 0; i < 200; i++ {
+		h := &investigationHost{parent: root}
+		h.initSlotPath(&investigationSpec{})
+		if i%2 == 0 {
+			if err := h.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 2, Owner: h.slotOwner}); err != nil {
+				t.Fatalf("round %d top-level acquire: %v", i, err)
+			}
+			mid := "mid-" + h.slotOwner
+			if err := h.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 3, Owner: mid, Ancestors: []string{h.slotOwner}}); err != nil {
+				t.Fatalf("round %d nested acquire: %v", i, err)
+			}
+			// Intermediate pipe closes before it ever acquired a token.
+			h.handleSlotOwnerClosed("never-acquired-"+h.slotOwner, []string{h.slotOwner})
+		}
+		h.closeSlotOwner()
+		root.subtaskSlots.mu.Lock()
+		n := len(root.subtaskSlots.owners)
+		root.subtaskSlots.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("round %d left %d broker owners after top-level pipe close", i, n)
+		}
+	}
+	for depth := 2; depth <= 3; depth++ {
+		for i := 0; i < 3; i++ {
+			if err := root.subtaskSlots.acquirePipe(ctx, fmt.Sprintf("fresh-%d-%d", depth, i), nil, depth, root.backgroundLimit()); err != nil {
+				t.Fatalf("depth %d token %d leaked after prune: %v", depth, i, err)
+			}
+		}
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		err := root.subtaskSlots.acquirePipe(short, fmt.Sprintf("overflow-%d", depth), nil, depth, root.backgroundLimit())
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("depth %d cap drifted after prune: %v", depth, err)
+		}
+	}
+}
+
+// The broker tracks child owners in an index and prune deletes tombstones and
+// descendant tokens in one subtree walk instead of scanning all owners.
+func TestSubtaskSlotBrokerPruneDropsTombstonesAndChildIndex(t *testing.T) {
+	b := &subtaskSlotBroker{}
+	const base = 2
+	ctx := context.Background()
+	if err := b.acquirePipe(ctx, "root", nil, 2, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.acquirePipe(ctx, "mid", []string{"root"}, 3, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.acquirePipe(ctx, "deep", []string{"mid", "root"}, 4, base); err != nil {
+		t.Fatal(err)
+	}
+	b.closePipeOwner("gone", []string{"root"})
+	b.closePipeOwner("mid", []string{"root"})
+	b.mu.Lock()
+	_, tomb := b.owners["gone"]
+	_, midClosed := b.owners["mid"]
+	_, deepClosed := b.owners["deep"]
+	rootChildren := len(b.owners["root"].children)
+	b.mu.Unlock()
+	if !tomb || !midClosed || !deepClosed {
+		t.Fatalf("intermediate tombstones missing: gone=%v mid=%v deep=%v", tomb, midClosed, deepClosed)
+	}
+	if rootChildren != 2 {
+		t.Fatalf("root child index size = %d, want 2 (mid, gone)", rootChildren)
+	}
+	b.prunePipeOwner("root")
+	b.mu.Lock()
+	n := len(b.owners)
+	b.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("prune left %d owners", n)
+	}
+	for depth := 2; depth <= 4; depth++ {
+		for i := 0; i < 3; i++ {
+			if err := b.acquirePipe(ctx, fmt.Sprintf("fresh-%d-%d", depth, i), nil, depth, base); err != nil {
+				t.Fatalf("depth %d token %d leaked after prune: %v", depth, i, err)
+			}
+		}
+	}
+}
+
+// A root host must reject slot frames whose Owner/Ancestors chain does not end
+// at its own pipe owner. A sibling pipe cannot release, acquire under, or close
+// another host's tokens, and rejected frames leave no tombstones behind.
+func TestRootHostRejectsSlotFramesOutsideItsSubtree(t *testing.T) {
+	root := &Config{}
+	ctx := context.Background()
+	hA := &investigationHost{parent: root}
+	hA.initSlotPath(&investigationSpec{})
+	hB := &investigationHost{parent: root}
+	hB.initSlotPath(&investigationSpec{})
+	if hA.slotOwner == "" || hB.slotOwner == "" || hA.slotOwner == hB.slotOwner {
+		t.Fatal("hosts did not get distinct pipe owners")
+	}
+	for i := 0; i < 3; i++ {
+		if err := root.subtaskSlots.acquirePipe(ctx, hB.slotOwner, nil, 2, root.backgroundLimit()); err != nil {
+			t.Fatalf("sibling token %d: %v", i, err)
+		}
+	}
+	if err := hA.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_release", Depth: 2, Owner: hB.slotOwner}); !errors.Is(err, errSlotOwnerOutsideSubtree) {
+		t.Fatalf("sibling release err = %v, want errSlotOwnerOutsideSubtree", err)
+	}
+	if err := hA.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 3, Owner: "grand", Ancestors: []string{hB.slotOwner}}); !errors.Is(err, errSlotOwnerOutsideSubtree) {
+		t.Fatalf("sibling acquire err = %v, want errSlotOwnerOutsideSubtree", err)
+	}
+	if err := hA.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 3, Owner: hA.slotOwner, Ancestors: []string{hA.slotOwner}}); !errors.Is(err, errSlotOwnerOutsideSubtree) {
+		t.Fatalf("duplicated chain err = %v, want errSlotOwnerOutsideSubtree", err)
+	}
+	hA.handleSlotOwnerClosed(hB.slotOwner, nil)
+	hA.handleSlotOwnerClosed("grand", []string{hB.slotOwner})
+	hA.handleSlotOwnerClosed("bogus", []string{"unrelated-root"})
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	err := root.subtaskSlots.acquirePipe(short, hB.slotOwner, nil, 2, root.backgroundLimit())
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("sibling frames drained or closed B's tokens: %v", err)
+	}
+	root.subtaskSlots.mu.Lock()
+	_, grandExists := root.subtaskSlots.owners["grand"]
+	_, bogusExists := root.subtaskSlots.owners["bogus"]
+	_, bExists := root.subtaskSlots.owners[hB.slotOwner]
+	root.subtaskSlots.mu.Unlock()
+	if grandExists || bogusExists {
+		t.Fatalf("rejected frames created broker entries: grand=%v bogus=%v", grandExists, bogusExists)
+	}
+	if !bExists {
+		t.Fatal("sibling owner was removed or tombstoned")
+	}
+	if err := hB.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 3, Owner: "b-grand", Ancestors: []string{hB.slotOwner}}); err != nil {
+		t.Fatalf("owner host nested acquire rejected: %v", err)
+	}
+	if err := hA.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 3, Owner: "a-grand", Ancestors: []string{hA.slotOwner}}); err != nil {
+		t.Fatalf("own subtree acquire rejected: %v", err)
+	}
+	hA.handleSlotOwnerClosed("a-grand", []string{hA.slotOwner})
+	if err := hA.forwardSlotRequest(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: 3, Owner: "a-grand", Ancestors: []string{hA.slotOwner}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("closed intermediate owner acquire err = %v, want context.Canceled", err)
+	}
+	hA.closeSlotOwner()
+	hB.closeSlotOwner()
+	root.subtaskSlots.mu.Lock()
+	n := len(root.subtaskSlots.owners)
+	root.subtaskSlots.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("host close left %d broker owners", n)
 	}
 }

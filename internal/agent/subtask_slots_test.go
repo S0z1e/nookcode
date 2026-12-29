@@ -89,7 +89,7 @@ func TestSubtaskSlotBrokerEnforcesPerDepthBounds(t *testing.T) {
 	}
 
 	// Closing a top-level child subtree reclaims every nested slot it held.
-	b.closePipeOwner(owners[1]) // depth 3 owner holds 4 slots
+	b.closePipeOwner(owners[1], nil) // depth 3 owner holds 4 slots
 	for i := 0; i < 4; i++ {
 		fresh := fmt.Sprintf("fresh-depth-3-%d", i)
 		if err := b.acquirePipe(ctx, fresh, nil, 3, base); err != nil {
@@ -156,7 +156,7 @@ func TestSubtaskSlotBrokerConcurrentWaitersStillBounded(t *testing.T) {
 			}
 		}
 	}
-	b.closePipeOwner(owner)
+	b.closePipeOwner(owner, nil)
 	for depth := 2; depth <= 8; depth++ {
 		for i := 0; i < 4; i++ {
 			fresh := fmt.Sprintf("fresh-after-close-%d-%d", depth, i)

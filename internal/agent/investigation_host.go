@@ -37,7 +37,8 @@ type investigationHost struct {
 	writeMu       sync.Mutex
 	writer        *json.Encoder
 	relayHub      *providerRelayHub
-	slotOwner     string // unique pipe owner ID for slots acquired by this host's child
+	slotOwner     string      // unique pipe owner ID for slots acquired by this host's child
+	slotClosed    atomic.Bool // this host's pipe closed; late slot frames are rejected
 	slotMu        sync.Mutex
 	slotCancels   map[string]context.CancelFunc
 }
@@ -236,7 +237,7 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				h.cancelSlotRequest(req.TargetSlotID)
 				continue
 			case "subtask_slot_owner_closed":
-				h.handleSlotOwnerClosed(req.Owner)
+				h.handleSlotOwnerClosed(req.Owner, req.Ancestors)
 				continue
 			}
 			if dialog != nil {

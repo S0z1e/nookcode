@@ -57,22 +57,53 @@ func (h *investigationHost) closeSlotOwner() {
 	if h == nil || h.slotOwner == "" || h.parent == nil {
 		return
 	}
+	h.slotClosed.Store(true)
 	if h.parent.worker != nil {
-		h.parent.worker.send(investigationRequest{Kind: "subtask_slot_owner_closed", Owner: h.slotOwner})
+		h.parent.worker.send(investigationRequest{
+			Kind:      "subtask_slot_owner_closed",
+			Owner:     h.slotOwner,
+			Ancestors: append([]string(nil), h.parent.worker.slotPath...),
+		})
 		return
 	}
-	h.parent.subtaskSlots.closePipeOwner(h.slotOwner)
+	h.parent.subtaskSlots.prunePipeOwner(h.slotOwner)
 }
 
 // handleSlotOwnerClosed forwards an intermediate pipe closure toward the root
 // broker, which closes that owner and all nested owners beneath it.
-func (h *investigationHost) handleSlotOwnerClosed(owner string) {
+func (h *investigationHost) handleSlotOwnerClosed(owner string, ancestors []string) {
 	if owner == "" || h.parent == nil {
 		return
 	}
 	if h.parent.worker != nil {
-		h.parent.worker.send(investigationRequest{Kind: "subtask_slot_owner_closed", Owner: owner})
+		h.parent.worker.send(investigationRequest{Kind: "subtask_slot_owner_closed", Owner: owner, Ancestors: ancestors})
 		return
 	}
-	h.parent.subtaskSlots.closePipeOwner(owner)
+	if h.slotClosed.Load() || !h.slotChainOwned(owner, ancestors) {
+		return
+	}
+	h.parent.subtaskSlots.closePipeOwner(owner, ancestors)
+}
+
+// slotChainOwned reports whether the [owner, ancestors...] pipe-owner chain
+// ends at this host's own pipe owner. Root hosts only trust slot frames whose
+// chain is rooted at the pipe that delivered them, so one child cannot close,
+// drain or acquire tokens belonging to a sibling subtree.
+func (h *investigationHost) slotChainOwned(owner string, ancestors []string) bool {
+	if h == nil || h.slotOwner == "" || owner == "" {
+		return false
+	}
+	seen := map[string]struct{}{owner: {}}
+	last := owner
+	for _, id := range ancestors {
+		if id == "" {
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			return false
+		}
+		seen[id] = struct{}{}
+		last = id
+	}
+	return last == h.slotOwner
 }

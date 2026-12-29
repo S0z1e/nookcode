@@ -230,11 +230,12 @@
   parent can continue using tools while up to two background investigations
   are outstanding. A third launch returns a tool error without creating a child.
   The foreground slot remains available.
-- With a configured HTTP transport, up to two background provider calls and
-  one foreground child call may be outstanding. If a transport ignores
-  cancellation, its call continues to occupy that slot across turns until
-  it returns. A child that cannot obtain a transport slot within 250 ms
-  reports `child_transport_limit` before dispatch. Parent requests can continue.
+- Every child's provider calls are relayed through the supervisor and share
+  up to two background transport slots and one foreground slot, including the
+  default HTTP client. If a transport ignores cancellation, its call continues
+  to occupy that slot across turns until it returns. A child that cannot obtain
+  a transport slot within 250 ms reports `child_transport_limit` before
+  dispatch. Parent requests can continue.
 - The parent receives completed findings at model-step boundaries, in completion
   order. If the model proposes a final answer with investigations outstanding,
   the harness waits for the next finding and gives the model another step.
