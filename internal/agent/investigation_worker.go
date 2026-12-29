@@ -265,7 +265,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	}
 	c := &Config{
 		worker: p, selectedModel: s.SelectedModel, Client: s.Client, Exec: executor, Session: store,
-		Tools: defs, System: prompt,
+		System:   prompt,
 		MaxSteps: s.MaxSteps, ContextLimit: s.ContextLimit, MaxLLMAttempts: s.Attempts,
 		Headless: s.Headless, DenyInsteadOfPrompt: s.Deny, DoomLoopThreshold: s.Doom,
 		TraceRequests: s.Trace,
@@ -309,6 +309,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 			return reply.Approved, reply.err()
 		},
 	}
+	c.SetBaseTools(defs)
 	if s.HasContinuation {
 		c.ConfirmContinuation = func(req ContinuationRequest) (ContinuationDecision, error) {
 			req.SubtaskID = s.Invocation.ID

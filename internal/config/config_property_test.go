@@ -90,6 +90,7 @@ func makePopulatedFile(rng *rand.Rand, tag string) *File {
 		PromptCacheRetention:         "5m",
 		DisablePromptCache:           boolPtr(rng.Intn(2) == 0),
 		DeferredTools:                boolPtr(rng.Intn(2) == 0),
+		MountSearchedTools:           boolPtr(rng.Intn(2) == 0),
 		DisableSkillListing:          boolPtr(rng.Intn(2) == 0),
 		DisabledTools:                []string{"tool_" + tag},
 		EagerTools:                   []string{"eager_" + tag},
@@ -187,6 +188,7 @@ func TestPropertyMergeAlgebraAndIsolation(t *testing.T) {
 		*src.AnthropicMaxTokens = 1
 		*src.DisablePromptCache = !*src.DisablePromptCache
 		*src.DeferredTools = !*src.DeferredTools
+		*src.MountSearchedTools = !*src.MountSearchedTools
 		*src.DisableSkillListing = !*src.DisableSkillListing
 		src.DisabledTools[0] = "MUTATED"
 		src.EagerTools[0] = "MUTATED"

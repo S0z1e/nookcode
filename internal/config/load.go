@@ -234,6 +234,7 @@ func Merge(dst, src *File) {
 	overridePtrClone(&dst.DisablePromptCache, src.DisablePromptCache)
 	overridePtrClone(&dst.WebSearch, src.WebSearch)
 	overridePtrClone(&dst.DeferredTools, src.DeferredTools)
+	overridePtrClone(&dst.MountSearchedTools, src.MountSearchedTools)
 	overridePtrClone(&dst.DisableSkillListing, src.DisableSkillListing)
 	overridePtrClone(&dst.MCPLazyMount, src.MCPLazyMount)
 	overridePtrClone(&dst.MCPIdleMinutes, src.MCPIdleMinutes)

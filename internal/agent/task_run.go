@@ -27,8 +27,8 @@ type taskRun struct {
 	viewCache       promptViewCache
 	eagerSchemas    map[string]json.RawMessage
 	deferredSchemas map[string]json.RawMessage
-	eagerCount      int
-	deferredCount   int
+	toolsVersion    uint64
+	requestTools    *requestToolSnapshot
 	pending         []pendingJob
 	total           llm.Usage
 	lastText        string
@@ -192,8 +192,8 @@ func (t *taskRun) drainIfBlocked(recollect bool) (bool, error) {
 }
 
 func (t *taskRun) ensureToolIndex() {
-	toolsDefs, deferred := t.c.toolsIndexSnapshot()
-	if t.eagerSchemas != nil && t.eagerCount == len(toolsDefs) && t.deferredCount == len(deferred) {
+	toolsDefs, deferred, version := t.c.toolsIndexSnapshot()
+	if t.eagerSchemas != nil && t.toolsVersion == version {
 		return
 	}
 	t.eagerSchemas = make(map[string]json.RawMessage, len(toolsDefs))
@@ -204,21 +204,11 @@ func (t *taskRun) ensureToolIndex() {
 	for _, d := range deferred {
 		t.deferredSchemas[d.Function.Name] = d.Function.Parameters
 	}
-	t.eagerCount = len(toolsDefs)
-	t.deferredCount = len(deferred)
+	t.toolsVersion = version
 }
 
 func (t *taskRun) isEagerTool(name string) bool {
 	t.ensureToolIndex()
-	_, ok := t.eagerSchemas[name]
-	return ok
-}
-
-func (t *taskRun) isDeferredOrEagerTool(name string) bool {
-	t.ensureToolIndex()
-	if _, ok := t.deferredSchemas[name]; ok {
-		return true
-	}
 	_, ok := t.eagerSchemas[name]
 	return ok
 }
@@ -242,7 +232,7 @@ func (t *taskRun) maybeCompact() error {
 	if t.c.ContextLimit <= 0 {
 		return nil
 	}
-	est := t.c.contextTokens(t.promptView(), t.c.Tools)
+	est := t.c.contextTokens(t.promptView(), t.c.mountedToolsSnapshot())
 	budget := t.c.contextBudget()
 	if !t.c.compactThrash.allow(est, budget, t.c.ContextLimit) {
 		return nil
@@ -269,7 +259,7 @@ func (t *taskRun) maybeCompact() error {
 	}
 	t.msgs = compacted
 	t.viewCache.invalidate()
-	if t.c.contextTokens(t.promptView(), t.c.Tools) >= t.c.contextBudget() {
+	if t.c.contextTokens(t.promptView(), t.c.mountedToolsSnapshot()) >= t.c.contextBudget() {
 		err := fmt.Errorf("context still exceeds the budget after compaction; reduce the task, system prompt or tool definitions, or select a larger context window")
 		_, _, _ = t.fail(TerminalError, err)
 		return err
@@ -511,7 +501,7 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	}
 
 	argsJSON := tc.Function.Arguments
-	if !t.isEagerTool(tc.Function.Name) && !t.c.isSearchedDeferred(tc.Function.Name) {
+	if !t.toolCallAllowedInRequest(tc.Function.Name, argsJSON) {
 		t.denyUnloadedTool(*tc, argsJSON)
 		return toolSkipNext, nil
 	}
@@ -525,7 +515,7 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 			return toolSkipNext, nil
 		}
-		if !t.isEagerTool(targetName) && !t.c.isSearchedDeferred(targetName) {
+		if !t.proxyTargetAllowedInRequest(targetName) {
 			t.denyUnloadedTool(*tc, argsJSON)
 			return toolSkipNext, nil
 		}

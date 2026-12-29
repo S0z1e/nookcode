@@ -436,8 +436,8 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		ProviderName:          rp.key,
 		ConfigPath:            p.ConfigPath,
 		Exec:                  executor,
-		Tools:                 a.allTools,
 		DeferredTools:         deferredTools,
+		MountSearchedTools:    cfg.MountSearchedTools,
 		ToolMode:              agent.ToolModeDefault,
 		System:                system,
 		TraceRequests:         true,
@@ -451,6 +451,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		Headless:              p.Headless,
 		ContextLimit:          contextLimit,
 	}
+	a.Cfg.SetBaseTools(a.allTools)
 	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme

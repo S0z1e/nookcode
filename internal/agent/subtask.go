@@ -143,7 +143,7 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		return nil, errors.New("investigation requires a configured provider")
 	}
 	writable := wt != nil
-	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.Tools)
+	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.subtaskOfferedTools())
 	if limit, limited := c.EffectiveMaxSteps(); limited {
 		steps = min(steps, limit)
 	}
@@ -264,25 +264,26 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if err != nil {
 		return res, nil, false, nil, err
 	}
+	offered := c.toolsSnapshot()
 	member := strings.TrimSpace(args.Member)
 	if member != "" {
 		if err := session.ValidateTeamMemberName(member); err != nil {
 			return res, nil, false, nil, err
 		}
-		if !toolOffered(c.Tools, tools.TeamSendTool) {
+		if !toolOffered(offered, tools.TeamSendTool) {
 			return res, nil, false, nil, errors.New("member requires team mode; omit member or turn team mode on")
 		}
 		if member == teamLead {
 			return res, nil, false, nil, fmt.Errorf("member name %q is reserved for the lead", teamLead)
 		}
 	}
-	if strings.TrimSpace(args.TaskID) != "" && !toolOffered(c.Tools, tools.TeamTaskTool) {
+	if strings.TrimSpace(args.TaskID) != "" && !toolOffered(offered, tools.TeamTaskTool) {
 		return res, nil, false, nil, errors.New("task_id requires team mode; omit task_id or turn team mode on")
 	}
 	if args.KeepWorktree && !args.Writable {
 		return res, nil, false, nil, errors.New("keep_worktree requires writable=true")
 	}
-	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(c.Tools, "write") && !toolOffered(c.Tools, "edit") && !toolOffered(c.Tools, "bash"))) {
+	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(offered, "write") && !toolOffered(offered, "edit") && !toolOffered(offered, "bash"))) {
 		return res, nil, false, nil, errors.New("writable delegation is not available in read-only mode")
 	}
 	if args.Writable && c.Exec.UntrustedWorkspace {

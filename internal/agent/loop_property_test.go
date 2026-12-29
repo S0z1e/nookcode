@@ -105,13 +105,13 @@ func TestPropertyToolBatchPairingAndSessionReplay(t *testing.T) {
 				cfg := &Config{
 					Client:        &llm.Client{BaseURL: srv.URL, APIKey: "k", Model: "m", API: "chat"},
 					Exec:          exec,
-					Tools:         eager,
 					DeferredTools: deferred,
 					Session:       store,
 					Mode:          approvalmode.Auto,
 					TraceRequests: true,
 					OnEvent:       func(e Event) { events = append(events, e) },
 				}
+				cfg.SetBaseTools(eager)
 				// Deferred targets require a prior tool_search load.
 				if _, err := cfg.searchDeferredTools(`{"query":"read","limit":5}`); err != nil {
 					t.Fatal(err)

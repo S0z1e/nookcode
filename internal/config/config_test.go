@@ -848,4 +848,47 @@ func TestConfigExampleJSONValid(t *testing.T) {
 	if mdl.PromptCacheRetention != "5m" {
 		t.Fatalf("example-model PromptCacheRetention = %q, want 5m", mdl.PromptCacheRetention)
 	}
+	if f.MountSearchedTools == nil || !*f.MountSearchedTools {
+		t.Fatalf("config.example.json mountSearchedTools = %v, want explicit true", f.MountSearchedTools)
+	}
+}
+
+func TestMountSearchedToolsConfig(t *testing.T) {
+	dir := t.TempDir()
+	defaultPath := write(t, dir, "default.json", `{}`)
+	f, err := LoadExplicit(defaultPath)
+	if err != nil {
+		t.Fatalf("LoadExplicit(default): %v", err)
+	}
+	if f.MountSearchedTools != nil {
+		t.Fatalf("mountSearchedTools default = %v, want nil", *f.MountSearchedTools)
+	}
+
+	falsePath := write(t, dir, "false.json", `{"deferredTools": true, "mountSearchedTools": false}`)
+	f, err = LoadExplicit(falsePath)
+	if err != nil {
+		t.Fatalf("LoadExplicit(false): %v", err)
+	}
+	if f.MountSearchedTools == nil || *f.MountSearchedTools {
+		t.Fatalf("mountSearchedTools explicit false = %v, want false", f.MountSearchedTools)
+	}
+
+	overlayPath := write(t, dir, "overlay.json", `{"mountSearchedTools": true}`)
+	overlay, err := LoadExplicit(overlayPath)
+	if err != nil {
+		t.Fatalf("LoadExplicit(overlay): %v", err)
+	}
+	Merge(f, overlay)
+	if f.MountSearchedTools == nil || !*f.MountSearchedTools {
+		t.Fatalf("Merge mountSearchedTools = %v, want true", f.MountSearchedTools)
+	}
+	overlayFalsePath := write(t, dir, "overlay_false.json", `{"mountSearchedTools": false}`)
+	overlayFalse, err := LoadExplicit(overlayFalsePath)
+	if err != nil {
+		t.Fatalf("LoadExplicit(overlay_false): %v", err)
+	}
+	Merge(f, overlayFalse)
+	if f.MountSearchedTools == nil || *f.MountSearchedTools {
+		t.Fatalf("Merge mountSearchedTools override = %v, want false", f.MountSearchedTools)
+	}
 }

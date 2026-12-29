@@ -12,10 +12,11 @@ import (
 )
 
 type streamedStep struct {
-	assistant llm.Message
-	usage     llm.Usage
-	spent     llm.Usage
-	attempts  int
+	assistant    llm.Message
+	usage        llm.Usage
+	spent        llm.Usage
+	attempts     int
+	requestTools *requestToolSnapshot
 }
 
 // maxLLMAttempts returns the per-step LLM attempt budget.
@@ -176,9 +177,12 @@ func (c *Config) streamTurnStep(ctx context.Context, history, initialView []llm.
 				Content: nudge,
 			})
 		}
-		// Mount searched tools before building defs so this request's wire
-		// tools include them; defs comes from a toolsMu-guarded snapshot.
-		result, err := c.streamVisibleStep(ctx, request, c.mountedToolsSnapshot(), 0)
+		// Snapshot the request's wire tools and searched set together so the
+		// hard gate for this response is judged against request start, not
+		// against tools mounted by tool_search calls inside the response.
+		defs, snap := c.captureRequestTools()
+		result, err := c.streamVisibleStep(ctx, request, defs, 0)
+		result.requestTools = &snap
 		c.addObservedUsage(total, result.spent)
 		c.emit(Event{Kind: EventStepUsage, Usage: result.spent})
 		var runaway *llm.RunawayToolInputError

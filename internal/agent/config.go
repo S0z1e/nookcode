@@ -64,10 +64,15 @@ type Config struct {
 	Exec          *tools.Executor
 	Tools         []llm.ToolDef
 	DeferredTools []llm.ToolDef
+	// MountSearchedTools controls whether tool_search results are mounted into the
+	// wire tool list. Nil/true mounts them (default); false keeps the wire tool
+	// list immutable and leaves searched deferred tools callable via tool_call.
+	MountSearchedTools *bool
 	// Deferred tool schemas mounted via tool_search (see searched_tools.go).
 	toolsMu          sync.RWMutex
 	baseTools        []llm.ToolDef
 	baseToolsSet     bool
+	toolsVersion     uint64
 	searchedDeferred map[string]bool
 	System           string
 	modeMu           sync.RWMutex

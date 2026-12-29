@@ -177,9 +177,7 @@ func (c *Config) searchDeferredTools(argsJSON string) (tools.ToolResult, error) 
 		score int
 	}
 	var matches []scored
-	c.toolsMu.RLock()
-	deferred := slices.Clone(c.DeferredTools)
-	c.toolsMu.RUnlock()
+	deferred := c.deferredToolsSnapshot()
 	for _, d := range deferred {
 		nameLower := strings.ToLower(d.Function.Name)
 		descLower := strings.ToLower(d.Function.Description)
@@ -220,15 +218,23 @@ func (c *Config) searchDeferredTools(argsJSON string) (tools.ToolResult, error) 
 	type schemaEntry struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
-		Parameters  json.RawMessage `json:"parameters"`
+		Parameters  json.RawMessage `json:"parameters,omitempty"`
+		Note        string          `json:"note,omitempty"`
 	}
+	mounting := c.mountSearchedToolsEnabled()
 	out := make([]schemaEntry, 0, len(matches))
 	for _, m := range matches {
-		out = append(out, schemaEntry{
+		entry := schemaEntry{
 			Name:        m.def.Function.Name,
 			Description: m.def.Function.Description,
-			Parameters:  m.def.Function.Parameters,
-		})
+		}
+		if mounting {
+			entry.Note = "Schema is mounted in the tools list for the next request; call it directly on the next turn."
+		} else {
+			entry.Parameters = m.def.Function.Parameters
+			entry.Note = "Tool mounting is disabled; call this tool through tool_call with its name and arguments."
+		}
+		out = append(out, entry)
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {

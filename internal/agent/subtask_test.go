@@ -589,7 +589,9 @@ func TestSubtaskIsolatesPromptCacheAndPreservesParentTrace(t *testing.T) {
 
 func TestDelegateViaToolCallProxyUnwrapsArgsAndPreservesWireFormat(t *testing.T) {
 	c := subtaskConfig(t)
-	c.Tools, c.DeferredTools = PartitionDeferredTools(ToolDefs(), nil)
+	eager, deferred := PartitionDeferredTools(ToolDefs(), nil)
+	c.SetDeferredTools(deferred)
+	c.SetBaseTools(eager)
 	if _, err := c.searchDeferredTools(`{"query":"delegate","limit":5}`); err != nil {
 		t.Fatal(err)
 	}

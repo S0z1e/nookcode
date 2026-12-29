@@ -187,13 +187,13 @@ func hasAnchoredJob(msgs []llm.Message) bool {
 }
 
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
-	out := stoppedResultsView(session.RepairToolBatches(msgs))
+	out := stoppedResultsView(session.RepairToolBatches(withoutSearchedToolsMessages(msgs)))
 	truncateToolResultsInPlace(out, toolResultMaxChars)
 	return c.decoratePromptView(out)
 }
 
 func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
-	out := truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars)
+	out := truncateToolResults(stoppedResultsView(withoutSearchedToolsMessages(repaired)), toolResultMaxChars)
 	return c.decoratePromptView(out)
 }
 

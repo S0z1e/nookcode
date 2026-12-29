@@ -28,6 +28,7 @@
     "apiKey": "$BRAVE_API_KEY"
   },
   "deferredTools": true,
+  "mountSearchedTools": true,
   "disabledTools": [],
   "eagerTools": [],
   "bashOutputInlineMaxBytes": 8192,

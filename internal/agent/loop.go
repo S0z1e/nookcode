@@ -22,7 +22,7 @@ func (c *Config) validateArgs(name, args string) error {
 			return toolargs.Validate(def.Function.Parameters, args)
 		}
 	}
-	for _, def := range c.DeferredTools {
+	for _, def := range c.deferredToolsSnapshot() {
 		if def.Function.Name == name {
 			return toolargs.Validate(def.Function.Parameters, args)
 		}
@@ -160,6 +160,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 		t.msgs = msgsAfterStep
 		assistant, usage, attempts := result.assistant, result.usage, result.attempts
+		t.requestTools = result.requestTools
 		if err != nil {
 			wrapped := fmt.Errorf("step %d: %w", step+1, err)
 			if attempts > 1 {
@@ -257,7 +258,8 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 
 // graceClosingInstruction formats the final user message appended for a grace
 // call. Keeping closing instructions in the appended user message (rather than
-// mutating msgs[0] or stripping c.Tools) preserves the live prompt KV cache.
+// mutating msgs[0] or changing c.Tools) preserves the live prompt KV cache;
+// mountSearchedTools controls the separate tool_search mounting trade-off.
 func graceClosingInstruction(instruction string, isWorker bool) string {
 	text := strings.TrimSpace(instruction)
 	if isWorker {
@@ -281,7 +283,9 @@ func graceClosingInstruction(instruction string, isWorker bool) string {
 }
 
 // graceCall makes one final wrap-up call after the step cap (or a blocked turn).
-// It keeps msgs[0] and c.Tools immutable to preserve the warm prompt KV cache,
+// It leaves msgs[0] and the current wire c.Tools unchanged to preserve the warm
+// prompt KV cache (mountSearchedTools=false keeps tools immutable across
+// searches; the default true grows them only on tool_search, never here),
 // instructs the model in the appended user message not to call tools, and never
 // executes any tool calls returned in the response.
 func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction string, guidanceState *guidanceTurn) (string, llm.Usage, error) {

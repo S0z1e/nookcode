@@ -192,6 +192,11 @@ type File struct {
 	// DeferredTools moves non-core built-in tools and external MCP tools into a
 	// static deferred registry accessed via tool_search and tool_call.
 	DeferredTools *bool `json:"deferredTools,omitempty"`
+	// MountSearchedTools controls whether deferred tools returned by tool_search
+	// are mounted into the wire tool list for the next request. Nil/true mounts
+	// them (default); false keeps the wire tool list immutable and leaves
+	// searched tools callable through tool_call.
+	MountSearchedTools *bool `json:"mountSearchedTools,omitempty"`
 	// EagerTools keeps matching tools (exact name or prefix ending with "*")
 	// registered directly on the wire even when deferredTools is enabled.
 	EagerTools []string `json:"eagerTools,omitempty"`

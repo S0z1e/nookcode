@@ -173,11 +173,11 @@ func TestRegressionSyncWireArgsDeferredByGuidanceMemoryDiskParity(t *testing.T) 
 	cfg := &Config{
 		Client:        &llm.Client{BaseURL: srv.URL, APIKey: "k", Model: "m", API: "chat"},
 		Exec:          exec,
-		Tools:         eager,
 		DeferredTools: deferred,
 		Session:       store,
 		Mode:          approvalmode.Auto,
 	}
+	cfg.SetBaseTools(eager)
 	task := llm.Message{Role: "user", Kind: "task", Content: "write sub/out.txt"}
 	if err := store.Append(task); err != nil {
 		t.Fatal(err)

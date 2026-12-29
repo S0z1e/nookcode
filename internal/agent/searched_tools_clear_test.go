@@ -77,18 +77,43 @@ func TestSearchedToolsKindExcludedFromSummaryAndPromptViewSafe(t *testing.T) {
 		t.Fatalf("compacted history searched_tools count = %d, want 1", metaCount)
 	}
 
-	// Live prompt view keeps the metadata block intact.
-	foundMeta := false
-	for _, m := range c.promptView(history) {
-		if m.Kind == searchedToolsKind {
-			foundMeta = true
-			if m.Content != `["mcp__demo__echo"]` {
-				t.Fatalf("searched_tools content modified in prompt view: %q", m.Content)
+	// Persisted history keeps the metadata record for restore; provider-facing
+	// prompt views must never show the raw searched_tools JSON to the model.
+	persistedMeta := 0
+	for _, m := range history {
+		if m.Kind == searchedToolsKind && m.Content == `["mcp__demo__echo"]` {
+			persistedMeta++
+		}
+	}
+	if persistedMeta != 1 {
+		t.Fatal("persisted history lost or altered searched_tools metadata")
+	}
+	for name, view := range map[string][]llm.Message{
+		"promptView":         c.promptView(history),
+		"promptViewRepaired": c.promptViewRepaired(history),
+	} {
+		for _, m := range view {
+			if m.Kind == searchedToolsKind {
+				t.Fatalf("searched_tools metadata leaked into %s", name)
 			}
 		}
 	}
-	if !foundMeta {
-		t.Fatal("searched_tools metadata missing from promptView")
+	for name, view := range map[string][]llm.Message{
+		"compacted promptView":         c.promptView(out),
+		"compacted promptViewRepaired": c.promptViewRepaired(out),
+	} {
+		for _, m := range view {
+			if m.Kind == searchedToolsKind {
+				t.Fatalf("searched_tools metadata leaked into %s", name)
+			}
+		}
+	}
+	// Restoring from persisted history (which still carries the metadata record)
+	// must remount the searched tool.
+	restored := deferredSearchConfig(t, t.TempDir())
+	restored.RestoreSearchedTools(out)
+	if !restored.isSearchedDeferred("mcp__demo__echo") || !toolOffered(restored.Tools, "mcp__demo__echo") {
+		t.Fatal("RestoreSearchedTools failed to restore from persisted history")
 	}
 }
 

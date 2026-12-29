@@ -15,7 +15,8 @@ func deferredSearchConfig(t *testing.T, root string) *Config {
 	t.Helper()
 	all := append(ToolDefs(), llm.Tool("mcp__demo__echo", "Echo text back from demo MCP server.", `{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`))
 	eager, deferred := PartitionDeferredToolsWithCore(all, []string{"read", "glob"}, nil)
-	c := &Config{Exec: &tools.Executor{Root: root}, Tools: eager, DeferredTools: deferred, Mode: approvalmode.Auto, MaxSteps: 10}
+	c := &Config{Exec: &tools.Executor{Root: root}, DeferredTools: deferred, Mode: approvalmode.Auto, MaxSteps: 10}
+	c.SetBaseTools(eager)
 	return c
 }
 

@@ -489,9 +489,9 @@ func (c *Config) needsCompact(msgs []llm.Message) bool {
 
 type checkpointPreparation struct {
 	guidance *guidanceTurn
-	// The grace call keeps c.Tools immutable for cache stability; its closing
-	// instruction still counts against the prompt budget alongside c.Tools,
-	// without being saved in the transcript.
+	// The grace call leaves current wire c.Tools unchanged for cache stability
+	// (mountSearchedTools=false keeps it immutable across searches); its closing
+	// instruction counts against the prompt budget without joining the transcript.
 	closing *llm.Message
 	// skipFork disables the prefix-preserving forked summary call when the live
 	// prefix has already overflowed the provider's context window.
