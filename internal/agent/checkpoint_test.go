@@ -27,7 +27,7 @@ func appendFixtureBatch(msgs []llm.Message, i, size int) []llm.Message {
 }
 
 func TestPromptViewIsAppendOnlyUntilCheckpoint(t *testing.T) {
-	cfg := &Config{}
+	cfg := &Config{ToolOutputPruning: newBool(false)}
 	msgs := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
 	previous := cfg.promptView(msgs)
 	for i := 0; i < 100; i++ {
@@ -248,7 +248,7 @@ func TestGraceCheckpointUsageIncludesFinalAttempt(t *testing.T) {
 }
 
 func TestCheckpointRewriteFrequency(t *testing.T) {
-	cfg := &Config{ContextLimit: DefaultContextLimit}
+	cfg := &Config{ContextLimit: DefaultContextLimit, ToolOutputPruning: newBool(false)}
 	msgs := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
 	checkpoints := 0
 	for i := 0; i < 100; i++ {
@@ -300,7 +300,7 @@ func TestCheckpointKeepsWireRequestsStableBetweenRewrites(t *testing.T) {
 		fmt.Fprintf(w, "data: {\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n", input)
 	}))
 	defer srv.Close()
-	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, Model: "mock", APIKey: "fake"}, Exec: &tools.Executor{Root: root}, Tools: defs, Mode: "auto", MaxSteps: -1, ContextLimit: DefaultContextLimit, TraceRequests: true,
+	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, Model: "mock", APIKey: "fake"}, Exec: &tools.Executor{Root: root}, Tools: defs, Mode: "auto", MaxSteps: -1, ContextLimit: DefaultContextLimit, TraceRequests: true, ToolOutputPruning: newBool(false),
 		OnEvent: func(e Event) {
 			if e.Request != nil {
 				traces = append(traces, *e.Request)
@@ -414,7 +414,7 @@ func TestBlockedGraceCheckpointIncludesDrainedJob(t *testing.T) {
 }
 
 func TestPruneCheckpointReclaimsDeepHeadroom(t *testing.T) {
-	cfg := &Config{ContextLimit: 50000}
+	cfg := &Config{ContextLimit: 50000, ToolOutputPruning: newBool(false)}
 	budget := cfg.contextBudget()
 	reclaimTarget := budget * 7 / 20
 	acceptCeiling := budget * 3 / 5
@@ -494,7 +494,7 @@ func TestPruneCheckpointAcceptsBetweenReclaimTargetAndCeiling(t *testing.T) {
 }
 
 func TestPruneCheckpointPreservesProtectedOutputsAndRequiresChange(t *testing.T) {
-	cfg := &Config{ContextLimit: 60000}
+	cfg := &Config{ContextLimit: 60000, ToolOutputPruning: newBool(false)}
 	budget := cfg.contextBudget()
 	reclaimTarget := budget * 7 / 20
 	acceptCeiling := budget * 3 / 5

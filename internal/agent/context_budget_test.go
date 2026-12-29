@@ -12,6 +12,7 @@ import (
 	"nook/internal/tools"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,7 +47,7 @@ func TestCompactsInsideToolLoop(t *testing.T) {
 				t.Errorf("active task lost: %+v", request.Messages)
 			}
 			saved, err := session.Load(store.ID)
-			if err != nil || len(saved) != 3 || saved[0].Content != "read f" || saved[2].Kind != "checkpoint" {
+			if err != nil || len(saved) < 3 || saved[0].Content != "read f" || saved[1].Kind != "summary" || saved[len(saved)-1].Kind != "checkpoint" {
 				t.Errorf("checkpoint = %+v, %v", saved, err)
 			}
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"done"}}]}`+"\n\n")
@@ -54,7 +55,7 @@ func TestCompactsInsideToolLoop(t *testing.T) {
 		fmt.Fprint(w, `data: {"usage":{"prompt_tokens":8000,"completion_tokens":1,"total_tokens":8001}}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer srv.Close()
-	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock"}, Exec: &tools.Executor{Root: root}, Tools: ToolDefs(), Mode: "auto", ContextLimit: 10000, CompactHistory: func(ctx context.Context, h []llm.Message) (string, llm.Usage, error) {
+	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock"}, Exec: &tools.Executor{Root: root}, Tools: ToolDefs(), Mode: "auto", ContextLimit: 10000, CompactGapPass: newBool(false), CompactHistory: func(ctx context.Context, h []llm.Message) (string, llm.Usage, error) {
 		compacts++
 		return "summary", llm.Usage{TotalTokens: 5}, nil
 	}}
@@ -87,7 +88,7 @@ func TestAutomaticCompactionRetainsCurrentTurnSnapshotAndSteering(t *testing.T) 
 	}
 	cfg := &Config{CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) { return "summary", llm.Usage{}, nil }}
 	out, _, err := cfg.compactInLoop(context.Background(), msgs, nil)
-	if err != nil || len(out) != 6 || out[0].Kind != "checkpoint" || out[1].Content != task.Content || out[3].Kind != "checkpoint" || out[4].Kind != "turn_context" || out[4].Content != snapshot.Content || out[5].Kind != "steering" || out[5].Content != update.Content {
+	if err != nil || len(out) != 7 || out[0].Kind != "checkpoint" || out[1].Content != task.Content || out[3].Kind != userHardRulesKind || out[4].Kind != "checkpoint" || out[5].Kind != "turn_context" || out[5].Content != snapshot.Content || out[6].Kind != "steering" || out[6].Content != update.Content {
 		t.Fatalf("compacted=%+v err=%v", out, err)
 	}
 }
@@ -153,7 +154,7 @@ func TestRunCompactionRetriesTransientFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 	var events []Event
-	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock"}, Session: store, ContextLimit: 10000, LastPromptTokens: 8000, OnEvent: func(e Event) { events = append(events, e) }}
+	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock"}, Session: store, ContextLimit: 10000, LastPromptTokens: 8000, CompactGapPass: newBool(false), OnEvent: func(e Event) { events = append(events, e) }}
 	text, _, err := cfg.Run(context.Background(), []llm.Message{task})
 	if err != nil || text != "verification complete" || calls.Load() != 3 {
 		t.Fatalf("Run = %q, %v; calls = %d; transient compaction failure ended the turn", text, err, calls.Load())
@@ -162,7 +163,7 @@ func TestRunCompactionRetriesTransientFailure(t *testing.T) {
 		t.Fatal("compaction retry was not observable")
 	}
 	saved, err := session.Load(store.ID)
-	if err != nil || len(saved) != 4 || saved[0].Content != task.Content || saved[1].Kind != "summary" || saved[2].Kind != "checkpoint" {
+	if err != nil || len(saved) < 4 || saved[0].Content != task.Content || saved[1].Kind != "summary" || !slices.ContainsFunc(saved, func(m llm.Message) bool { return m.Kind == "checkpoint" }) {
 		t.Fatalf("recovered checkpoint = %+v, %v", saved, err)
 	}
 }

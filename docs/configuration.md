@@ -262,6 +262,91 @@ overrides require workspace trust, omitted or `null` values inherit
 from the global file or default, and validation runs on the merged
 configuration.
 
+## Context compaction threshold
+
+`compactThreshold` is the fraction of the context window that triggers
+automatic compaction (default `0.7`). Omit it, set it to `null`, or set it
+to `0` to use `0.7`. Any other value must satisfy `0 < compactThreshold < 1`;
+out-of-range values (negative, `1` or above) fail configuration validation.
+
+
+## Tool output pruning (`toolOutputPruning`)
+
+`toolOutputPruning` is an optional boolean (`null`/omitted = `true`). It performs
+conservative, non-destructive pruning of old tool outputs **only in the rendered
+prompt view**: the in-memory and on-disk session transcript keeps full tool
+outputs. Setting `false` disables this daily cleanup; the pressure-triggered
+`pruneCheckpoint` logic at the context budget boundary is unchanged.
+
+Daily cleanup only replaces a tool output when all rules hold:
+
+- It is outside **both** conservative protection windows (the union of the newest
+  **8** tool results and tool results within the newest **16K characters** of tool
+  output).
+- The single tool output is longer than **600 characters** and is not already a
+  placeholder.
+- The batch of candidates to prune saves at least **8000 characters** in total
+  (avoids frequent prefix rewrites for tiny savings). Already-replaced placeholders
+  are deterministic and never re-wrapped.
+- Exempt results: tool errors (`ToolError`), subtask receipts
+  (`SubtaskResultKind`), stopped-job/failure observations, `ask_user`,
+  `send_message`, `delegate`, `subagent`, `list_agents`, `wait_agent`, and
+  `team_task*` / `team_*` coordination tools.
+- The placeholder is
+  `[earlier tool output cleared to save context: N chars; output file: <path>]`
+  (the `; output file: ...` part is included only when `Observation.OutputFile`
+  is available). `promptViewCache` re-renders when new messages arrive while this
+  is enabled so protection windows and cache state stay consistent.
+
+
+## Compaction summary, user hard rules & gap pass
+
+Built-in compaction summaries (`summarizeFlat` and `summarizeFork` share one
+instruction block) use six fixed **English** Markdown headings in order:
+`## Goal`, `## Constraints & Preferences`, `## Progress` (`### Done`,
+`### In Progress`, `### Blocked`), `## Key Decisions`, `## Next Steps`,
+`## Critical Context`. The summary body is written in the conversation's main
+language while file paths, function names, commands, error strings, config keys,
+and user quotes stay verbatim. `Constraints & Preferences` holds only
+user-spoken preferences and soft constraints — never AGENTS.md/CLAUDE.md or system
+prompt rules. Tool activity is condensed as `tool -> purpose -> decisive
+result/error` (tool results are bounded to ~800 head + ~400 tail characters in
+the summary prompt). On the second and later compactions the previous summary is
+passed inside `<previous-summary>` for incremental merging.
+
+- **Mechanical `<user-hard-rules>`**: code (not the summary model) collects the
+  first real user instruction and user messages containing hard-rule markers
+  (`必须`, `不准`, `不得`, `禁止`, `不要`, `不能`, `优先`, `记住`, `很重要`, `一定要`,
+  `务必`, `must`, `never`, `do not`, `always`, etc.), normalizes whitespace,
+  deduplicates, and places `<user-hard-rules>` in its own user message immediately
+  after the summary message. Individual rules are **never cut mid-sentence**; if
+  the item/byte budget caps the block, only an omitted-count line is added.
+  Previous `<user-hard-rules>` blocks are merged back in on every compaction so
+  early rules survive repeated compactions. It is a non-tool user message so tool
+  output pruning never removes it.
+- **Persona preservation**: `<nookchat_role_context>...</nookchat_role_context>`
+  found in user messages is also kept verbatim in a baseline user message and
+  survives repeated compactions. `system.md` stays minimal.
+- **Truncated summary protection**: if the summary response stops at its output
+  token limit (`length` / `max_tokens` / `incomplete`), the incomplete draft is
+  discarded and never installed. Compaction emits a notice and falls back to a
+  safe non-summary path (LLM-free `pruneCheckpoint` if it fits, otherwise the
+  previous summary or structured checkpoint facts plus code-attached hard rules
+  and role context).
+- **`compactGapPass`** (optional boolean, `null`/omitted = `true`): after a
+  non-empty, non-truncated summary is produced — across `CompactHistory`,
+  `summarizeFlat`, and `summarizeFork` — code extracts identifiers (paths,
+  symbols, flags, URLs, IDs) and short user rule lines from the summary input and
+  checkpoint and keeps only those **not appearing verbatim** in `summary` (up to
+  20 candidates). If none are missing, no LLM call is made. Otherwise one
+  tool-free, `low` reasoning-effort, 25s-timeout LLM call returns a concise
+  supplementary bullet list (or `NONE`). Its token usage is added to the
+  compaction usage. Any timeout, error, empty/oversized/malformed reply falls back
+  to a bounded code-built list of the missing items so compaction never fails.
+  Setting `compactGapPass: false` skips the LLM gap audit entirely while keeping
+  the code-attached `<user-hard-rules>` and checkpoint blocks.
+
+
 ## Declarative Shell Hooks
 
 Configure zero-code shell hooks under `hooks` for lifecycle events:
@@ -316,7 +401,7 @@ Enable or customize the `websearch` tool by configuring a provider (`brave`,
 
 ## Tool Loading & Context Optimization
 
-To reduce initial prompt token overhead—especially when many MCP servers or built-in tools are present—`nookcode` supports tool filtering and a **static deferred tool proxy** that keeps the wire `tools` array immutable across turns (preserving Prompt KV Cache across all providers):
+To reduce initial prompt token overhead—especially when many MCP servers or built-in tools are present—`nookcode` supports tool filtering and a **deferred tool registry** backed by `tool_search` and `tool_call`:
 
 ```json
 {
@@ -329,7 +414,11 @@ To reduce initial prompt token overhead—especially when many MCP servers or bu
 ```
 
 - **`disabledTools`**: Array of tool names or `*`-suffixed prefixes (e.g. `"memory"`, `"mcp__foo__*"`) to completely omit from registration and execution. When `"memory"` is disabled, `nookcode` also skips injecting the built-in `~/.nook/memory/` `PromptIndex` into the system prompt.
-- **`deferredTools`**: When `true`, non-core built-in tools (`lsp`, `delegate`, `apply_patch`, `webfetch`, `websearch`, `todo_write`, `ask_user`, `read_guidance`, etc.) and external MCP tools are moved into a deferred registry. The system prompt receives a compact one-line-per-tool directory, and the wire registers two fixed proxy tools: `tool_search(query, limit)` (returns full JSON schemas on demand) and `tool_call(name, arguments)` (unwraps and executes the target tool through the full `ToolMode`, plugin hook, `PreToolUse` hook, and approval pipeline).
+- **`deferredTools`**: When `true`, non-core built-in tools (`lsp`, `delegate`, `apply_patch`, `webfetch`, `websearch`, `todo_write`, `ask_user`, `read_guidance`, etc.) and external MCP tools are moved into a deferred registry. The system prompt receives a compact one-line-per-tool directory, and the wire registers `tool_search(query, limit)` and `tool_call(name, arguments)`. **Loading rule (hard gate):** a deferred tool can only be called after `tool_search` returns its schema.
+  - A successful `tool_search` mounts the returned tool schemas into the wire `tools` array (deduplicated, append-only in deterministic order). From the next step onward those tools can be called **directly** by name or via `tool_call`.
+  - Calling an unsearched deferred tool directly **or** through `tool_call` is rejected before hooks/approval/execution with `Tool "X" has not been loaded via tool_search. Call tool_search first to load its schema.` Tools not in the deferred registry (e.g. filtered out by plan mode) keep the normal not-available rejection. Eager tools and `tool_search` itself are unaffected.
+  - Loaded schemas stay in `c.Tools` across context compaction (no need for the summary model to copy schemas), are rebuilt on `--resume` / session load by re-scanning historical `tool_search` results against the current `DeferredTools` list (ignoring disabled/removed tools and zero-match results), and are cleared along with `searchedDeferred` on `/clear` or a new session (restoring the base wire tool list, never leaking loaded tools past `/clear`).
+  - **KV cache note:** the initial `tools` array stays stable across turns until a new search mounts tools not previously loaded. The first request after mounting new tools extends the `tools` array (a one-time prefix cache miss from the tools section onward); repeat searches that find only already-mounted tools do not rewrite `c.Tools` or trigger that miss.
 - **`coreTools`**: Optional override for the default 7 eager built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `load_skill`) when `deferredTools` is enabled. For minimal chat/assistant roles, set e.g. `["read", "bash", "load_skill"]`.
 - **`eagerTools`**: Additional tool names or `*`-suffixed prefixes kept directly on the wire even when `deferredTools` is enabled (e.g. high-frequency host MCP tools).
 - **`disableSkillListing`**: When `true`, omits the auto-injected `.agents/skills/` listing from the system prompt (useful when an embedding host app injects its own skill list).

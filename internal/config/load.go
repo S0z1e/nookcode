@@ -237,6 +237,9 @@ func Merge(dst, src *File) {
 	overridePtrClone(&dst.DisableSkillListing, src.DisableSkillListing)
 	overridePtrClone(&dst.MCPLazyMount, src.MCPLazyMount)
 	overridePtrClone(&dst.MCPIdleMinutes, src.MCPIdleMinutes)
+	overridePtrClone(&dst.CompactThreshold, src.CompactThreshold)
+	overridePtrClone(&dst.ToolOutputPruning, src.ToolOutputPruning)
+	overridePtrClone(&dst.CompactGapPass, src.CompactGapPass)
 
 	overrideSlice(&dst.DisabledTools, src.DisabledTools)
 	overrideSlice(&dst.EagerTools, src.EagerTools)

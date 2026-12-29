@@ -28,7 +28,7 @@ func guidanceFixture(t *testing.T) *Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Config{Exec: &tools.Executor{Root: i.Path, Guidance: guidance.ForWorkspace(i)}, Tools: ToolDefs(), Mode: "auto", MaxSteps: 10}
+	return &Config{Exec: &tools.Executor{Root: i.Path, Guidance: guidance.ForWorkspace(i)}, Tools: ToolDefs(), Mode: "auto", MaxSteps: 10, CompactGapPass: newBool(false)}
 }
 
 func putGuidanceFixture(t *testing.T, root, path, text string) string {

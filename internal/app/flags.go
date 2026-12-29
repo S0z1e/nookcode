@@ -252,6 +252,13 @@ func parseEnvInt(envName string) (int, bool) {
 	return n, true
 }
 
+func resolveCompactThreshold(cfgVal *float64) float64 {
+	if cfgVal == nil || *cfgVal <= 0 {
+		return 0
+	}
+	return *cfgVal
+}
+
 func parsePositiveEnvInt(envName string) (int, bool) {
 	n, ok := parseEnvInt(envName)
 	if !ok || n <= 0 {

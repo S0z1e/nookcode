@@ -116,7 +116,7 @@ func BuildDeferredDirectory(deferred []llm.ToolDef) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\nDeferred tools (call tool_search to inspect full JSON schema, then tool_call to invoke):\n")
+	b.WriteString("\n\nDeferred tools (call tool_search first to load full JSON schemas onto the tool list, then call the loaded tools directly or via tool_call):\n")
 	for i, d := range deferred {
 		summary := firstSentence(d.Function.Description, 100)
 		var line string
@@ -231,6 +231,11 @@ func (c *Config) searchDeferredTools(argsJSON string) (tools.ToolResult, error) 
 	if err != nil {
 		return tools.ToolResult{}, err
 	}
+	names := make([]string, len(out))
+	for i, entry := range out {
+		names[i] = entry.Name
+	}
+	c.recordSearchedDeferred(names)
 	return tools.ToolResult{Text: string(raw)}, nil
 }
 

@@ -398,11 +398,12 @@ func (u geminiUsageMetadata) toUsage() Usage {
 
 func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []ToolDef, onText func(string), onDone func(Message, Usage), onThinking func(string)) error {
 	sys, contents := toGeminiContents(messages)
+	maxTokens, effort := c.generationFor(ctx)
 	req := geminiRequest{
 		SystemInstruction: sys,
 		Contents:          contents,
 		Tools:             toGeminiTools(tools),
-		GenerationConfig:  buildGeminiGenerationConfig(c.MaxTokens, c.Effort, c.SamplingParams),
+		GenerationConfig:  buildGeminiGenerationConfig(maxTokens, effort, c.SamplingParams),
 	}
 	body, err := json.Marshal(req)
 	if err != nil {

@@ -70,11 +70,12 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 		PromptCacheKey:       c.PromptCacheKey,
 		PromptCacheRetention: c.PromptCacheRetention,
 	}
-	if c.MaxTokens > 0 {
-		req.MaxTokens = &c.MaxTokens
+	maxTokens, effort := c.generationFor(ctx)
+	if maxTokens > 0 {
+		req.MaxTokens = &maxTokens
 	}
-	if c.Effort != "" {
-		req.ReasoningEffort = c.Effort
+	if effort != "" {
+		req.ReasoningEffort = effort
 	}
 	resp, cancel, err := c.postStreamRequest(ctx, req)
 	if err != nil {

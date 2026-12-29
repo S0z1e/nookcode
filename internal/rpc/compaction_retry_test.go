@@ -189,11 +189,11 @@ func TestCompactedEventManual(t *testing.T) {
 
 	d.send(map[string]any{"id": "c1", "type": "compact"})
 	ev := d.waitFor("compacted", 5*time.Second)
-	if ev["messages"] != float64(3) {
-		t.Fatalf("compacted messages = %v, want 3", ev["messages"])
+	if ev["messages"] != float64(4) {
+		t.Fatalf("compacted messages = %v, want 4 (task, summary, user_hard_rules, checkpoint)", ev["messages"])
 	}
-	if ev["summary_tokens"] != float64(5) {
-		t.Fatalf("compacted summary_tokens = %v, want 5", ev["summary_tokens"])
+	if ev["summary_tokens"] != float64(10) { // summary (5) + gap audit (5)
+		t.Fatalf("compacted summary_tokens = %v, want 10 (summary + gap audit)", ev["summary_tokens"])
 	}
 	if ev["compact_mode"] != "summary_fork" && ev["compact_mode"] != "summary_flat" {
 		t.Fatalf("compacted compact_mode = %v, want summary_fork or summary_flat", ev["compact_mode"])
@@ -210,8 +210,8 @@ func TestCompactedEventManual(t *testing.T) {
 	}
 	data := d.query(t, "h1", "history", nil)
 	msgs, _ := data["messages"].([]any)
-	if len(msgs) != 3 {
-		t.Fatalf("post-compact history = %d messages, want 3", len(msgs))
+	if len(msgs) != 4 {
+		t.Fatalf("post-compact history = %d messages, want 4 (including <user-hard-rules>)", len(msgs))
 	}
 	only, _ := msgs[1].(map[string]any)
 	if only["role"] != "user" || !strings.Contains(fmt.Sprintf("%v", only["content"]), "Previous conversation summary:") {
@@ -251,8 +251,8 @@ func TestCompactedEventAuto(t *testing.T) {
 	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Say hello"})
 	d.waitFor("response", 5*time.Second)
 	ev := d.waitFor("compacted", 5*time.Second)
-	if ev["messages"] != float64(4) || ev["summary_tokens"] != float64(5) {
-		t.Fatalf("compacted = %v, want messages 4 summary_tokens 5", ev)
+	if ev["messages"] != float64(5) || ev["summary_tokens"] != float64(10) {
+		t.Fatalf("compacted = %v, want messages 5 (incl. user_hard_rules) summary_tokens 10 (summary + gap audit)", ev)
 	}
 	d.waitFor("agent_settled", 5*time.Second)
 	d.quit(t)

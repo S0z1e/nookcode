@@ -499,13 +499,13 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 			InputSchema: t.Function.Parameters,
 		})
 	}
-	maxTokens := c.OutputTokenLimit()
+	maxTokens, effort := c.anthropicGenerationFor(ctx)
 	anthReq := anthropicRequest{
 		Model: c.Model, MaxTokens: maxTokens, System: system,
 		Messages: anthMsgs, Tools: atools, Stream: true,
 	}
 	applyAnthropicCacheControl(&anthReq, c.anthropicCacheControl())
-	if c.Effort != "" {
+	if effort != "" {
 		mode := c.Thinking
 		if mode == "" {
 			mode = anthropicThinkingMode(c.Model)
@@ -514,12 +514,12 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 		if mode == "adaptive" {
 			anthReq.OutputConfig = &struct {
 				Effort string `json:"effort"`
-			}{c.Effort}
+			}{effort}
 		} else {
 			if maxTokens <= 1024 {
 				return fmt.Errorf("Anthropic enabled thinking requires maxTokens greater than 1024")
 			}
-			anthReq.Thinking.BudgetTokens = effortThinkingBudget(c.Effort, maxTokens)
+			anthReq.Thinking.BudgetTokens = effortThinkingBudget(effort, maxTokens)
 		}
 	}
 	body, err := json.Marshal(anthReq)

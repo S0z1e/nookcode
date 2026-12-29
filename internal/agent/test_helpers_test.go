@@ -37,6 +37,8 @@ func (f testRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { r
 
 func newInt(n int) *int { return &n }
 
+func newBool(b bool) *bool { return &b }
+
 func budgetCall(id, name, args string) llm.ToolCall {
 	var tc llm.ToolCall
 	tc.ID, tc.Type, tc.Function.Name, tc.Function.Arguments = id, "function", name, args

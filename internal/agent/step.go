@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -139,6 +140,7 @@ func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, o
 }
 
 func (c *Config) streamVisibleStep(ctx context.Context, request []llm.Message, defs []llm.ToolDef, maxAttempts int) (result streamedStep, err error) {
+	c.ensureSearchedToolsMounted()
 	// Thinking is display-only and each attempt starts with a clean buffer.
 	var thinking strings.Builder
 	result.attempts, result.spent, err = c.streamStep(ctx, "LLM call", maxAttempts, request, defs, func(text string) {
@@ -193,9 +195,51 @@ func (c *Config) streamTurnStep(ctx context.Context, history, initialView []llm.
 		compacted, usage, compactErr := c.compactMessagesPrepared(ctx, history, true, prepare)
 		c.addObservedUsage(total, usage)
 		c.emit(Event{Kind: EventStepUsage, Usage: usage})
+		if compactErr != nil && errors.Is(compactErr, errCompactionBudget) && ctx.Err() == nil && c.persistErr == nil {
+			compacted, usage, compactErr = c.commitMinimalBudgetCheckpoint(ctx, history, usage, prepare, time.Now())
+			c.addObservedUsage(total, usage)
+		}
 		if compactErr != nil {
+			if errors.Is(compactErr, errCompactionBudget) && ctx.Err() == nil && c.persistErr == nil {
+				// Last resort: retry the model with a bounded in-memory view of
+				// standalone messages (no orphaned tool pairs, no bad checkpoint
+				// committed to the session).
+				history = boundedRetryView(history, max(4096, (c.ContextLimit-c.Client.OutputTokenLimit())*3/4))
+				c.emit(Event{Kind: EventNotice, Text: "Emergency compaction exceeded budget; retrying model call with a truncated in-memory context view (transcript unchanged)."})
+				continue
+			}
 			return result, request, history, compactions > 0, fmt.Errorf("emergency compaction after context overflow: %w (original: %v)", compactErr, err)
 		}
 		history = compacted
 	}
+}
+
+// boundedRetryView keeps the most recent standalone (non-tool-call) user and
+// assistant messages within maxBytes so no orphaned tool call IDs are produced.
+func boundedRetryView(history []llm.Message, maxBytes int) []llm.Message {
+	if maxBytes <= 0 {
+		maxBytes = 8192
+	}
+	perMsg := min(2048, maxBytes/8)
+	var picked []llm.Message
+	used := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		keep := (m.Role == "user" && (m.Kind == "task" || m.Kind == "")) || (m.Role == "assistant" && len(m.ToolCalls) == 0 && m.Kind == "")
+		if !keep {
+			continue
+		}
+		body := boundExcerptBytes(m.Content, perMsg, "excerpt for retry view")
+		if body == "" || used+len(body) > maxBytes {
+			continue
+		}
+		m.Content = body
+		picked = append(picked, m)
+		used += len(body)
+		if len(picked) >= 12 {
+			break
+		}
+	}
+	slices.Reverse(picked)
+	return picked
 }

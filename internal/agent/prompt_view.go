@@ -142,58 +142,21 @@ func lastCheckpointIndex(msgs []llm.Message) int {
 	return -1
 }
 
-// estimateRepairedPromptStats computes the exact estimatePromptStats of
-// c.promptViewRepaired(repaired) without allocating a copy when repaired has
-// no anchored stopped-job displays.
-func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled bool) (int, int) {
-	totalBytes, images := toolDefsByteLen(defs), 0
-	lastCP := lastCheckpointIndex(repaired)
-	for i := range repaired {
-		m := &repaired[i]
-		if m.Kind == "checkpoint" && i < lastCP {
-			continue
-		}
-		contentLen := len(m.Content)
-		if m.Role == "tool" {
-			contentLen = cappedTextLen(m.Content, toolResultMaxChars)
-		}
-		switch m.Kind {
-		case "checkpoint":
-			contentLen += len(checkpointNotice)
-		case guidanceMessageKind, guidanceChunkKind:
-			if !guidanceEnabled {
-				contentLen = len(unavailableGuidancePlaceholder)
-			}
-		}
-		b, img := messageBaseBytes(m, contentLen)
-		totalBytes += b
-		images += img
-	}
-	return totalBytes, images
-}
-
-func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
-	totalBytes, images := estimatePromptStats(msgs, defs)
-	return (totalBytes+2)/3 + images*2048
-}
-
-func hasAnchoredJob(msgs []llm.Message) bool {
-	for i := range msgs {
-		if m := &msgs[i]; m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
 	out := stoppedResultsView(session.RepairToolBatches(msgs))
+	if c.toolOutputPruningEnabled() {
+		out = pruneDailyToolOutputs(out)
+	}
 	truncateToolResultsInPlace(out, toolResultMaxChars)
 	return c.decoratePromptView(out)
 }
 
 func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
-	out := truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars)
+	out := stoppedResultsView(repaired)
+	if c.toolOutputPruningEnabled() {
+		out = pruneDailyToolOutputs(out)
+	}
+	truncateToolResultsInPlace(out, toolResultMaxChars)
 	return c.decoratePromptView(out)
 }
 
@@ -308,6 +271,13 @@ func (p *promptViewCache) render(c *Config, msgs []llm.Message) []llm.Message {
 	}
 	if len(msgs) == p.srcLen {
 		return p.view
+	}
+	if c.toolOutputPruningEnabled() {
+		// Protection windows and the 8000-char batch threshold depend on the
+		// whole history tail, so re-render from scratch whenever new messages
+		// arrive. pruneDailyToolOutputs is deterministic on original content,
+		// so already-replaced placeholders never get re-wrapped.
+		return p.rebuild(c, msgs, guidanceEnabled)
 	}
 	added := msgs[p.srcLen:]
 	for i := range added {

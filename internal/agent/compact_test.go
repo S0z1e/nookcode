@@ -174,8 +174,8 @@ func TestBuildCompactPromptHasSixSections(t *testing.T) {
 	}
 	prompt := testCompactPrompt(t, history, nil)
 	for _, section := range []string{
-		"1. Task summary", "2. Key files", "3. Decisions",
-		"4. Pending", "5. Errors and fixes", "6. Next steps",
+		"## Goal", "## Constraints & Preferences", "## Progress",
+		"## Key Decisions", "## Next Steps", "## Critical Context",
 	} {
 		if !strings.Contains(prompt, section) {
 			t.Fatalf("missing section %q", section)
@@ -211,7 +211,7 @@ func TestBuildCompactPromptExtrasPosition(t *testing.T) {
 		"[plugin todo] Keep the open todos.",
 	}
 	prompt := testCompactPrompt(t, history, extras)
-	sec6 := strings.Index(prompt, "6. Next steps")
+	sec6 := strings.Index(prompt, "## Critical Context")
 	extra := strings.Index(prompt, "Additional instructions from plugins:")
 	first := strings.Index(prompt, "[plugin plan]")
 	second := strings.Index(prompt, "[plugin todo]")
@@ -827,8 +827,8 @@ func TestForkCompactionFailsFastOnAuthAndExhaustedServerErrors(t *testing.T) {
 func TestForkAndFlatCompactionShareUnifiedSixSections(t *testing.T) {
 	instr := buildForkCompactInstruction([]string{"[plugin] keep todos"})
 	for _, section := range []string{
-		"1. Task summary", "2. Key files", "3. Decisions",
-		"4. Pending", "5. Errors and fixes", "6. Next steps",
+		"## Goal", "## Constraints & Preferences", "## Progress",
+		"## Key Decisions", "## Next Steps", "## Critical Context",
 		"[plugin] keep todos",
 	} {
 		if !strings.Contains(instr, section) {
@@ -884,7 +884,7 @@ func TestSupersededBaselineHiddenFromPromptViewButRestoredOnRollback(t *testing.
 		t.Fatalf("Compact failed: %v", err)
 	}
 	// Raw compacted slice MUST keep baseline checkpoint before task for /rollback.
-	if len(compacted) < 4 || compacted[0].Kind != "checkpoint" || compacted[1].Kind != "task" || compacted[3].Kind != "checkpoint" {
+	if len(compacted) < 4 || compacted[0].Kind != "checkpoint" || compacted[1].Kind != "task" || compacted[len(compacted)-1].Kind != "checkpoint" {
 		t.Fatalf("unexpected raw compacted shape: %+v", compacted)
 	}
 	// promptView and promptViewCache MUST omit the superseded baseline checkpoint.
@@ -903,7 +903,7 @@ func TestSupersededBaselineHiddenFromPromptViewButRestoredOnRollback(t *testing.
 		t.Fatalf("promptView sent %d checkpoints to LLM, want 1 (baseline must be omitted)", cpCount)
 	}
 	// estimateRepairedPromptStats MUST match estimatePromptStats(promptViewRepaired).
-	gotBytes, gotImgs := estimateRepairedPromptStats(full, cfg.Tools, cfg.Exec.GuidanceEnabled())
+	gotBytes, gotImgs := estimateRepairedPromptStats(full, cfg.Tools, cfg.Exec.GuidanceEnabled(), cfg.toolOutputPruningEnabled())
 	wantBytes, wantImgs := estimatePromptStats(cfg.promptViewRepaired(full), cfg.Tools)
 	if gotBytes != wantBytes || gotImgs != wantImgs {
 		t.Fatalf("estimateRepairedPromptStats = (%d, %d), want (%d, %d)", gotBytes, gotImgs, wantBytes, wantImgs)
@@ -939,9 +939,9 @@ func TestSupersededBaselineHiddenFromPromptViewButRestoredOnRollback(t *testing.
 
 func TestBudgetScaledCheckpointPreventsContextOverflow(t *testing.T) {
 	// 32k context window (trigger budget = 22,400 tokens -> preferred checkpoint
-	// budget = 16,800 bytes). Without budget scaling, 100 KiB of artifacts and
-	// assistant tool narration would remain under checkpoint.MaxBytes (256 KiB)
-	// and fail commitCheckpointNamed with "preserved checkpoint exceeds context input budget".
+	// budget from checkpointByteBudgets()). Without budget scaling, 100 KiB of
+	// artifacts and assistant tool narration would remain under checkpoint.MaxBytes
+	// (256 KiB) and fail commitCheckpointNamed with "preserved checkpoint exceeds context input budget".
 	cfg := &Config{
 		ContextLimit: 32000,
 		System:       "You are a coding agent.",
@@ -978,8 +978,9 @@ func TestBudgetScaledCheckpointPreventsContextOverflow(t *testing.T) {
 			cpMsg = m
 		}
 	}
-	if len(cpMsg.Content) > 16800 {
-		t.Fatalf("checkpoint size = %d bytes, want <= 16800 (25%% of 32k trigger budget)", len(cpMsg.Content))
+	preferred, _ := cfg.checkpointByteBudgets()
+	if len(cpMsg.Content) > preferred {
+		t.Fatalf("checkpoint size = %d bytes, want <= %d (preferred checkpoint budget)", len(cpMsg.Content), preferred)
 	}
 	state, err := checkpoint.Decode([]byte(cpMsg.Content))
 	if err != nil {

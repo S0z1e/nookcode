@@ -195,6 +195,11 @@ type File struct {
 	// EagerTools keeps matching tools (exact name or prefix ending with "*")
 	// registered directly on the wire even when deferredTools is enabled.
 	EagerTools []string `json:"eagerTools,omitempty"`
+
+	// Context compaction and prompt tool-output cleanup settings.
+	CompactThreshold  *float64 `json:"compactThreshold,omitempty"`
+	ToolOutputPruning *bool    `json:"toolOutputPruning,omitempty"`
+	CompactGapPass    *bool    `json:"compactGapPass,omitempty"`
 	// CoreTools overrides the default eager built-in tool set when deferredTools
 	// is enabled (e.g. ["read", "bash", "load_skill"] for minimal chat roles).
 	CoreTools []string `json:"coreTools,omitempty"`

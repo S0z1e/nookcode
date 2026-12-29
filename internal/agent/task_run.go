@@ -237,45 +237,6 @@ func (t *taskRun) promptView() []llm.Message {
 	return t.viewCache.render(t.c, t.msgs)
 }
 
-func (t *taskRun) maybeCompact() error {
-	if t.c.ContextLimit <= 0 {
-		return nil
-	}
-	est := t.c.contextTokens(t.promptView(), t.c.Tools)
-	budget := t.c.contextBudget()
-	if !t.c.compactThrash.allow(est, budget, t.c.ContextLimit) {
-		return nil
-	}
-	if est < budget {
-		return nil
-	}
-	var prepare *checkpointPreparation
-	if t.guidance != nil {
-		prepare = &checkpointPreparation{guidance: t.guidance}
-	}
-	compacted, usage, err := t.c.compactInLoop(t.ctx, t.msgs, prepare)
-	t.c.addObservedUsage(&t.total, usage)
-	t.c.emit(Event{Kind: EventStepUsage, Usage: usage})
-	if err != nil {
-		reason := TerminalError
-		if t.ctx.Err() != nil {
-			reason = TerminalAbort
-		} else {
-			t.lastText = stoppedReport(t.lastText, err)
-		}
-		_, _, _ = t.fail(reason, err)
-		return err
-	}
-	t.msgs = compacted
-	t.viewCache.invalidate()
-	if t.c.contextTokens(t.promptView(), t.c.Tools) >= t.c.contextBudget() {
-		err := fmt.Errorf("context still exceeds the budget after compaction; reduce the task, system prompt or tool definitions, or select a larger context window")
-		_, _, _ = t.fail(TerminalError, err)
-		return err
-	}
-	return nil
-}
-
 // settleNoToolCalls handles a model response without tool calls.
 // Returns (finished, breakToStepCap, err).
 func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collectedAfterResponse bool) (bool, bool, error) {
@@ -510,12 +471,8 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	}
 
 	argsJSON := tc.Function.Arguments
-	if !t.isEagerTool(tc.Function.Name) {
-		t.denyPolicyTool(*tc, tc.Function.Name, argsJSON, tools.AuditSourcePolicy,
-			"tool not offered in this turn",
-			"tool not offered: "+tc.Function.Name,
-			fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name),
-			fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
+	if !t.isEagerTool(tc.Function.Name) && !t.c.isSearchedDeferred(tc.Function.Name) {
+		t.denyUnloadedTool(*tc, argsJSON)
 		return toolSkipNext, nil
 	}
 	if isProxy {
@@ -528,12 +485,8 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 			return toolSkipNext, nil
 		}
-		if !t.isDeferredOrEagerTool(targetName) {
-			t.denyPolicyTool(*tc, targetName, targetArgs, tools.AuditSourcePolicy,
-				"deferred tool not offered in this turn",
-				"tool not offered: "+targetName,
-				fmt.Sprintf("Deferred tool %s is not available in this turn. Use tool_search to find available tools.", targetName),
-				fmt.Errorf("deferred tool %s not offered in this turn", targetName))
+		if !t.isEagerTool(targetName) && !t.c.isSearchedDeferred(targetName) {
+			t.denyUnloadedTool(*tc, argsJSON)
 			return toolSkipNext, nil
 		}
 		unwrapped := *tc

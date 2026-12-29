@@ -102,6 +102,21 @@ type Config struct {
 	ConfirmContinuation func(req ContinuationRequest) (ContinuationDecision, error)
 	// DoomLoopThreshold overrides RepeatedToolCallThreshold (0 = default).
 	DoomLoopThreshold int
+	// CompactThreshold is the context compaction trigger fraction in (0,1).
+	// 0 or an out-of-range value uses the default CompactThreshold (0.7).
+	CompactThreshold float64
+	// ToolOutputPruning: nil enables conservative daily prompt-view pruning of
+	// old tool outputs; false disables it (checkpoint pruning still applies).
+	ToolOutputPruning *bool
+	// CompactGapPass: nil enables the post-summary LLM gap check; false skips it
+	// (code-attached preservation blocks remain in place either way).
+	CompactGapPass *bool
+
+	// Deferred tool schemas mounted via tool_search (see searched_tools.go).
+	toolsMu          sync.Mutex
+	baseTools        []llm.ToolDef
+	baseToolsSet     bool
+	searchedDeferred map[string]bool
 	// MaxLLMAttempts caps LLM calls per step, including retries of
 	// transient failures (0 = default 4: the first attempt plus up
 	// to 3 retries; 1 = no retry).
@@ -285,6 +300,7 @@ func (c *Config) ResetSessionState() {
 	c.sessionSync = nil
 	c.lastSummaryMode = ""
 	c.compactThrash = compactThrashState{}
+	c.ResetSearchedTools()
 }
 
 // storeAppend is the session write persist uses. Tests replace it to fail one record.

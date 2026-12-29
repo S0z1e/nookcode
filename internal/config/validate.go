@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 
@@ -142,6 +143,12 @@ func Validate(f *File) error {
 	}
 	if err := f.Verification.Validate(); err != nil {
 		return err
+	}
+	if f.CompactThreshold != nil {
+		t := *f.CompactThreshold
+		if t != 0 && (t < 0 || t >= 1 || math.IsNaN(t) || math.IsInf(t, 0)) {
+			return fmt.Errorf("compactThreshold must be > 0 and < 1 (0 uses the default of 0.7)")
+		}
 	}
 	for _, name := range f.BashEnv {
 		if !validEnvName(name) {

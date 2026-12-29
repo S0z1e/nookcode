@@ -112,6 +112,10 @@ func TestPropertyToolBatchPairingAndSessionReplay(t *testing.T) {
 					TraceRequests: true,
 					OnEvent:       func(e Event) { events = append(events, e) },
 				}
+				// Deferred targets require a prior tool_search load.
+				if _, err := cfg.searchDeferredTools(`{"query":"read","limit":5}`); err != nil {
+					t.Fatal(err)
+				}
 				task := llm.Message{Role: "user", Kind: "task", Content: "check files"}
 				if err := store.Append(task); err != nil {
 					t.Fatal(err)

@@ -412,13 +412,17 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 	return
 }
 
-// checkpointByteBudgets returns preferred and fallback encoded byte caps for a
-// structured checkpoint given the active context window. Keeping optional
-// records within 25% of the compaction trigger budget leaves headroom for the
-// system prompt, tool schemas, active task, summary, and subsequent steps.
-// When mandatory protected facts (active task, unresolved failures, pending
-// calls) require more space, finalization falls back to up to 50% of the
-// trigger budget (still capped at checkpoint.MaxBytes) before preflight.
+// checkpointBytesPerToken converts the token-denominated contextBudget() to
+// checkpoint byte budgets (aligned with ~3-4 bytes per token of code/logs).
+const checkpointBytesPerToken = 4
+
+// checkpointByteBudgets returns preferred and fallback text byte caps for a
+// structured checkpoint given the active context window. contextBudget() is in
+// tokens; budgetBytes converts it at checkpointBytesPerToken. Preferred keeps
+// the checkpoint within 25% of budgetBytes and ceiling within 50% (capped at
+// checkpoint.MaxBytes), leaving the remaining share of the trigger byte budget
+// for the system prompt, tool schemas, active task copy, summary, hard-rules and
+// role-context blocks.
 func (c *Config) checkpointByteBudgets() (preferred, ceiling int) {
 	if c.ContextLimit <= 0 {
 		return checkpoint.MaxBytes, checkpoint.MaxBytes
@@ -427,8 +431,9 @@ func (c *Config) checkpointByteBudgets() (preferred, ceiling int) {
 	if budget <= 0 {
 		return checkpoint.MaxBytes, checkpoint.MaxBytes
 	}
-	preferred = min(checkpoint.MaxBytes, (budget*3)/4)
-	ceiling = min(checkpoint.MaxBytes, (budget*3)/2)
+	budgetBytes := budget * checkpointBytesPerToken
+	preferred = min(checkpoint.MaxBytes, budgetBytes/4)
+	ceiling = min(checkpoint.MaxBytes, budgetBytes/2)
 	if preferred < 1024 {
 		preferred = min(ceiling, 1024)
 	}

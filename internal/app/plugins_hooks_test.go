@@ -229,6 +229,8 @@ func TestDoCompactRunsSessionBeforeCompactHooks(t *testing.T) {
 	r := &Runner{App: a, Print: func(format string, args ...any) {
 		printed = append(printed, fmt.Sprintf(format, args...))
 	}}
+	gapPass := false
+	a.Cfg.CompactGapPass = &gapPass
 	r.Handle(context.Background(), "say hi")
 	if quit := r.Handle(context.Background(), "/compact"); quit {
 		t.Fatal("/compact should not quit")
@@ -254,7 +256,7 @@ func TestDoCompactRunsSessionBeforeCompactHooks(t *testing.T) {
 		}
 	}
 	prompt := req.Messages[len(req.Messages)-1].Content
-	sec6 := strings.Index(prompt, "6. Next steps")
+	sec6 := strings.Index(prompt, "## Critical Context")
 	extra := strings.Index(prompt, "[plugin keeper] Keep the plan: ship it.")
 	if sec6 < 0 || extra < 0 || !(sec6 < extra) {
 		t.Fatalf("compact prompt missing or misplaced the plugin instruction:\n%s", prompt)
@@ -262,7 +264,7 @@ func TestDoCompactRunsSessionBeforeCompactHooks(t *testing.T) {
 	if !strings.Contains(strings.Join(printed, "\n"), "[compact]") {
 		t.Fatalf("compact did not print its summary line: %v", printed)
 	}
-	if len(a.History) != 3 || a.History[0].Kind != "task" || a.History[1].Kind != "summary" || !strings.Contains(a.History[1].Content, "hi there") || a.History[2].Kind != "checkpoint" {
+	if len(a.History) < 3 || a.History[0].Kind != "task" || a.History[1].Kind != "summary" || !strings.Contains(a.History[1].Content, "hi there") || a.History[len(a.History)-1].Kind != "checkpoint" {
 		t.Fatalf("history after compact = %+v, want the active task, summary and source facts", a.History)
 	}
 }
