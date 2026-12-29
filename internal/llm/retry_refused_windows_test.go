@@ -13,6 +13,7 @@ import (
 func TestConnectionRefusedWindowsWSAECONNREFUSEDIsNotRetryable(t *testing.T) {
 	for _, err := range []error{
 		syscall.Errno(10061),
+		syscall.ECONNREFUSED,
 		&net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.Errno(10061)}},
 		&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("wsarecv: An existing connection was forcibly closed; actively refused it")},
 	} {

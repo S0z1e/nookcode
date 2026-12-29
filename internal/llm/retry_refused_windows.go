@@ -12,7 +12,7 @@ import (
 const wsaECONNREFUSED syscall.Errno = 10061
 
 func isPlatformRefused(err error) bool {
-	return errors.Is(err, wsaECONNREFUSED)
+	return errors.Is(err, wsaECONNREFUSED) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func isRefusedMessage(text string) bool {
