@@ -556,7 +556,7 @@ func TestModelTimeoutFields(t *testing.T) {
 		if err := json.Unmarshal([]byte(bad), &mdl); err != nil {
 			t.Fatal(err)
 		}
-		if err := validateModel("discovery", mdl); err == nil {
+		if err := validateModel("discovery", "", mdl); err == nil {
 			t.Fatalf("validateModel(%s) = nil, want an error", bad)
 		}
 	}

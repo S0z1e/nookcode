@@ -207,13 +207,7 @@ func summaryEntry(m llm.Message, limit int, preserveText bool) (string, error) {
 		}
 		fmt.Fprintf(&b, "[assistant tool call] %s %s\n", truncateForSummary(call.Function.Name, 128), truncateForSummary(call.Function.Arguments, min(500, limit-b.Len()-64)))
 	}
-	for _, img := range m.Images {
-		if b.Len()+128 > limit {
-			b.WriteString("[additional image references omitted]\n")
-			break
-		}
-		fmt.Fprintf(&b, "[image reference] %s sha256=%s media=%s\n", truncateForSummary(img.Path, 256), truncateForSummary(img.Digest, 64), truncateForSummary(img.MediaType, 64))
-	}
+	writeSummaryMediaRefs(&b, m, limit)
 	for _, file := range m.Files {
 		remaining := limit - b.Len()
 		if remaining < 128 {
@@ -389,7 +383,7 @@ func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, de
 		if hardInputLimit <= 0 {
 			return "", llm.Usage{}, false, nil
 		}
-		if estimatePromptTokens(forkView, defs) > hardInputLimit || c.contextTokens(forkView, defs) > hardInputLimit {
+		if estimatePromptTokens(forkView, defs) > hardInputLimit || c.contextTokens(forkView, defs) > hardInputLimit || llm.CheckRequestVideoCap(forkView) != nil {
 			return "", llm.Usage{}, false, nil
 		}
 	}
@@ -637,15 +631,15 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 	guidanceEnabled := c.Exec.GuidanceEnabled()
 	anchored := hasAnchoredJob(out)
 	var pv []llm.Message
-	var totalBytes, totalImages int
+	var totalBytes, totalImages, totalVideoTokens int
 	if anchored {
 		pv = c.promptViewRepaired(out)
-		totalBytes, totalImages = estimatePromptStats(pv, defs)
+		totalBytes, totalImages, totalVideoTokens = estimatePromptStats(pv, defs)
 	} else {
-		totalBytes, totalImages = estimateRepairedPromptStats(out, defs, guidanceEnabled)
+		totalBytes, totalImages, totalVideoTokens = estimateRepairedPromptStats(out, defs, guidanceEnabled, c.videoInputEnabled())
 	}
 	tokensFor := func(nBytes int) int {
-		estimated := (nBytes+2)/3 + totalImages*2048
+		estimated := (nBytes+2)/3 + totalImages*2048 + totalVideoTokens
 		projected := c.LastPromptTokens
 		if c.lastPromptEstimate > 0 {
 			projected += estimated - c.lastPromptEstimate
@@ -1007,9 +1001,9 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	if err := ctx.Err(); err != nil {
 		return nil, usage, err
 	}
-	// Read immutable image blobs rather than the mutable original paths. The
+	// Read immutable media blobs rather than the mutable original paths. The
 	// next request in this turn needs the retained task's bytes too.
-	session.HydrateImages(replacement)
+	hydrateRetainedMedia(replacement)
 	candidate := append(system, replacement...)
 	// The summary callback may update the normal request's tools, so
 	// read the definitions only after it has returned.

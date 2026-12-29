@@ -74,6 +74,9 @@ func (c *Config) streamStep(ctx context.Context, operation string, maxAttempts i
 }
 
 func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, operation string, maxAttempts int, apiMsgs []llm.Message, tools []llm.ToolDef, onText func(string), onDone func(llm.Message, llm.Usage), onThinking func(string), onRetry func()) (int, llm.Usage, error) {
+	if err := llm.CheckRequestVideoCap(apiMsgs); err != nil {
+		return 0, llm.Usage{}, err
+	}
 	c.stepID = rand.Text()
 	attempts := maxAttempts
 	if attempts <= 0 {

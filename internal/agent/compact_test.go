@@ -903,10 +903,10 @@ func TestSupersededBaselineHiddenFromPromptViewButRestoredOnRollback(t *testing.
 		t.Fatalf("promptView sent %d checkpoints to LLM, want 1 (baseline must be omitted)", cpCount)
 	}
 	// estimateRepairedPromptStats MUST match estimatePromptStats(promptViewRepaired).
-	gotBytes, gotImgs := estimateRepairedPromptStats(full, cfg.Tools, cfg.Exec.GuidanceEnabled())
-	wantBytes, wantImgs := estimatePromptStats(cfg.promptViewRepaired(full), cfg.Tools)
-	if gotBytes != wantBytes || gotImgs != wantImgs {
-		t.Fatalf("estimateRepairedPromptStats = (%d, %d), want (%d, %d)", gotBytes, gotImgs, wantBytes, wantImgs)
+	gotBytes, gotImgs, gotVid := estimateRepairedPromptStats(full, cfg.Tools, cfg.Exec.GuidanceEnabled(), cfg.videoInputEnabled())
+	wantBytes, wantImgs, wantVid := estimatePromptStats(cfg.promptViewRepaired(full), cfg.Tools)
+	if gotBytes != wantBytes || gotImgs != wantImgs || gotVid != wantVid {
+		t.Fatalf("estimateRepairedPromptStats = (%d, %d, %d), want (%d, %d, %d)", gotBytes, gotImgs, gotVid, wantBytes, wantImgs, wantVid)
 	}
 	// Incremental promptViewCache MUST agree with promptView across appends.
 	var cache promptViewCache

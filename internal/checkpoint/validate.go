@@ -305,7 +305,7 @@ func validateJobRecord(j Job) error {
 
 func validateArtifactRecord(a Artifact) error {
 	switch a.Kind {
-	case "image", "tool_output", "transcript", "workspace_path":
+	case "image", "video", "tool_output", "transcript", "workspace_path":
 	default:
 		return fmt.Errorf("unknown checkpoint artifact kind")
 	}

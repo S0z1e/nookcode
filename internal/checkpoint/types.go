@@ -313,7 +313,7 @@ func (j Job) visitStrings(fn func(string) error) error {
 // Artifact is a reference, never file contents or proof that a mutable path
 // still exists. SHA256, when present, identifies immutable captured bytes.
 type Artifact struct {
-	Kind      string `json:"kind"` // image, tool_output, transcript, workspace_path
+	Kind      string `json:"kind"` // image, video, tool_output, transcript, workspace_path
 	Path      string `json:"path"`
 	Source    string `json:"source"`
 	SHA256    string `json:"sha256,omitempty"`

@@ -133,7 +133,9 @@ default token caps and what they mean in illustrative dollars.
 `input` declares what the model accepts
 (`["text"]`, or `["text", "image"]` for image input — see
 [images](images.md), or with `"video"` for video input over `api: "chat"` — see
-[videos](videos.md)).
+[videos](videos.md)). Declaring `"video"` while the model's effective `api`
+(model override or provider `api`) is not `"chat"` fails config validation at
+load time with an error naming the model.
 
 `investigationModel` on a provider selects the model for a `delegate`
 subtask (read-only or writable, foreground or background). Omit the field to

@@ -101,7 +101,7 @@ func cappedTextLen(s string, maxChars int) int {
 		len("] ...\n") + len(textutil.Suffix(s, tail))
 }
 
-func messageBaseBytes(m *llm.Message, contentLen int) (int, int) {
+func messageBaseBytes(m *llm.Message, contentLen int) (int, int, int) {
 	total := contentLen + len(m.Role) + len(m.ToolCallID) + 24
 	for i := range m.Files {
 		total += len(m.Files[i].Content) + len(m.Files[i].Path) + 64
@@ -114,19 +114,19 @@ func messageBaseBytes(m *llm.Message, contentLen int) (int, int) {
 		tc := &m.ToolCalls[i]
 		total += len(tc.Function.Arguments) + len(tc.Function.Name) + len(tc.ID) + 24
 	}
-	return total, len(m.Images)
+	videoTokens := addVideoOverhead(m, &total)
+	return total, len(m.Images), videoTokens
 }
 
 // estimatePromptStats is a conservative local guard, not provider usage.
-// Schema and framing overhead count too; image cost varies by provider.
-func estimatePromptStats(msgs []llm.Message, defs []llm.ToolDef) (int, int) {
-	totalBytes, images := toolDefsByteLen(defs), 0
+// Schema and framing overhead count too; image/video cost varies by provider.
+func estimatePromptStats(msgs []llm.Message, defs []llm.ToolDef) (int, int, int) {
+	totalBytes, images, videoTokens := toolDefsByteLen(defs), 0, 0
 	for i := range msgs {
-		b, img := messageBaseBytes(&msgs[i], len(msgs[i].Content))
-		totalBytes += b
-		images += img
+		b, img, vt := messageBaseBytes(&msgs[i], len(msgs[i].Content))
+		totalBytes, images, videoTokens = totalBytes+b, images+img, videoTokens+vt
 	}
-	return totalBytes, images
+	return totalBytes, images, videoTokens
 }
 
 // lastCheckpointIndex returns the index of the latest structured checkpoint
@@ -145,8 +145,8 @@ func lastCheckpointIndex(msgs []llm.Message) int {
 // estimateRepairedPromptStats computes the exact estimatePromptStats of
 // c.promptViewRepaired(repaired) without allocating a copy when repaired has
 // no anchored stopped-job displays.
-func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled bool) (int, int) {
-	totalBytes, images := toolDefsByteLen(defs), 0
+func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, guidanceEnabled, videoCapable bool) (int, int, int) {
+	totalBytes, images, videoTokens := toolDefsByteLen(defs), 0, 0
 	lastCP := lastCheckpointIndex(repaired)
 	for i := range repaired {
 		m := &repaired[i]
@@ -165,16 +165,15 @@ func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, gui
 				contentLen = len(unavailableGuidancePlaceholder)
 			}
 		}
-		b, img := messageBaseBytes(m, contentLen)
-		totalBytes += b
-		images += img
+		b, img, vt := estimateMessageBase(m, contentLen, videoCapable)
+		totalBytes, images, videoTokens = totalBytes+b, images+img, videoTokens+vt
 	}
-	return totalBytes, images
+	return totalBytes, images, videoTokens
 }
 
 func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
-	totalBytes, images := estimatePromptStats(msgs, defs)
-	return (totalBytes+2)/3 + images*2048
+	totalBytes, images, videoTokens := estimatePromptStats(msgs, defs)
+	return (totalBytes+2)/3 + images*2048 + videoTokens
 }
 
 func hasAnchoredJob(msgs []llm.Message) bool {
@@ -223,6 +222,7 @@ func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
 					m.GuidanceOffers = nil
 				}
 			}
+			c.omitUnsupportedVideos(&m)
 			filtered = append(filtered, m)
 		}
 		return filtered
@@ -237,6 +237,7 @@ func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
 				out[i].GuidanceOffers = nil
 			}
 		}
+		c.omitUnsupportedVideos(&out[i])
 	}
 	return out
 }
@@ -544,6 +545,7 @@ func hashPersistedHistory(out []llm.Message) (uint64, int, bool) {
 				hashStr(&h, img.Data)
 			}
 		}
+		hashVideos(&h, m.Videos)
 		hashInt64(&h, int64(len(m.AnthropicContent)))
 		for j := range m.AnthropicContent {
 			b := &m.AnthropicContent[j]
@@ -653,9 +655,9 @@ func messagesMatchPersisted(out, saved []llm.Message) bool {
 				return false
 			}
 		}
-		if len(a.Images) != 0 || len(b.Images) != 0 {
+		if len(a.Images) != 0 || len(b.Images) != 0 || len(a.Videos) != 0 || len(b.Videos) != 0 {
 			norm, err := session.ImageReferences([]llm.Message{*a})
-			if err != nil || !jsonEqual(norm[0].Images, b.Images) {
+			if err != nil || !jsonEqual(norm[0].Images, b.Images) || !jsonEqual(norm[0].Videos, b.Videos) {
 				return false
 			}
 		}

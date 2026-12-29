@@ -50,3 +50,36 @@ func VideoText(vids []Video) string {
 	}
 	return "Video attached: " + strings.Join(parts, ", ") + "."
 }
+
+// MaxRequestVideoBytes caps the total raw video payload carried by one model
+// request. Single videos are already capped at 50 MiB and at most four may be
+// queued per message; 100 MiB fits two full-size clips (or several shorter
+// clips) while refusing 150-200 MiB multi-video resends before they reach the
+// provider on every step of a turn.
+const MaxRequestVideoBytes = 100 << 20
+
+func requestVideoBytes(v *Video) int {
+	if v.Bytes > 0 {
+		return v.Bytes
+	}
+	if v.Data != "" {
+		return len(v.Data) * 3 / 4
+	}
+	return 0
+}
+
+// CheckRequestVideoCap refuses a request whose videos exceed MaxRequestVideoBytes
+// before any network request is sent.
+func CheckRequestVideoCap(messages []Message) error {
+	total := 0
+	for i := range messages {
+		for j := range messages[i].Videos {
+			total += requestVideoBytes(&messages[i].Videos[j])
+		}
+	}
+	if total > MaxRequestVideoBytes {
+		return fmt.Errorf("request videos total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); attach fewer or smaller videos or start a new session",
+			total, float64(total)/(1<<20), MaxRequestVideoBytes, MaxRequestVideoBytes>>20)
+	}
+	return nil
+}

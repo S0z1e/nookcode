@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"nook/internal/approvalmode"
@@ -210,7 +211,7 @@ func validateProvider(name string, p Provider) error {
 	}
 	seen := make(map[string]bool, len(p.Models))
 	for _, m := range p.Models {
-		if err := validateModel(name, m); err != nil {
+		if err := validateModel(name, p.API, m); err != nil {
 			return err
 		}
 		if seen[m.ID] {
@@ -221,7 +222,7 @@ func validateProvider(name string, p Provider) error {
 	return nil
 }
 
-func validateModel(provider string, m Model) error {
+func validateModel(provider, providerAPI string, m Model) error {
 	if m.ID == "" {
 		return fmt.Errorf("provider %q: a models entry needs an id", provider)
 	}
@@ -256,6 +257,19 @@ func validateModel(provider string, m Model) error {
 	for _, in := range m.Input {
 		if in != "text" && in != "image" && in != "video" {
 			return fmt.Errorf("%sinput %q: use text, image or video", prefix, in)
+		}
+	}
+	if slices.Contains(m.Input, "video") {
+		rawAPI := m.API
+		if rawAPI == "" {
+			rawAPI = providerAPI
+		}
+		apiMode, err := NormalizeAPI(rawAPI)
+		if err != nil {
+			return fmt.Errorf("%s%w", prefix, err)
+		}
+		if apiMode != "chat" {
+			return fmt.Errorf("%sinput \"video\" requires api \"chat\" (video input is only supported with api \"chat\"); model uses api %q (normalized %q)", prefix, rawAPI, apiMode)
 		}
 	}
 	return nil

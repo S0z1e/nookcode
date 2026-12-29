@@ -3,8 +3,10 @@
 The harness can send videos to a model that declares video input
 (`"input": ["text", "image", "video"]` or `["text", "video"]` in the config).
 Only `api: "chat"` (OpenAI Chat Completions) serializes video content; the
-other API shapes refuse a turn carrying videos with a clear error before any
-network request rather than dropping them or treating them as text.
+other API shapes refuse newly attached videos with a clear error before any
+network request rather than dropping them or treating them as text. Config
+validation rejects `"video"` input on a model whose effective `api` is not
+`"chat"` at load time.
 
 Three ways in:
 - `-video <path>` (repeatable) attaches videos to the first turn,
@@ -36,6 +38,18 @@ never re-reading the origin path; missing or corrupt blobs are reported to the
 model as `[Video unavailable: ...]` text. A model without `"video"` in its `input`
 refuses the attach with an error that says what to add, and RPC never falls back
 to `attach_file` for videos.
+
+Videos count toward the context budget like images, and each model request is
+capped at 100 MiB (`llm.MaxRequestVideoBytes`) of raw video bytes across all
+carried messages; a request over the cap is refused before the network call.
+When the active model or API cannot accept video input, the per-request view
+replaces historical videos with
+`[video omitted: <path>: active model does not support video input]` text while
+the session keeps the original `videos` metadata and blobs, so switching back
+to a video-capable chat model sends them again. Compaction and checkpoints
+summarize videos with short `[video: <path>]` references (never base64) and
+hydrate retained videos from the blob store; resumed sessions reuse an
+in-memory cache keyed by path and content digest.
 
 ## RPC interface (file paths, not base64 JSON)
 

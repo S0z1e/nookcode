@@ -409,6 +409,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []ToolDef
 	if c.APIKey == "" {
 		return fmt.Errorf("missing API key: set OPENAI_API_KEY")
 	}
+	if err := CheckRequestVideoCap(messages); err != nil {
+		return err
+	}
 	if mode := c.Mode(); mode != "chat" {
 		for _, m := range messages {
 			if len(m.Videos) > 0 {

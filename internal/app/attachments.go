@@ -48,7 +48,11 @@ func (a *App) AttachVideo(path string) (llm.Video, error) {
 	if err != nil {
 		return llm.Video{}, err
 	}
-	a.PendingVideos = append(a.PendingVideos, vid)
+	pending := slices.Concat(a.PendingVideos, []llm.Video{vid})
+	if err := a.checkAttachmentContext(llm.Message{Role: "user", Kind: "task", Images: a.PendingImages, Videos: pending, Files: a.PendingFiles}); err != nil {
+		return llm.Video{}, err
+	}
+	a.PendingVideos = pending
 	return vid, nil
 }
 
@@ -69,7 +73,7 @@ func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
 		return llm.TextAttachment{}, fmt.Errorf("text attachments may total at most %d bytes per message", tools.MaxTextAttachmentBytes)
 	}
 	pending := slices.Concat(a.PendingFiles, []llm.TextAttachment{file})
-	if err := a.checkAttachmentContext(llm.Message{Role: "user", Kind: "task", Images: a.PendingImages, Files: pending}); err != nil {
+	if err := a.checkAttachmentContext(llm.Message{Role: "user", Kind: "task", Images: a.PendingImages, Videos: a.PendingVideos, Files: pending}); err != nil {
 		return llm.TextAttachment{}, err
 	}
 	a.PendingFiles = pending
@@ -77,10 +81,27 @@ func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
 }
 
 func (a *App) checkAttachmentContext(task llm.Message) error {
-	if len(task.Files) > 0 && !a.Cfg.FreshTurnFits(task, a.turnContext("")) {
-		return fmt.Errorf("text attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
+	if len(task.Files) == 0 && len(task.Videos) == 0 {
+		return nil
 	}
-	return nil
+	hasHistoryVideos := false
+	for i := range a.History {
+		if len(a.History[i].Videos) > 0 {
+			hasHistoryVideos = true
+			break
+		}
+	}
+	if hasHistoryVideos {
+		if a.Cfg.TurnWithHistoryFits(a.History, task, a.turnContext("")) {
+			return nil
+		}
+	} else if a.Cfg.FreshTurnFits(task, a.turnContext("")) {
+		return nil
+	}
+	if len(task.Videos) > 0 || hasHistoryVideos {
+		return fmt.Errorf("videos and task exceed the model's input budget; use smaller videos, fewer videos or select a larger context window")
+	}
+	return fmt.Errorf("text attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
 }
 
 func (a *App) clearImageCache() {
@@ -88,10 +109,11 @@ func (a *App) clearImageCache() {
 		return
 	}
 	a.imageCache = nil
+	a.clearVideoCache()
 }
 
-// hydrateImages restores immutable image blobs, reusing cached (Path, Digest)
-// entries so unchanged images are never re-read from disk across turns.
+// hydrateImages restores immutable image and video blobs, reusing cached (Path,
+// Digest) entries so unchanged media are never re-read from disk across turns.
 func (a *App) hydrateImages(msgs []llm.Message) {
 	if len(msgs) == 0 {
 		return
@@ -117,34 +139,21 @@ func (a *App) hydrateImages(msgs []llm.Message) {
 			needsDisk = true
 		}
 	}
-	needsVideoDisk := false
-	for i := range msgs {
-		for j := range msgs[i].Videos {
-			if msgs[i].Videos[j].Data == "" {
-				needsVideoDisk = true
-			}
-		}
-	}
-	if !needsDisk && !needsVideoDisk {
-		return
-	}
+	needsVideoDisk := a.hydrateVideosFromCache(msgs)
 	if needsDisk {
 		session.HydrateImages(msgs)
 	}
 	if needsVideoDisk {
 		session.HydrateVideos(msgs)
+		a.cacheHydratedVideos(msgs)
 	}
-	if !needsDisk || a == nil {
-		return
-	}
-	if a == nil {
-		return
-	}
-	for i := range msgs {
-		for j := range msgs[i].Images {
-			img := &msgs[i].Images[j]
-			if img.Data != "" && img.Digest != "" {
-				a.cacheImage(img.Path, img.Digest, img.Data, img.Bytes)
+	if needsDisk && a != nil {
+		for i := range msgs {
+			for j := range msgs[i].Images {
+				img := &msgs[i].Images[j]
+				if img.Data != "" && img.Digest != "" {
+					a.cacheImage(img.Path, img.Digest, img.Data, img.Bytes)
+				}
 			}
 		}
 	}

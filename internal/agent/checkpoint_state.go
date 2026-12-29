@@ -239,7 +239,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 			if strings.TrimSpace(m.Content) != "" {
 				d.ActiveTask = &checkpoint.Text{Source: source, Content: m.Content}
 			} else {
-				// Image-only tasks retain their raw task and image references.
+				// Media-only tasks retain their raw task and media references.
 				// Do not invent text or keep an older task marked active.
 				state.ActiveTask = nil
 			}
@@ -248,6 +248,9 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 		}
 		for _, img := range m.Images {
 			d.Artifacts = append(d.Artifacts, checkpoint.Artifact{Kind: "image", Path: img.Path, Source: source, SHA256: img.Digest, MediaType: img.MediaType})
+		}
+		for _, vid := range m.Videos {
+			d.Artifacts = append(d.Artifacts, checkpoint.Artifact{Kind: "video", Path: vid.Path, Source: source, SHA256: vid.Digest, MediaType: vid.MediaType})
 		}
 		if m.Role == "assistant" {
 			for j, call := range m.ToolCalls {

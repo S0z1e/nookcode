@@ -80,6 +80,9 @@ type App struct {
 	orphansMu      sync.Mutex
 	// imageCache memoizes immutable hydrated image blobs by (Path, Digest) for the active session.
 	imageCache map[imageCacheKey]cachedImage
+	// videoCache memoizes immutable hydrated video blobs by (Path, Digest) under a byte budget.
+	videoCache      map[videoCacheKey]cachedVideo
+	videoCacheBytes int
 }
 
 // EffectiveMaxSteps returns the active per-turn step limit and whether a cap is active.
