@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,15 @@ const (
 	// worktreeBaseFile, inside the temp base next to the worktree, records the
 	// commit the child started from so its changes can be diffed after restarts.
 	worktreeBaseFile = "base"
+	// worktreeGitDirFile, next to worktreeBaseFile, records the worktree's
+	// administrative Git directory inside the parent repository. The child can
+	// rewrite the worktree's .git file, so host-side Git never trusts it.
+	worktreeGitDirFile = "gitdir"
 )
+
+// worktreeSafeGitArgs keep host-side Git in a child-written worktree from
+// starting programs the repository configuration might name.
+var worktreeSafeGitArgs = []string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.DevNull}
 
 type worktreeHandle struct {
 	id       string
@@ -37,6 +46,7 @@ type worktreeHandle struct {
 	dir      string
 	root     string // dir plus the workspace's path inside the repository
 	base     string // commit the child started from; empty means HEAD
+	gitDir   string // administrative Git directory; empty means read worktreeGitDirFile
 	keep     bool
 	patch    string // summary line naming the saved full patch, if any
 }
@@ -97,9 +107,16 @@ func (r *worktreeRegistry) clear() {
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitEnv(ctx, dir, nil, args...)
+}
+
+func runGitEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, worktreeGitTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "git", append([]string{"-C", dir}, args...)...)
+	if env != nil {
+		cmd.Env = env
+	}
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
@@ -157,6 +174,17 @@ func createWorktree(ctx context.Context, workspaceRoot string, keep bool) (*work
 		tmpBase:  tmpBase,
 		dir:      canonical,
 		keep:     keep,
+	}
+	// Record the administrative directory before the child can touch .git.
+	gitDir, err := runGit(ctx, canonical, "rev-parse", "--absolute-git-dir")
+	if err == nil {
+		wt.gitDir = strings.TrimSpace(gitDir)
+		err = os.WriteFile(filepath.Join(tmpBase, worktreeGitDirFile), []byte(wt.gitDir+"\n"), 0600)
+	}
+	if err != nil {
+		wt.keep = false
+		wt.cleanup()
+		return nil, fmt.Errorf("record worktree git directory: %w", err)
 	}
 	base, err := snapshotParentChanges(ctx, repoRoot, canonical, tmpBase)
 	if err != nil {
@@ -300,10 +328,65 @@ func (w *worktreeHandle) changeBase() string {
 	return "HEAD"
 }
 
+// adminDir returns the worktree's administrative Git directory: the one
+// recorded at creation or, for a worktree created before it was recorded, the
+// parent repository's entry whose gitdir names this worktree.
+func (w *worktreeHandle) adminDir(ctx context.Context) (string, error) {
+	if w.gitDir != "" {
+		return w.gitDir, nil
+	}
+	if data, err := os.ReadFile(filepath.Join(w.tmpBase, worktreeGitDirFile)); err == nil {
+		if dir := strings.TrimSpace(string(data)); filepath.IsAbs(dir) {
+			w.gitDir = dir
+			return dir, nil
+		}
+	}
+	if w.repoRoot == "" {
+		return "", fmt.Errorf("worktree %s has no recorded git directory", w.dir)
+	}
+	common, err := runGit(ctx, w.repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	admin := filepath.Join(strings.TrimSpace(common), "worktrees")
+	entries, err := os.ReadDir(admin)
+	if err != nil {
+		return "", fmt.Errorf("worktree %s is not registered with the repository: %w", w.dir, err)
+	}
+	want := canonicalPath(filepath.Join(w.dir, ".git"))
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(admin, e.Name(), "gitdir"))
+		if err == nil && canonicalPath(strings.TrimSpace(string(data))) == want {
+			w.gitDir = filepath.Join(admin, e.Name())
+			return w.gitDir, nil
+		}
+	}
+	return "", fmt.Errorf("worktree %s is not registered with the repository", w.dir)
+}
+
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return filepath.Clean(p)
+}
+
+// git runs Git on the host in a worktree the child has written to. The Git
+// directory and work tree are passed explicitly so a rewritten .git file
+// cannot point Git at child-written configuration.
+func (w *worktreeHandle) git(ctx context.Context, args ...string) (string, error) {
+	gitDir, err := w.adminDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	env := append(os.Environ(), "GIT_DIR="+gitDir, "GIT_WORK_TREE="+w.dir)
+	return runGitEnv(ctx, w.dir, env, append(slices.Clone(worktreeSafeGitArgs), args...)...)
+}
+
 // stageAll stages every change in the worktree, including new files, so a
 // cached diff against changeBase covers all of the child's work.
 func (w *worktreeHandle) stageAll(ctx context.Context) error {
-	_, err := runGit(ctx, w.dir, "add", "-A")
+	_, err := w.git(ctx, "add", "-A")
 	return err
 }
 
@@ -332,7 +415,7 @@ func (w *worktreeHandle) summary(ctx context.Context) string {
 	var status string
 	statusErr := w.stageAll(ctx)
 	if statusErr == nil {
-		status, statusErr = runGit(ctx, w.dir, "diff", "--cached", "--name-status", "--no-color", base)
+		status, statusErr = w.git(ctx, "diff", "--cached", "--name-status", "--no-color", "--no-ext-diff", base)
 	}
 	status = strings.TrimSpace(status)
 	if statusErr != nil {
@@ -351,7 +434,7 @@ func (w *worktreeHandle) summary(ctx context.Context) string {
 		b.WriteString(status)
 	}
 
-	diff, diffErr := runGit(ctx, w.dir, "diff", "--cached", "--no-color", base)
+	diff, diffErr := w.git(ctx, "diff", "--cached", "--no-color", "--no-ext-diff", base)
 	diff = strings.TrimSpace(diff)
 	if diffErr == nil && diff != "" {
 		b.WriteString("\nDiff:\n")
@@ -387,7 +470,7 @@ func (w *worktreeHandle) savePatch(ctx context.Context, dir string) {
 	}
 	path := f.Name()
 	_ = f.Close()
-	if _, err := runGit(ctx, w.dir, "diff", "--cached", "--binary", "--no-color", "--output="+path, w.changeBase()); err != nil {
+	if _, err := w.git(ctx, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--output="+path, w.changeBase()); err != nil {
 		_ = os.Remove(path)
 		w.patch = fmt.Sprintf("Full patch: not saved (%v)", err)
 		return
