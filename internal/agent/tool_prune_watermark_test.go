@@ -33,54 +33,77 @@ func TestDailyToolPruningBatchThresholdCountsOnlyNewSavings(t *testing.T) {
 		return strings.HasPrefix(cs[id], dailyPrunedPrefix)
 	}
 	view := contents(cfg.promptView(msgs))
-	// Newest 17 (16K chars) are protected; c0..c22 are eligible and the first
-	// batch (~21.7K saved) clears them all.
-	for i := 0; i <= 22; i++ {
+	// Newest 17 (16K chars) are protected; c0..c22 are eligible and form two
+	// completed chronological buckets of 9 outputs each (9*943 >= 8000).
+	for i := 0; i <= 17; i++ {
 		if !isCleared(view, fmt.Sprintf("c%d", i)) {
-			t.Fatalf("first batch did not clear c%d", i)
+			t.Fatalf("completed bucket did not clear c%d", i)
+		}
+	}
+	for i := 18; i <= 22; i++ {
+		if isCleared(view, fmt.Sprintf("c%d", i)) {
+			t.Fatalf("unfinished tail bucket cleared c%d before reaching 8000", i)
 		}
 	}
 	if isCleared(view, "c23") {
-		t.Fatal("protected c23 was cleared in first batch")
+		t.Fatal("protected c23 was cleared")
 	}
 
-	// One new 1000-char output pushes only c23 out of the window: ~944 new
-	// chars is below 8000, so c23 must stay unpruned; old cleared outputs stay.
+	// One new 1000-char output pushes only c23 out of the window: the tail
+	// bucket c18..c23 holds 6*943 chars, below 8000, so none of it clears;
+	// completed buckets stay cleared.
 	add("c40", 1000)
 	view = contents(cfg.promptView(msgs))
-	for i := 0; i <= 22; i++ {
+	for i := 0; i <= 17; i++ {
 		if !isCleared(view, fmt.Sprintf("c%d", i)) {
 			t.Fatalf("previously cleared c%d reverted after small new output", i)
 		}
 	}
-	if isCleared(view, "c23") {
-		t.Fatal("small newly reclaimable output c23 triggered an immediate batch")
+	for i := 18; i <= 23; i++ {
+		if isCleared(view, fmt.Sprintf("c%d", i)) {
+			t.Fatalf("tail bucket c%d cleared before reaching 8000", i)
+		}
 	}
 
-	// Seven more new outputs expose c24..c30: total newly reclaimable 8*~944 =
-	// ~7552, still below 8000 -> none of c23..c30 may clear.
-	for i := 41; i <= 47; i++ {
+	// Two more new outputs expose c24..c25: the tail bucket c18..c25 holds
+	// 8*943 = 7544 chars, still below 8000 -> none may clear.
+	for i := 41; i <= 42; i++ {
 		add(fmt.Sprintf("c%d", i), 1000)
 	}
 	view = contents(cfg.promptView(msgs))
-	for i := 23; i <= 30; i++ {
+	for i := 18; i <= 25; i++ {
 		if isCleared(view, fmt.Sprintf("c%d", i)) {
-			t.Fatalf("c%d cleared before new savings reached 8000", i)
+			t.Fatalf("c%d cleared before tail bucket reached 8000", i)
 		}
 	}
 
-	// One more output exposes c31: newly reclaimable reaches 9*~944 > 8000,
-	// so the whole fresh batch c23..c31 clears at once.
-	add("c48", 1000)
+	// One more output exposes c26: the tail bucket c18..c26 reaches
+	// 9*943 = 8487 >= 8000, so it clears at once.
+	add("c43", 1000)
 	view = contents(cfg.promptView(msgs))
-	for i := 23; i <= 31; i++ {
+	for i := 0; i <= 26; i++ {
 		if !isCleared(view, fmt.Sprintf("c%d", i)) {
-			t.Fatalf("second batch did not clear c%d after new savings reached 8000", i)
+			t.Fatalf("bucket did not clear c%d after reaching 8000", i)
 		}
 	}
-	for i := 32; i <= 48; i++ {
+	for i := 27; i <= 43; i++ {
 		if isCleared(view, fmt.Sprintf("c%d", i)) {
-			t.Fatalf("protected c%d was cleared in second batch", i)
+			t.Fatalf("protected c%d was cleared", i)
+		}
+	}
+
+	// The next new output starts a fresh tail bucket: ~943 chars stays
+	// unpruned while all completed buckets remain cleared.
+	add("c44", 1000)
+	view = contents(cfg.promptView(msgs))
+	for i := 0; i <= 26; i++ {
+		if !isCleared(view, fmt.Sprintf("c%d", i)) {
+			t.Fatalf("previously cleared c%d reverted after new output", i)
+		}
+	}
+	for i := 27; i <= 44; i++ {
+		if isCleared(view, fmt.Sprintf("c%d", i)) {
+			t.Fatalf("c%d cleared in an unfinished tail bucket", i)
 		}
 	}
 }

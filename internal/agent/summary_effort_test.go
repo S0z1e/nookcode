@@ -22,6 +22,10 @@ func TestSummaryOutputBudgetEffortOnlyWhenConfigured(t *testing.T) {
 		{"no effort", &llm.Client{API: "chat", MaxTokens: 2048}, ""},
 		{"high effort", &llm.Client{API: "chat", MaxTokens: 2048, Effort: "high"}, "low"},
 		{"medium effort", &llm.Client{API: "chat", MaxTokens: 2048, Effort: "medium"}, "low"},
+		{"low effort stays configured", &llm.Client{API: "chat", MaxTokens: 2048, Effort: "low"}, ""},
+		{"minimal effort stays configured", &llm.Client{API: "chat", MaxTokens: 2048, Effort: "minimal"}, ""},
+		{"none effort stays configured", &llm.Client{API: "chat", MaxTokens: 2048, Effort: "none"}, ""},
+		{"uppercase high effort is lowered", &llm.Client{API: "chat", MaxTokens: 2048, Effort: "HIGH"}, "low"},
 		{"anthropic no effort", &llm.Client{API: "anthropic", MaxTokens: 2048}, ""},
 		{"anthropic thinking effort", &llm.Client{API: "anthropic", MaxTokens: 2048, Effort: "high"}, "low"},
 	}
@@ -90,6 +94,33 @@ func TestSummaryRequestLowersConfiguredEffortToLow(t *testing.T) {
 	}
 	if body == nil || body["reasoning_effort"] != "low" {
 		t.Fatalf("reasoning_effort = %v, want low", body["reasoning_effort"])
+	}
+}
+
+func TestSummaryRequestKeepsConfiguredMinimalEffort(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = nil
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, forkCompactTextSSE("chat", "## Goal\nMinimal effort summary", 100, 20))
+	}))
+	defer srv.Close()
+	c := &Config{
+		Client:         &llm.Client{API: "chat", BaseURL: srv.URL, APIKey: "k", Model: "reasoning-model", MaxTokens: 4096, Effort: "minimal"},
+		ContextLimit:   128000,
+		CompactGapPass: newBool(false),
+	}
+	hist := []llm.Message{
+		{Role: "user", Kind: "task", Content: "Do work"},
+		{Role: "assistant", Content: "Working"},
+		{Role: "user", Kind: "task", Content: "Continue"},
+	}
+	if _, _, err := c.Summarize(context.Background(), hist, nil); err != nil {
+		t.Fatal(err)
+	}
+	if body == nil || body["reasoning_effort"] != "minimal" {
+		t.Fatalf("reasoning_effort = %v, want configured minimal", body["reasoning_effort"])
 	}
 }
 

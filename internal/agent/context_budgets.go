@@ -1,22 +1,14 @@
 package agent
 
-import (
-	"math"
-)
-
 // ShouldCompact reports whether the last call's prompt tokens (the current
-// context size, since history is resent in full each time) hit the trigger.
-// An optional threshold overrides the default CompactThreshold; callers using
-// the configured trigger pass cfg.effectiveCompactThreshold().
-func ShouldCompact(lastPromptTokens, contextLimit int, threshold ...float64) bool {
+// context size, since history is resent in full each time) hit the default
+// CompactThreshold trigger. The configured trigger is applied by contextBudget
+// (which honors cfg.CompactThreshold and the client output-token cap).
+func ShouldCompact(lastPromptTokens, contextLimit int) bool {
 	if contextLimit <= 0 {
 		contextLimit = DefaultContextLimit
 	}
-	t := CompactThreshold
-	if len(threshold) > 0 && threshold[0] > 0 && threshold[0] < 1 && !math.IsNaN(threshold[0]) {
-		t = threshold[0]
-	}
-	return lastPromptTokens >= int(float64(contextLimit)*t)
+	return lastPromptTokens >= int(float64(contextLimit)*CompactThreshold)
 }
 
 // contextBudget is the trigger budget derived from the user's configured

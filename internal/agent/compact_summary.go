@@ -75,11 +75,12 @@ const summaryDesiredMaxTokens = 16384
 
 // summaryOutputBudget returns MaxTokens and reasoning Effort for a summary call
 // given its estimated input tokens. Effort is lowered to "low" only when the
-// client already has a non-empty Effort: forcing it on a plain Chat Completions
-// model breaks providers that reject reasoning_effort, and turns on Anthropic
-// thinking for models that never had it (breaking prompt caching and hitting
-// the >1024 max_tokens thinking minimum). MaxTokens stays bounded by remaining
-// context window headroom.
+// client already has a configured Effort above "low": forcing it on a plain
+// Chat Completions model breaks providers that reject reasoning_effort, and
+// turns on Anthropic thinking for models that never had it (breaking prompt
+// caching and hitting the >1024 max_tokens thinking minimum). Lower or equal
+// efforts such as "minimal", "none" or "low" are left as configured. MaxTokens
+// stays bounded by remaining context window headroom.
 func (c *Config) summaryOutputBudget(inTokens int) (maxTokens int, effort string) {
 	maxTokens = summaryDesiredMaxTokens
 	if c.Client != nil && c.Client.MaxTokens > maxTokens {
@@ -93,10 +94,21 @@ func (c *Config) summaryOutputBudget(inTokens int) (maxTokens int, effort string
 			maxTokens = max(128, room)
 		}
 	}
-	if c.Client != nil && c.Client.Effort != "" {
-		effort = "low"
+	if c.Client != nil {
+		effort = loweredSummaryEffort(c.Client.Effort)
 	}
 	return maxTokens, effort
+}
+
+// loweredSummaryEffort returns "low" for efforts above "low" and "" (keep the
+// client's configured effort) for empty, "none", "minimal" and "low".
+func loweredSummaryEffort(clientEffort string) string {
+	switch strings.ToLower(strings.TrimSpace(clientEffort)) {
+	case "", "none", "minimal", "low":
+		return ""
+	default:
+		return "low"
+	}
 }
 
 // errCompactionBudget marks compaction failures caused by preserved context or

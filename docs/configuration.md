@@ -268,8 +268,9 @@ configuration.
 automatic compaction (default `0.7`). Omit it, set it to `null`, or set it
 to `0` to use `0.7`. Any other value must satisfy `0 < compactThreshold < 1`;
 out-of-range values (negative, `1` or above) fail configuration validation.
-The configured value controls only the trigger (and `ShouldCompact` when passed
-the configured threshold). Checkpoint/replacement size validation and
+The configured value controls only the trigger (via `contextBudget` /
+`needsCompact`); `ShouldCompact` is a standalone check against the fixed default
+`0.7` fraction. Checkpoint/replacement size validation and
 `checkpointContextFits` use a fixed default `0.7` window budget independent of
 `compactThreshold`, so a low trigger such as `0.3` starts compaction earlier
 without shrinking the budget the compacted checkpoint must fit into.
@@ -290,12 +291,16 @@ Daily cleanup only replaces a tool output when all rules hold:
   output).
 - The single tool output is longer than **600 characters** and is not already a
   placeholder.
-- A new batch is applied only when candidates newly eligible since the last
-  applied batch reclaim at least **8000 characters** in total (avoids frequent
-  prefix rewrites for tiny savings). Outputs cleared by an earlier batch stay
-  cleared and are not recounted, so crossing 8000 once does not make every later
-  small output prune immediately. Already-replaced placeholders are deterministic
-  and never re-wrapped.
+- Eligible candidates are bucketed in chronological order by cumulative
+  reclaimable characters, and a bucket is cleared only when it reaches
+  **8000 characters** in total. The unfinished tail bucket stays rendered
+  instead of pruning one output at a time; completed buckets stay cleared and
+  are not recounted as newer outputs slide out of the protection window, so
+  crossing 8000 once does not make every later small output prune immediately.
+  The batch decision is a pure function of the history with no per-session
+  clearing state, so `/clear`, session switches and `--resume` render the same
+  view and estimation paths cannot commit a batch. Already-replaced
+  placeholders are deterministic and never re-wrapped.
 - Exempt results: tool errors (`ToolError`), subtask receipts
   (`SubtaskResultKind`), stopped-job/failure observations, `ask_user`,
   `send_message`, `delegate`, `subagent`, `list_agents`, `wait_agent`, and
@@ -305,8 +310,9 @@ Daily cleanup only replaces a tool output when all rules hold:
   (the `; output file: ...` part is included only when `Observation.OutputFile`
   is available). While pruning is enabled (the default), `promptViewCache`
   rebuilds the full prompt view whenever messages are appended so protection
-  windows and clearing state stay consistent, instead of taking the incremental
-  append path; long sessions pay this extra per-render rebuild cost. Setting
+  windows and bucket boundaries stay consistent, instead of taking the
+  incremental append path; long sessions pay this extra per-render rebuild
+  cost. Setting
   `toolOutputPruning: false` restores the incremental path.
 
 
