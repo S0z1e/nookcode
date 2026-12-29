@@ -266,6 +266,9 @@ ends the turn immediately, and no advance reminder is injected.
     user message (compare against the original user request, run tests/checks,
     continue with tools if incomplete). At most **2** interceptions per user
     turn; the 3rd finish attempt is allowed so it cannot loop forever.
+    Turns that made no tool calls and changed nothing in the workspace (plain
+    chat or question-only answers) skip this interception and finish normally
+    after a single model call.
     **Independent of `maxSteps`**: this also applies when `maxSteps` is `0`
     (unlimited). The counter resets on the next user turn.
   - Any other non-empty string is a configuration error.
@@ -292,12 +295,12 @@ Error handling is split by category:
 | --- | --- |
 | Quota-exhausted 429 (`insufficient_quota`, `credit balance`, `usage limit`, `额度已用完`, etc.) | Never retried; fails immediately (ordinary rate-limit 429s still retry). |
 | DNS `IsNotFound` (NXDOMAIN / no such host) | Never retried; fails immediately. |
-| `ECONNREFUSED` (connection refused) | Never retried; fails immediately. Local proxy users: this is intentional so a stopped local proxy/gateway fails fast instead of looping on backoff — start the local proxy and retry. |
+| Transport-level `ECONNREFUSED` / Windows `WSAECONNREFUSED` (connection refused) | Never retried; fails immediately. Classification uses typed transport errors (`net.OpError` / syscall errno) only, never API response body text: a 502/503 gateway body mentioning `Connection refused` is still a transient API error and remains retryable. Local proxy users: this is intentional so a stopped local proxy/gateway fails fast instead of looping on backoff — start the local proxy and retry. |
 | Transient 408/500/502/503/504/529, ordinary 429/403 waves, idle stream timeout, protocol/stream cutoff | Retried up to `maxLLMAttempts` (default 4). Backoff is `2s, 4s, 8s, 16s` capped at 16s without Retry-After; with `Retry-After` (seconds or HTTP-date) or `retry-after-ms`, delay is `min(max(retryAfter, backoff), 60s)`. |
 | Context length exceeded | Reactive compaction recovery (at most 2 times) and re-send. |
 | Tool JSON / schema argument errors | Returned as `ToolError` observation for the model to fix; the whole LLM call is not re-issued, and failed-fix budgets use `maxFailedFixAttempts`. |
 | Refusal / `content_filter` | Immediate error, no retry. |
-| Empty non-refusal reply | Up to `emptyReplyRetries` extra re-prompts every 500ms. |
+| Empty non-refusal reply | Up to `emptyReplyRetries` extra re-prompts every 500ms while the turn can still continue; at the hard step cap it fails as an empty answer instead of retrying. |
 
 
 ## Bash output limits

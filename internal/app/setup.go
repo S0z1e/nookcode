@@ -457,7 +457,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	}
 	a.Cfg.StepReminderRemaining = resolveStepReminderRemaining(cfg.StepReminderRemaining)
 	a.Cfg.StepCapOverAction = cfg.StepCapOverAction
-	a.Cfg.StepCapExtendSteps = cfg.StepCapExtendSteps
+	a.Cfg.StepCapExtendSteps = resolveStepCapExtendSteps(cfg.StepCapExtendSteps)
 	a.Cfg.EarlyFinishAction = cfg.EarlyFinishAction
 	a.Cfg.MaxLLMAttempts = resolveMaxLLMAttempts(cfg.MaxLLMAttempts)
 	a.Cfg.EmptyReplyRetries = cfg.EmptyReplyRetries

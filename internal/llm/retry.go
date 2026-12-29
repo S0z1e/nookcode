@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -120,9 +119,10 @@ func IsRetryable(err error) bool {
 		return false
 	}
 	// Quota exhaustion, non-existent DNS names and refused TCP ports do not
-	// recover within a backoff window (e.g. local proxy not started).
-	if isQuotaExhausted(err) || errors.Is(err, syscall.ECONNREFUSED) ||
-		strings.Contains(strings.ToLower(err.Error()), "connection refused") {
+	// recover within a backoff window (e.g. local proxy not started). Refusal
+	// is classified from transport errors only: a gateway 502/503 response
+	// body that mentions "connection refused" is still a transient API error.
+	if isQuotaExhausted(err) || isConnectionRefused(err) {
 		return false
 	}
 	var dnsErr *net.DNSError

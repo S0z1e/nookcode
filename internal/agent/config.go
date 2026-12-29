@@ -91,6 +91,11 @@ type Config struct {
 	// EmptyReplyRetries bounds extra re-prompts for an empty non-refusal reply.
 	// Nil defaults to 3; a pointer to 0 disables them.
 	EmptyReplyRetries *int
+	// EmptyReplyDelay overrides the pause before an empty-reply retry (<=0 uses 500ms).
+	EmptyReplyDelay time.Duration
+	// Sleep waits for d or until ctx is done and reports whether it completed.
+	// Nil uses sleepCtx; tests inject a recorder to avoid real waits.
+	Sleep func(ctx context.Context, d time.Duration) bool
 	// MaxBackgroundSubtasks bounds concurrent background delegate slots.
 	// 0 or negative uses the default (maxBackgroundSubtasks = 2).
 	MaxBackgroundSubtasks int
@@ -239,6 +244,26 @@ func (c *Config) effectiveEmptyReplyRetries() int {
 		return 3
 	}
 	return min(n, 5)
+}
+
+func (c *Config) effectiveEmptyReplyDelay() time.Duration {
+	if c != nil && c.EmptyReplyDelay > 0 {
+		return c.EmptyReplyDelay
+	}
+	return 500 * time.Millisecond
+}
+
+func (c *Config) sleep(ctx context.Context, d time.Duration) bool {
+	if c != nil && c.Sleep != nil {
+		return c.Sleep(ctx, d)
+	}
+	return sleepCtx(ctx, d)
+}
+
+func (c *Config) waitEmptyReplyRetry(ctx context.Context, attempt, maxRetries int) bool {
+	delay := c.effectiveEmptyReplyDelay()
+	c.emit(Event{Kind: EventNotice, Text: fmt.Sprintf("Model returned an empty response; retrying (%d/%d) in %s.", attempt, maxRetries, delay)})
+	return c.sleep(ctx, delay)
 }
 
 func (c *Config) emit(e Event) {

@@ -193,20 +193,10 @@ type File struct {
 	// Step budget and model retry policy settings.
 	StepReminderRemaining *int   `json:"stepReminderRemaining,omitempty"`
 	StepCapOverAction     string `json:"stepCapOverAction,omitempty"`
-	StepCapExtendSteps    int    `json:"stepCapExtendSteps,omitempty"`
+	StepCapExtendSteps    *int   `json:"stepCapExtendSteps,omitempty"`
 	EarlyFinishAction     string `json:"earlyFinishAction,omitempty"`
 	MaxLLMAttempts        *int   `json:"maxLLMAttempts,omitempty"`
 	EmptyReplyRetries     *int   `json:"emptyReplyRetries,omitempty"`
-
-	// Deprecated: the four deadline* fields are ignored at runtime and are
-	// retained only so strict decoding (DisallowUnknownFields) still accepts
-	// config files written by earlier builds.
-	DeadlineStep       *int   `json:"deadlineStep,omitempty"`
-	DeadlineOverAction string `json:"deadlineOverAction,omitempty"`
-	// Deprecated: ignored; see DeadlineStep.
-	DeadlineExtendSteps int `json:"deadlineExtendSteps,omitempty"`
-	// Deprecated: ignored; see DeadlineStep.
-	DeadlineUnderAction string `json:"deadlineUnderAction,omitempty"`
 	// DeferredTools moves non-core built-in tools and external MCP tools into a
 	// static deferred registry accessed via tool_search and tool_call.
 	DeferredTools *bool `json:"deferredTools,omitempty"`

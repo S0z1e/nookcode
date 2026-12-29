@@ -44,18 +44,53 @@ func TestStreamStepDoesNotRetryQuotaOrRefusedConnection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Config{Client: &llm.Client{API: "chat", BaseURL: srv.URL, APIKey: "k", Model: "m", MaxTokens: 64}, MaxLLMAttempts: 4}
+	slept := 0
+	sleep := func(context.Context, time.Duration) bool { slept++; return true }
+	c := &Config{Client: &llm.Client{API: "chat", BaseURL: srv.URL, APIKey: "k", Model: "m", MaxTokens: 64}, MaxLLMAttempts: 4, Sleep: sleep}
 	attempts, _, err := c.streamStep(context.Background(), "LLM call", 4, []llm.Message{{Role: "user", Content: "hi"}}, nil, nil, nil, nil, nil)
 	if err == nil || attempts != 1 || calls.Load() != 1 {
 		t.Fatalf("quota 429 retried: attempts=%d httpCalls=%d err=%v", attempts, calls.Load(), err)
 	}
+	if slept != 0 {
+		t.Fatalf("quota 429 slept %d times, want 0", slept)
+	}
 
 	// Unreachable local port (ECONNREFUSED) also stops after 1 attempt with no sleep.
-	cRefused := &Config{Client: &llm.Client{API: "chat", BaseURL: "http://127.0.0.1:1/v1", APIKey: "k", Model: "m", MaxTokens: 64}, MaxLLMAttempts: 4}
-	start := time.Now()
+	slept = 0
+	cRefused := &Config{Client: &llm.Client{API: "chat", BaseURL: "http://127.0.0.1:1/v1", APIKey: "k", Model: "m", MaxTokens: 64}, MaxLLMAttempts: 4, Sleep: sleep}
 	attempts, _, err = cRefused.streamStep(context.Background(), "LLM call", 4, []llm.Message{{Role: "user", Content: "hi"}}, nil, nil, nil, nil, nil)
-	if err == nil || attempts != 1 || time.Since(start) > 3*time.Second {
-		t.Fatalf("ECONNREFUSED retried: attempts=%d elapsed=%v err=%v", attempts, time.Since(start), err)
+	if err == nil || attempts != 1 || slept != 0 {
+		t.Fatalf("ECONNREFUSED retried: attempts=%d slept=%d err=%v", attempts, slept, err)
+	}
+}
+
+func TestStreamStepRetries503BodyWithConnectionRefused(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `upstream connect error or disconnect/reset before headers. reset reason: Connection refused`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, textSSE("recovered"))
+	}))
+	defer srv.Close()
+	var delays []time.Duration
+	c := &Config{
+		Client:         &llm.Client{API: "chat", BaseURL: srv.URL, APIKey: "k", Model: "m", MaxTokens: 64},
+		MaxLLMAttempts: 4,
+		Sleep: func(_ context.Context, d time.Duration) bool {
+			delays = append(delays, d)
+			return true
+		},
+	}
+	attempts, _, err := c.streamStep(context.Background(), "LLM call", 4, []llm.Message{{Role: "user", Content: "hi"}}, nil, nil, nil, nil, nil)
+	if err != nil || attempts != 2 || calls.Load() != 2 {
+		t.Fatalf("503 with refusal body: attempts=%d calls=%d err=%v, want 2 attempts", attempts, calls.Load(), err)
+	}
+	if len(delays) != 1 || delays[0] != 2*time.Second {
+		t.Fatalf("sleep delays = %v, want [2s]", delays)
 	}
 }
 
@@ -72,7 +107,12 @@ func TestEmptyReplyRecoversBeforeRetryBudget(t *testing.T) {
 		fmt.Fprint(w, textSSE("recovered final answer"))
 	}))
 	defer srv.Close()
+	var delays []time.Duration
 	c := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "fake", Model: "test"}, Exec: &tools.Executor{Root: t.TempDir()}, MaxSteps: 10,
+		Sleep: func(_ context.Context, d time.Duration) bool {
+			delays = append(delays, d)
+			return true
+		},
 		OnEvent: func(e Event) {
 			if e.Kind == EventNotice {
 				notices.Add(1)
@@ -81,6 +121,9 @@ func TestEmptyReplyRecoversBeforeRetryBudget(t *testing.T) {
 	text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "task"}})
 	if err != nil || text != "recovered final answer" || calls.Load() != 3 || notices.Load() != 2 {
 		t.Fatalf("text=%q err=%v calls=%d notices=%d", text, err, calls.Load(), notices.Load())
+	}
+	if len(delays) != 2 || delays[0] != 500*time.Millisecond || delays[1] != 500*time.Millisecond {
+		t.Fatalf("empty-reply delays = %v, want [500ms 500ms]", delays)
 	}
 }
 

@@ -136,7 +136,7 @@ func Validate(f *File) error {
 		{"backgroundMaxLifetimeSeconds", f.BackgroundMaxLifetimeSeconds, 0, MaxDurationSeconds, " (0 disables the lifetime cap)"},
 		{"contextLimit", f.ContextLimit, 1, 0, ""},
 		{"stepReminderRemaining", f.StepReminderRemaining, 0, 10000, " (0 disables the step reminder)"},
-		{"stepCapExtendSteps", &f.StepCapExtendSteps, 0, 1000, " (0 uses the default of 10)"},
+		{"stepCapExtendSteps", f.StepCapExtendSteps, 0, 1000, " (0 uses the default of 10)"},
 		{"maxLLMAttempts", f.MaxLLMAttempts, 0, 20, " (0 uses the default of 4)"},
 		{"emptyReplyRetries", f.EmptyReplyRetries, 0, 5, " (0 disables empty-reply retries; nil uses 3)"},
 		{"anthropicMaxTokens", f.AnthropicMaxTokens, 1, 0, ""},

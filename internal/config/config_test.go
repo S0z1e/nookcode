@@ -848,4 +848,13 @@ func TestConfigExampleJSONValid(t *testing.T) {
 	if mdl.PromptCacheRetention != "5m" {
 		t.Fatalf("example-model PromptCacheRetention = %q, want 5m", mdl.PromptCacheRetention)
 	}
+	if f.MaxSteps == nil || *f.MaxSteps != 50 ||
+		f.StepReminderRemaining == nil || *f.StepReminderRemaining != 10 ||
+		f.StepCapOverAction != "wrapup" ||
+		f.StepCapExtendSteps == nil || *f.StepCapExtendSteps != 10 ||
+		f.EarlyFinishAction != "allow" ||
+		f.MaxLLMAttempts == nil || *f.MaxLLMAttempts != 4 ||
+		f.EmptyReplyRetries == nil || *f.EmptyReplyRetries != 3 {
+		t.Fatalf("step/retry policy example fields did not decode: %+v", f)
+	}
 }

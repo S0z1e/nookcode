@@ -224,6 +224,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		assistantIdx := len(t.msgs)
 		t.msgs = append(t.msgs, assistant)
 		c.persist(assistant)
+		t.usedTools = t.usedTools || len(assistant.ToolCalls) > 0
 		if c.persistErr != nil {
 			return t.lastText, t.total, c.persistErr
 		}

@@ -282,27 +282,48 @@ func TestEarlyFinishActionVerifyFiniteUnlimitedAndReset(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-				return 200, textSSE(fmt.Sprintf("attempt finish %d", i+1))
+				switch i {
+				case 0:
+					return 200, textSSE("chat answer")
+				case 1, 5:
+					return 200, toolCallSSE(fmt.Sprintf("read-%d", i), "read", stepBudgetToolArgs(i))
+				default:
+					return 200, textSSE(fmt.Sprintf("tool finish %d", i))
+				}
 			})
 			defer srv.Close()
 			c := stepBudgetTestConfig(t, srv.URL)
 			c.MaxSteps = tc.maxSteps
 			c.EarlyFinishAction = "verify"
 
-			text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
-			if err != nil || text != "attempt finish 3" || len(*reqs) != 3 || c.LastTerminalReason != TerminalEndTurn {
-				t.Fatalf("turn 1: text=%q err=%v requests=%d, want 2 blocks then pass = 3 calls", text, err, len(*reqs))
+			// Pure chat with no tool calls and no workspace changes skips verify.
+			text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "hi"}})
+			if err != nil || text != "chat answer" || len(*reqs) != 1 || c.LastTerminalReason != TerminalEndTurn {
+				t.Fatalf("chat turn: text=%q err=%v requests=%d reason=%s, want 1 call and no verify", text, err, len(*reqs), c.LastTerminalReason)
 			}
-			msgs := decodeWireMessages(t, (*reqs)[2].body)
+			if n := countWireContent(decodeWireMessages(t, (*reqs)[0].body), "Before ending this turn, check your work"); n != 0 {
+				t.Fatalf("verify injections in chat turn = %d, want 0", n)
+			}
+
+			// A turn that used tools keeps the 2-interception cap.
+			text, _, err = c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "task"}})
+			if err != nil || text != "tool finish 4" || len(*reqs) != 5 || c.LastTerminalReason != TerminalEndTurn {
+				t.Fatalf("tool turn 1: text=%q err=%v requests=%d reason=%s, want tool call + 2 blocks + pass = 4 calls", text, err, len(*reqs), c.LastTerminalReason)
+			}
+			msgs := decodeWireMessages(t, (*reqs)[4].body)
 			if n := countWireContent(msgs, "Before ending this turn, check your work"); n != 2 {
-				t.Fatalf("verify injections in turn 1 = %d, want 2", n)
+				t.Fatalf("verify injections in tool turn 1 = %d, want 2", n)
 			}
 			assertWireToolPairing(t, msgs)
 
-			// Next turn counter resets: another 3 requests.
+			// A tool turn resets its interception counter after a pure chat turn did not consume any.
 			text, _, err = c.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "next turn"}})
-			if err != nil || text != "attempt finish 6" || len(*reqs) != 6 {
-				t.Fatalf("turn 2 did not reset counter: text=%q err=%v requests=%d, want 6", text, err, len(*reqs))
+			if err != nil || text != "tool finish 8" || len(*reqs) != 9 {
+				t.Fatalf("tool turn 2 did not reset counter: text=%q err=%v requests=%d, want 9", text, err, len(*reqs))
+			}
+			msgs = decodeWireMessages(t, (*reqs)[8].body)
+			if n := countWireContent(msgs, "Before ending this turn, check your work"); n != 2 {
+				t.Fatalf("verify injections in tool turn 2 = %d, want 2", n)
 			}
 		})
 	}

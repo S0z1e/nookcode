@@ -135,7 +135,7 @@ func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, o
 		}
 		delay := retryDelay(attempt, llm.RetryAfter(err))
 		c.emit(Event{Kind: EventStepRetry, Text: fmt.Sprintf("%s failed (attempt %d/%d): %v; retrying in %s", operation, attempt, attempts, err, delay), RetryAttempt: attempt + 1})
-		if !sleepCtx(ctx, delay) {
+		if !c.sleep(ctx, delay) {
 			return attempt, spent, err
 		}
 	}

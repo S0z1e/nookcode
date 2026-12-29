@@ -20,8 +20,7 @@ func TestSetupStepAndRetryPolicyPlumbing(t *testing.T) {
 	explicit := write("step.json", `{`+provider+`,
 		"maxSteps": 30,
 		"stepReminderRemaining": 8, "stepCapOverAction": "extend", "stepCapExtendSteps": 12,
-		"earlyFinishAction": "verify", "maxLLMAttempts": 1, "emptyReplyRetries": 0,
-		"deadlineStep": -50, "deadlineOverAction": "bogus", "deadlineExtendSteps": -1, "deadlineUnderAction": "bogus"
+		"earlyFinishAction": "verify", "maxLLMAttempts": 1, "emptyReplyRetries": 0
 	}`)
 	a, err := Setup(Params{Root: root, ConfigPath: explicit})
 	if err != nil {
@@ -51,5 +50,14 @@ func TestSetupStepAndRetryPolicyPlumbing(t *testing.T) {
 	if b.Cfg.StepReminderRemaining != 0 || b.Cfg.StepCapOverAction != "" || b.Cfg.StepCapExtendSteps != 0 ||
 		b.Cfg.EarlyFinishAction != "" || b.Cfg.EmptyReplyRetries != nil || b.Cfg.MaxLLMAttempts != 0 {
 		t.Fatalf("default step/retry values = %+v", b.Cfg)
+	}
+	zeroExtend := write("step-zero.json", `{`+provider+`,"stepCapExtendSteps":0}`)
+	z, err := Setup(Params{Root: root, ConfigPath: zeroExtend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Store.Close()
+	if z.Cfg.StepCapExtendSteps != 0 {
+		t.Fatalf("explicit stepCapExtendSteps=0 must resolve to the default (0), got %d", z.Cfg.StepCapExtendSteps)
 	}
 }

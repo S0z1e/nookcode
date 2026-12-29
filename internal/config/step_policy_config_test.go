@@ -21,7 +21,7 @@ func TestStepPolicyConfigLoadAndNilSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.StepReminderRemaining != nil || f.StepCapExtendSteps != 0 || f.MaxLLMAttempts != nil ||
+	if f.StepReminderRemaining != nil || f.StepCapExtendSteps != nil || f.MaxLLMAttempts != nil ||
 		f.EmptyReplyRetries != nil || f.StepCapOverAction != "" || f.EarlyFinishAction != "" {
 		t.Fatalf("expected step/retry fields unset: %+v", f)
 	}
@@ -38,7 +38,7 @@ func TestStepPolicyConfigLoadAndNilSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	if f.StepReminderRemaining == nil || *f.StepReminderRemaining != 25 ||
-		f.StepCapOverAction != "extend" || f.StepCapExtendSteps != 15 || f.EarlyFinishAction != "verify" ||
+		f.StepCapOverAction != "extend" || f.StepCapExtendSteps == nil || *f.StepCapExtendSteps != 15 || f.EarlyFinishAction != "verify" ||
 		f.MaxLLMAttempts == nil || *f.MaxLLMAttempts != 1 ||
 		f.EmptyReplyRetries == nil || *f.EmptyReplyRetries != 0 {
 		t.Fatalf("unexpected loaded step/retry fields: %+v", f)
@@ -86,43 +86,29 @@ func TestStepPolicyConfigValidationBounds(t *testing.T) {
 }
 
 func TestStepPolicyConfigMergeDeepClones(t *testing.T) {
-	i1, i2 := 7, 0
+	i1, i2, i3 := 7, 0, 12
 	dst, src := &File{}, &File{
 		StepReminderRemaining: &i1,
 		StepCapOverAction:     "wrapup",
-		StepCapExtendSteps:    12,
+		StepCapExtendSteps:    &i3,
 		EarlyFinishAction:     "verify",
 		EmptyReplyRetries:     &i2,
 	}
 	Merge(dst, src)
 	*src.StepReminderRemaining = 99
 	*src.EmptyReplyRetries = 99
+	*src.StepCapExtendSteps = 99
 	src.StepCapOverAction = "extend"
 	src.EarlyFinishAction = "allow"
 	if dst.StepReminderRemaining == nil || *dst.StepReminderRemaining != 7 || dst.StepReminderRemaining == src.StepReminderRemaining ||
 		dst.EmptyReplyRetries == nil || *dst.EmptyReplyRetries != 0 ||
-		dst.StepCapOverAction != "wrapup" || dst.StepCapExtendSteps != 12 || dst.EarlyFinishAction != "verify" {
+		dst.StepCapOverAction != "wrapup" || dst.StepCapExtendSteps == nil || *dst.StepCapExtendSteps != 12 ||
+		dst.StepCapExtendSteps == src.StepCapExtendSteps || dst.EarlyFinishAction != "verify" {
 		t.Fatalf("Merge did not deep-clone step/retry fields: %+v", dst)
 	}
-}
-
-func TestLegacyDeadlineKeysAcceptedAndIgnored(t *testing.T) {
-	f, err := LoadExplicit(writeStepPolicyConfigFile(t, `{
-		"maxSteps": 20,
-		"deadlineStep": -123,
-		"deadlineOverAction": "not-an-action",
-		"deadlineExtendSteps": -999,
-		"deadlineUnderAction": "also-invalid"
-	}`))
-	if err != nil {
-		t.Fatalf("legacy deadline keys must decode without validation errors: %v", err)
-	}
-	if f.MaxSteps == nil || *f.MaxSteps != 20 {
-		t.Fatalf("maxSteps must still apply alongside legacy keys: %+v", f)
-	}
-	dst := &File{}
-	Merge(dst, f)
-	if dst.DeadlineStep != nil || dst.DeadlineOverAction != "" || dst.DeadlineExtendSteps != 0 || dst.DeadlineUnderAction != "" {
-		t.Fatalf("Merge must ignore deprecated deadline keys: %+v", dst)
+	zero := 0
+	Merge(dst, &File{StepCapExtendSteps: &zero})
+	if dst.StepCapExtendSteps == nil || *dst.StepCapExtendSteps != 0 {
+		t.Fatalf("explicit zero stepCapExtendSteps must override through pointer merge: %+v", dst)
 	}
 }

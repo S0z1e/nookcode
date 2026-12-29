@@ -34,6 +34,7 @@ type taskRun struct {
 	stopBlocks        int
 	emptyReplyRetries int
 	earlyFinishBlocks int
+	usedTools         bool
 	warnOnDoomLoop    bool
 	prefetch          *readOnlyPrefetch
 }
@@ -334,7 +335,7 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 	}
 	if strings.TrimSpace(t.lastText) == "" {
 		maxRetries := t.c.effectiveEmptyReplyRetries()
-		if t.emptyReplyRetries < maxRetries {
+		if canContinue && t.emptyReplyRetries < maxRetries {
 			t.emptyReplyRetries++
 			msg := llm.Message{Role: "user", Kind: "empty_reply_retry", Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."}
 			t.msgs = append(t.msgs, msg)
@@ -342,8 +343,7 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 			if t.c.persistErr != nil {
 				return true, false, t.c.persistErr
 			}
-			t.c.emit(Event{Kind: EventNotice, Text: fmt.Sprintf("Model returned an empty response; retrying (%d/%d) in 500ms.", t.emptyReplyRetries, maxRetries)})
-			if !sleepCtx(t.ctx, 500*time.Millisecond) {
+			if !t.c.waitEmptyReplyRetry(t.ctx, t.emptyReplyRetries, maxRetries) {
 				_, _, err := t.fail(TerminalAbort, t.ctx.Err())
 				return true, false, err
 			}
@@ -378,7 +378,7 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 		t.c.emit(Event{Kind: EventStopBlocked, Text: missing})
 		return false, false, nil
 	}
-	if canContinue && t.c.EarlyFinishAction == "verify" && t.earlyFinishBlocks < 2 {
+	if canContinue && t.c.EarlyFinishAction == "verify" && t.usedTools && t.earlyFinishBlocks < 2 {
 		t.earlyFinishBlocks++
 		msg := llm.Message{Role: "user", Kind: "early_finish_verify", Content: "Before ending this turn, check your work against the user's original request item by item: verify every requirement is actually done, run the relevant tests/checks now if you have not already, and continue using tools to finish anything incomplete. Only if everything is verified complete, give your final answer."}
 		t.msgs = append(t.msgs, msg)
