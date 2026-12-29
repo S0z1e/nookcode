@@ -107,6 +107,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	}()
 
 	steps, hasCap := c.EffectiveMaxSteps()
+	loopSteps, loopCap := c.effectiveHardCap(steps, hasCap)
 	guidanceState := c.newGuidanceTurn()
 	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)
 	if guidanceState != nil {
@@ -136,8 +137,10 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 	}
 
-	for step := 0; !hasCap || step < steps; step++ {
-		canContinue := !hasCap || step+1 < steps
+	stepReminderNotified := false
+	extendNotified := false
+	for step := 0; !loopCap || step < loopSteps; step++ {
+		canContinue := !loopCap || step+1 < loopSteps
 		t.receiveSteering(false, nil)
 		t.msgs = c.collectBackgroundSubtasks(t.msgs)
 		t.msgs, t.pending = c.collectFinishedJobs(t.msgs, t.pending)
@@ -152,6 +155,26 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 		if err := t.maybeCompact(); err != nil {
 			return t.lastText, t.total, err
+		}
+		if note, ok := c.stepReminderNote(step, steps, hasCap, stepReminderNotified); ok {
+			stepReminderNotified = true
+			msg := llm.Message{Role: "user", Kind: "step_reminder", Content: note}
+			t.msgs = append(t.msgs, msg)
+			c.persist(msg)
+			if c.persistErr != nil {
+				return t.lastText, t.total, c.persistErr
+			}
+			t.viewCache.invalidate()
+		}
+		if note, ok := c.stepExtendNote(step, steps, loopSteps, hasCap, extendNotified); ok {
+			extendNotified = true
+			msg := llm.Message{Role: "user", Kind: "step_extend", Content: note}
+			t.msgs = append(t.msgs, msg)
+			c.persist(msg)
+			if c.persistErr != nil {
+				return t.lastText, t.total, c.persistErr
+			}
+			t.viewCache.invalidate()
 		}
 
 		result, apiMsgs, msgsAfterStep, compacted, err := c.streamTurnStep(ctx, t.msgs, t.promptView(), t.guidance, &t.total)
@@ -225,6 +248,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			continue
 		}
 
+		t.emptyReplyRetries = 0
 		if handled, finished, err := t.waitPendingStop(assistant.ToolCalls); handled {
 			if finished {
 				return t.lastText, t.total, err
@@ -252,7 +276,46 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 	}
 
-	return t.finishStepCap(steps)
+	return t.finishStepCap(loopSteps)
+}
+
+func (c *Config) effectiveStepCapExtendSteps() int {
+	if c == nil || c.StepCapExtendSteps <= 0 {
+		return 10
+	}
+	return min(c.StepCapExtendSteps, 1000)
+}
+
+// effectiveHardCap derives the single loop hard cap from EffectiveMaxSteps.
+// With stepCapOverAction="extend" on a finite cap, the hard cap grows once by
+// stepCapExtendSteps; otherwise maxSteps is the hard cap unchanged.
+func (c *Config) effectiveHardCap(steps int, hasCap bool) (int, bool) {
+	if hasCap && steps > 0 && c != nil && c.StepCapOverAction == "extend" {
+		return steps + c.effectiveStepCapExtendSteps(), true
+	}
+	return steps, hasCap
+}
+
+// stepReminderNote returns the one-per-turn reminder injected before the first
+// step that enters the final StepReminderRemaining steps of the maxSteps cap.
+func (c *Config) stepReminderNote(step, maxSteps int, hasCap, alreadyNotified bool) (string, bool) {
+	if c == nil || !hasCap || maxSteps <= 0 || c.StepReminderRemaining <= 0 || alreadyNotified {
+		return "", false
+	}
+	if step >= maxSteps-c.StepReminderRemaining && step < maxSteps {
+		return fmt.Sprintf("Step budget reminder: you have used %d of %d steps and %d step(s) remain before the step cap. Run the relevant tests/checks now, finish remaining work efficiently, and prepare to wrap up.", step, maxSteps, maxSteps-step), true
+	}
+	return "", false
+}
+
+// stepExtendNote returns the one-per-turn grace notice injected when reaching
+// the original maxSteps hard cap under stepCapOverAction="extend".
+func (c *Config) stepExtendNote(step, maxSteps, hardCap int, hasCap, alreadyNotified bool) (string, bool) {
+	if c == nil || !hasCap || maxSteps <= 0 || c.StepCapOverAction != "extend" || alreadyNotified || step < maxSteps {
+		return "", false
+	}
+	remaining := max(hardCap-step, 0)
+	return fmt.Sprintf("Step cap reached (%d steps). You have a one-time grace of %d more step(s) remaining (extended hard limit: %d steps). Use them to verify and wrap up; no further extension will be given.", maxSteps, remaining, hardCap), true
 }
 
 // graceClosingInstruction formats the final user message appended for a grace

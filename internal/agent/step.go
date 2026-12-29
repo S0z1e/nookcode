@@ -36,16 +36,20 @@ func (c *Config) maxFailedFixAttempts() int {
 
 // retryDelay is the backoff before attempt `attempt+1`, after
 // attempt `attempt` failed: exponential 2s, 4s, 8s, capped at 16s.
-// A Retry-After delay from the provider replaces the backoff,
-// capped at 60s.
+// When the provider supplies Retry-After, the delay is
+// min(max(retryAfter, backoff), 60s): a short Retry-After never
+// shortens a longer exponential backoff, and long ones cap at 60s.
 func retryDelay(attempt int, retryAfter time.Duration) time.Duration {
+	d := time.Duration(1<<uint(attempt)) * time.Second
 	if retryAfter > 0 {
-		if retryAfter > 60*time.Second {
+		if retryAfter > d {
+			d = retryAfter
+		}
+		if d > 60*time.Second {
 			return 60 * time.Second
 		}
-		return retryAfter
+		return d
 	}
-	d := time.Duration(1<<uint(attempt)) * time.Second
 	if d > 16*time.Second {
 		return 16 * time.Second
 	}

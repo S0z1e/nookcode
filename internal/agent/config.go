@@ -74,6 +74,23 @@ type Config struct {
 	// MaxSteps bounds model steps per turn: 0 applies DefaultMaxSteps (50),
 	// positive values set that cap, and negative values disable the cap (unlimited).
 	MaxSteps int
+	// StepReminderRemaining injects one budget reminder before entering the last
+	// N steps of the maxSteps cap (0 = disabled). Ignored when uncapped.
+	StepReminderRemaining int
+	// StepCapOverAction is wrapup (default, "" behaves the same) or extend:
+	// extend grants one one-time extension of StepCapExtendSteps extra steps at
+	// the maxSteps hard cap. Ignored when uncapped.
+	StepCapOverAction string
+	// StepCapExtendSteps is the extension length for stepCapOverAction=extend
+	// (0 = default 10).
+	StepCapExtendSteps int
+	// EarlyFinishAction is allow (default, "" behaves the same) or verify:
+	// verify intercepts early tool-free finishes at most 2 times per user turn
+	// (3rd is allowed). Works independently of maxSteps, including uncapped turns.
+	EarlyFinishAction string
+	// EmptyReplyRetries bounds extra re-prompts for an empty non-refusal reply.
+	// Nil defaults to 3; a pointer to 0 disables them.
+	EmptyReplyRetries *int
 	// MaxBackgroundSubtasks bounds concurrent background delegate slots.
 	// 0 or negative uses the default (maxBackgroundSubtasks = 2).
 	MaxBackgroundSubtasks int
@@ -211,6 +228,17 @@ func (c *Config) EffectiveMaxSteps() (limit int, limited bool) {
 		return 0, false
 	}
 	return c.MaxSteps, true
+}
+
+func (c *Config) effectiveEmptyReplyRetries() int {
+	if c == nil || c.EmptyReplyRetries == nil {
+		return 3
+	}
+	n := *c.EmptyReplyRetries
+	if n < 0 {
+		return 3
+	}
+	return min(n, 5)
 }
 
 func (c *Config) emit(e Event) {

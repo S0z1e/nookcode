@@ -286,8 +286,8 @@ func TestRunCutOffResetsThinking(t *testing.T) {
 	}
 }
 
-// A 429 with Retry-After: 1 twice, then success: 3 calls, and the
-// waits follow Retry-After (~2s total), not the 2s+4s backoff.
+// A 429 with Retry-After: 1 twice, then success: 3 calls. Each delay is
+// max(Retry-After, exponential backoff): max(1s,2s)+max(1s,4s) = ~6s total.
 func TestRunRetriesHonourRetryAfter(t *testing.T) {
 	srv, calls := retryTestServer(t, 2, 429, "1")
 	var events []Event
@@ -304,12 +304,12 @@ func TestRunRetriesHonourRetryAfter(t *testing.T) {
 	if got := atomic.LoadInt32(calls); got != 3 {
 		t.Fatalf("LLM calls = %d, want 3", got)
 	}
-	if elapsed < 1*time.Second || elapsed > 5*time.Second {
-		t.Fatalf("elapsed = %v, want ~2s (two 1s Retry-After waits, not 2s+4s backoff)", elapsed)
+	if elapsed < 5*time.Second || elapsed > 10*time.Second {
+		t.Fatalf("elapsed = %v, want ~6s (max(Retry-After, 2s/4s backoff))", elapsed)
 	}
 	for _, e := range events {
-		if e.Kind == EventStepRetry && !strings.Contains(e.Text, "retrying in 1s") {
-			t.Fatalf("step_retry text = %q, want it to say \"retrying in 1s\"", e.Text)
+		if e.Kind == EventStepRetry && strings.Contains(e.Text, "retrying in 1s") {
+			t.Fatalf("step_retry text = %q, want backoff not shortened by 1s Retry-After", e.Text)
 		}
 	}
 }

@@ -348,7 +348,7 @@ func (c *Client) doPostHeaders(ctx context.Context, body []byte, headers map[str
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
 			Body:       strings.TrimSpace(string(b)),
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			RetryAfter: retryAfterHeaders(resp.Header),
 		}
 	}
 	return resp, cancel, nil

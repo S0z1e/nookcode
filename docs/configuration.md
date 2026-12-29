@@ -229,6 +229,77 @@ invocation. Once the count reaches the limit, the turn is blocked
 least 1. In Go, a zero `agent.Config.MaxFailedFixAttempts` selects the
 default.
 
+## Step budget actions (`stepReminderRemaining`, `stepCapOverAction`, `earlyFinishAction`)
+
+These settings tune the single per-turn step cap `maxSteps` (default `50`, `0` =
+unlimited). They apply to the main agent's turn and are not passed down to
+subagent profile step limits. **When all four are omitted (or left at their
+defaults), behavior is identical to the old default**: reaching `maxSteps` runs
+the normal grace wrap-up (`finishStepCap`), finishing early without tool calls
+ends the turn immediately, and no advance reminder is injected.
+
+- **`stepReminderRemaining`** (integer, default `0` = no reminder, range
+  `0`–`10000`; negative or above `10000` fails validation): when `maxSteps` is a
+  positive finite cap, injects one user message before the first step that enters
+  the final `N` steps (e.g. `maxSteps: 50, stepReminderRemaining: 10` injects
+  before step 41, when 10 steps remain). At most once per user turn; resets on
+  the next user turn. Ignored when `maxSteps` is `0` (unlimited).
+- **`stepCapOverAction`** (string, default `""` / `"wrapup"`; only used when
+  `maxSteps` is a positive finite cap):
+  - `"wrapup"` (and omitted `""`): reaching `maxSteps` immediately runs the
+    existing `finishStepCap` grace wrap-up (unchanged default behavior).
+  - `"extend"`: reaching `maxSteps` does not end the turn. Instead it injects one
+    grace notice and extends the hard cap once by `stepCapExtendSteps` to
+    `maxSteps + stepCapExtendSteps`. Reaching the extended hard cap runs
+    `finishStepCap` grace wrap-up; the extension is never repeated. A model that
+    finishes before `maxSteps` still ends normally without extending.
+  - Any other non-empty string is a configuration error. Both `"wrapup"` and
+    `"extend"` are ignored when `maxSteps` is `0` (unlimited).
+- **`stepCapExtendSteps`** (integer, default `10` when omitted or `0`, range
+  `0`–`1000`; negative or above `1000` fails validation). Only used by
+  `stepCapOverAction: "extend"`.
+- **`earlyFinishAction`** (string, default `""` / `"allow"`):
+  - `"allow"` (and omitted `""`): the model ending with no tool calls finishes
+    the turn normally (unchanged default behavior).
+  - `"verify"`: when the model tries to end early — after background-job waits,
+    stop hooks, and required verification gates have run — injects a self-check
+    user message (compare against the original user request, run tests/checks,
+    continue with tools if incomplete). At most **2** interceptions per user
+    turn; the 3rd finish attempt is allowed so it cannot loop forever.
+    **Independent of `maxSteps`**: this also applies when `maxSteps` is `0`
+    (unlimited). The counter resets on the next user turn.
+  - Any other non-empty string is a configuration error.
+
+
+## LLM retry budget & empty replies
+
+- **`maxLLMAttempts`** (optional integer, `null` or `0` = default `4`; explicit
+  `1` = no retry; explicit values `1`–`20`; negative or `>20` rejected, `0` selects
+  the default 4). Maps to `agent.Config.MaxLLMAttempts` and caps attempts per LLM
+  call (first attempt + retries).
+- **`emptyReplyRetries`** (optional integer, `null` = default `3`; explicit `0` =
+  disable retries and fail immediately as before; range `0`–`5`, negative or `>5`
+  rejected). A model refusal (`refusal` / `content_filter` finish reason or
+  refusal text) still fails immediately **without** retry. A completed non-refusal
+  response with empty text and no tool calls is retried up to this many extra times
+  at a fixed **500ms** interval (independent of `maxLLMAttempts`), emitting a
+  `notice` event before each wait. The counter resets on tool progress and on a new
+  user turn.
+
+Error handling is split by category:
+
+| Category | Behavior |
+| --- | --- |
+| Quota-exhausted 429 (`insufficient_quota`, `credit balance`, `usage limit`, `额度已用完`, etc.) | Never retried; fails immediately (ordinary rate-limit 429s still retry). |
+| DNS `IsNotFound` (NXDOMAIN / no such host) | Never retried; fails immediately. |
+| `ECONNREFUSED` (connection refused) | Never retried; fails immediately. Local proxy users: this is intentional so a stopped local proxy/gateway fails fast instead of looping on backoff — start the local proxy and retry. |
+| Transient 408/500/502/503/504/529, ordinary 429/403 waves, idle stream timeout, protocol/stream cutoff | Retried up to `maxLLMAttempts` (default 4). Backoff is `2s, 4s, 8s, 16s` capped at 16s without Retry-After; with `Retry-After` (seconds or HTTP-date) or `retry-after-ms`, delay is `min(max(retryAfter, backoff), 60s)`. |
+| Context length exceeded | Reactive compaction recovery (at most 2 times) and re-send. |
+| Tool JSON / schema argument errors | Returned as `ToolError` observation for the model to fix; the whole LLM call is not re-issued, and failed-fix budgets use `maxFailedFixAttempts`. |
+| Refusal / `content_filter` | Immediate error, no retry. |
+| Empty non-refusal reply | Up to `emptyReplyRetries` extra re-prompts every 500ms. |
+
+
 ## Bash output limits
 
 Control how much `bash` output is returned inline to the model (the

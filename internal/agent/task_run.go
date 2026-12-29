@@ -11,7 +11,6 @@ import (
 
 	"nook/internal/approvalmode"
 	"nook/internal/failureguard"
-	"nook/internal/hooks"
 	"nook/internal/llm"
 	"nook/internal/toolargs"
 	"nook/internal/tools"
@@ -19,22 +18,24 @@ import (
 
 // taskRun holds the mutable per-turn state for one (*Config).runTask execution.
 type taskRun struct {
-	c               *Config
-	ctx             context.Context
-	reviewIntent    approvalIntent
-	guidance        *guidanceTurn
-	msgs            []llm.Message
-	viewCache       promptViewCache
-	eagerSchemas    map[string]json.RawMessage
-	deferredSchemas map[string]json.RawMessage
-	eagerCount      int
-	deferredCount   int
-	pending         []pendingJob
-	total           llm.Usage
-	lastText        string
-	stopBlocks      int
-	warnOnDoomLoop  bool
-	prefetch        *readOnlyPrefetch
+	c                 *Config
+	ctx               context.Context
+	reviewIntent      approvalIntent
+	guidance          *guidanceTurn
+	msgs              []llm.Message
+	viewCache         promptViewCache
+	eagerSchemas      map[string]json.RawMessage
+	deferredSchemas   map[string]json.RawMessage
+	eagerCount        int
+	deferredCount     int
+	pending           []pendingJob
+	total             llm.Usage
+	lastText          string
+	stopBlocks        int
+	emptyReplyRetries int
+	earlyFinishBlocks int
+	warnOnDoomLoop    bool
+	prefetch          *readOnlyPrefetch
 }
 
 type toolCallAction int
@@ -323,15 +324,32 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 		_, _, err := t.finishBlocked()
 		return true, false, err
 	}
-	if assistant.Refusal != "" || assistant.FinishReason == "refusal" || assistant.FinishReason == "content_filter" || strings.TrimSpace(t.lastText) == "" {
-		message := "model returned an empty answer without tool calls"
-		if assistant.Refusal != "" || assistant.FinishReason == "refusal" || assistant.FinishReason == "content_filter" {
-			message = "model refused the request"
-			if assistant.Refusal != "" {
-				message += ": " + assistant.Refusal
-			}
+	if assistant.Refusal != "" || assistant.FinishReason == "refusal" || assistant.FinishReason == "content_filter" {
+		message := "model refused the request"
+		if assistant.Refusal != "" {
+			message += ": " + assistant.Refusal
 		}
 		_, _, err := t.fail(TerminalError, fmt.Errorf("%s", message))
+		return true, false, err
+	}
+	if strings.TrimSpace(t.lastText) == "" {
+		maxRetries := t.c.effectiveEmptyReplyRetries()
+		if t.emptyReplyRetries < maxRetries {
+			t.emptyReplyRetries++
+			msg := llm.Message{Role: "user", Kind: "empty_reply_retry", Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."}
+			t.msgs = append(t.msgs, msg)
+			t.c.persist(msg)
+			if t.c.persistErr != nil {
+				return true, false, t.c.persistErr
+			}
+			t.c.emit(Event{Kind: EventNotice, Text: fmt.Sprintf("Model returned an empty response; retrying (%d/%d) in 500ms.", t.emptyReplyRetries, maxRetries)})
+			if !sleepCtx(t.ctx, 500*time.Millisecond) {
+				_, _, err := t.fail(TerminalAbort, t.ctx.Err())
+				return true, false, err
+			}
+			return false, false, nil
+		}
+		_, _, err := t.fail(TerminalError, errors.New("model returned an empty answer without tool calls"))
 		return true, false, err
 	}
 
@@ -360,6 +378,17 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 		t.c.emit(Event{Kind: EventStopBlocked, Text: missing})
 		return false, false, nil
 	}
+	if canContinue && t.c.EarlyFinishAction == "verify" && t.earlyFinishBlocks < 2 {
+		t.earlyFinishBlocks++
+		msg := llm.Message{Role: "user", Kind: "early_finish_verify", Content: "Before ending this turn, check your work against the user's original request item by item: verify every requirement is actually done, run the relevant tests/checks now if you have not already, and continue using tools to finish anything incomplete. Only if everything is verified complete, give your final answer."}
+		t.msgs = append(t.msgs, msg)
+		t.c.persist(msg)
+		if t.c.persistErr != nil {
+			return true, false, t.c.persistErr
+		}
+		t.c.emit(Event{Kind: EventNotice, Text: "Requesting a final self-check before ending the turn."})
+		return false, false, nil
+	}
 	if canContinue && t.receiveSteering(true, nil) {
 		return false, false, nil
 	}
@@ -372,43 +401,6 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 	t.c.LastTerminalReason = TerminalEndTurn
 	t.c.emit(Event{Kind: EventDone, Text: t.lastText, Usage: t.total, TerminalReason: TerminalEndTurn, TaskOutcome: outcome})
 	return true, false, nil
-}
-
-func (t *taskRun) checkStopHooks() (bool, error) {
-	if t.ctx.Err() != nil || t.c.Exec == nil || (t.c.Exec.Plugins == nil && t.c.Exec.Hooks == nil) {
-		return false, nil
-	}
-	t.c.verificationTouch(t.ctx)
-	sessionID := ""
-	if t.c.Session != nil {
-		sessionID = t.c.Session.ID
-	}
-	reason := ""
-	if t.c.Exec.Plugins != nil {
-		reason = t.c.Exec.Plugins.RunStopHooks(t.ctx, sessionID, t.lastText)
-	}
-	if reason == "" && t.c.Exec.Hooks != nil {
-		if _, err := t.c.Exec.Hooks.Run(t.ctx, hooks.Payload{
-			Event: hooks.EventStop, SessionID: sessionID, Output: t.lastText, Workspace: t.c.Exec.Root,
-		}); err != nil {
-			reason = err.Error()
-		}
-	}
-	if reason == "" {
-		return false, nil
-	}
-	if t.stopBlocks >= MaxStopBlocks {
-		err := fmt.Errorf("stop hook veto cap reached (%d); task incomplete: %s", MaxStopBlocks, reason)
-		t.c.persist(llm.Message{Role: "user", Kind: "task_outcome", Content: "[harness task outcome]\nTask incomplete: the stop hook veto limit was reached. Outstanding issue: " + reason})
-		_, _, _ = t.fail(TerminalStopCap, err)
-		return false, err
-	}
-	t.stopBlocks++
-	t.c.emit(Event{Kind: EventStopBlocked, Text: reason})
-	blockMsg := llm.Message{Role: "user", Kind: "hook", Content: "A stop hook blocked the turn from ending: " + reason + " Address it before finishing, then answer again."}
-	t.msgs = append(t.msgs, blockMsg)
-	t.c.persist(blockMsg)
-	return true, nil
 }
 
 // waitPendingStop settles a batch without execution if a background job is still

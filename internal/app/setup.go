@@ -455,6 +455,12 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme
 	}
+	a.Cfg.StepReminderRemaining = resolveStepReminderRemaining(cfg.StepReminderRemaining)
+	a.Cfg.StepCapOverAction = cfg.StepCapOverAction
+	a.Cfg.StepCapExtendSteps = cfg.StepCapExtendSteps
+	a.Cfg.EarlyFinishAction = cfg.EarlyFinishAction
+	a.Cfg.MaxLLMAttempts = resolveMaxLLMAttempts(cfg.MaxLLMAttempts)
+	a.Cfg.EmptyReplyRetries = cfg.EmptyReplyRetries
 
 	a.hydrateImages(a.History)
 	for _, imgPath := range p.Images {

@@ -230,6 +230,14 @@ func Merge(dst, src *File) {
 	overridePtrClone(&dst.DenyInsteadOfPrompt, src.DenyInsteadOfPrompt)
 	overridePtrClone(&dst.Sandbox, src.Sandbox)
 	overridePtrClone(&dst.ContextLimit, src.ContextLimit)
+	overridePtrClone(&dst.StepReminderRemaining, src.StepReminderRemaining)
+	overrideString(&dst.StepCapOverAction, src.StepCapOverAction)
+	if src.StepCapExtendSteps != 0 {
+		dst.StepCapExtendSteps = src.StepCapExtendSteps
+	}
+	overrideString(&dst.EarlyFinishAction, src.EarlyFinishAction)
+	overridePtrClone(&dst.EmptyReplyRetries, src.EmptyReplyRetries)
+	overridePtrClone(&dst.MaxLLMAttempts, src.MaxLLMAttempts)
 	overridePtrClone(&dst.AnthropicMaxTokens, src.AnthropicMaxTokens)
 	overridePtrClone(&dst.DisablePromptCache, src.DisablePromptCache)
 	overridePtrClone(&dst.WebSearch, src.WebSearch)

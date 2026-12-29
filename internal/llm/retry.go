@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,6 +59,52 @@ func parseRetryAfter(h string) time.Duration {
 	return 0
 }
 
+func parseRetryAfterMS(h string) time.Duration {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(h, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Millisecond
+}
+
+// retryAfterHeaders combines Retry-After (seconds or HTTP date) with
+// retry-after-ms, taking the larger positive hint.
+func retryAfterHeaders(h http.Header) time.Duration {
+	d := parseRetryAfter(h.Get("Retry-After"))
+	if ms := parseRetryAfterMS(h.Get("retry-after-ms")); ms > d {
+		d = ms
+	}
+	return d
+}
+
+// isQuotaExhausted identifies hard quota/billing exhaustion (as opposed to a
+// transient per-minute rate limit), which retrying cannot fix.
+func isQuotaExhausted(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	var api *APIError
+	if errors.As(err, &api) {
+		text = api.Body
+	}
+	text = strings.ToLower(text)
+	for _, needle := range []string{
+		"insufficient_quota", "insufficient quota", "credit balance",
+		"usage limit", "insufficient balance",
+		"额度已用完", "额度不足", "余额不足",
+	} {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsRetryable reports whether a failed LLM call is worth retrying:
 // a transient provider failure, not a bad request or a dead key.
 // Context errors are never retryable: a cancelled turn must end,
@@ -70,6 +117,16 @@ func IsRetryable(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	// Quota exhaustion, non-existent DNS names and refused TCP ports do not
+	// recover within a backoff window (e.g. local proxy not started).
+	if isQuotaExhausted(err) || errors.Is(err, syscall.ECONNREFUSED) ||
+		strings.Contains(strings.ToLower(err.Error()), "connection refused") {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 		return false
 	}
 	var runaway *RunawayToolInputError

@@ -135,6 +135,10 @@ func Validate(f *File) error {
 		{"bgThresholdSeconds", f.BgThresholdSeconds, 0, MaxDurationSeconds, " (0 disables backgrounding)"},
 		{"backgroundMaxLifetimeSeconds", f.BackgroundMaxLifetimeSeconds, 0, MaxDurationSeconds, " (0 disables the lifetime cap)"},
 		{"contextLimit", f.ContextLimit, 1, 0, ""},
+		{"stepReminderRemaining", f.StepReminderRemaining, 0, 10000, " (0 disables the step reminder)"},
+		{"stepCapExtendSteps", &f.StepCapExtendSteps, 0, 1000, " (0 uses the default of 10)"},
+		{"maxLLMAttempts", f.MaxLLMAttempts, 0, 20, " (0 uses the default of 4)"},
+		{"emptyReplyRetries", f.EmptyReplyRetries, 0, 5, " (0 disables empty-reply retries; nil uses 3)"},
 		{"anthropicMaxTokens", f.AnthropicMaxTokens, 1, 0, ""},
 		{"mcpIdleMinutes", f.MCPIdleMinutes, 0, MaxDurationSeconds / 60, " (0 disables idle unloading)"},
 	}); err != nil {
@@ -147,6 +151,16 @@ func Validate(f *File) error {
 		if !validEnvName(name) {
 			return fmt.Errorf("bashEnv entries must be environment variable names")
 		}
+	}
+	switch f.StepCapOverAction {
+	case "", "wrapup", "extend":
+	default:
+		return fmt.Errorf("stepCapOverAction must be wrapup or extend")
+	}
+	switch f.EarlyFinishAction {
+	case "", "allow", "verify":
+	default:
+		return fmt.Errorf("earlyFinishAction must be allow or verify")
 	}
 	if f.PromptCacheRetention != "" {
 		if _, err := NormalizePromptCacheRetention(f.PromptCacheRetention); err != nil {
