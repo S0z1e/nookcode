@@ -23,6 +23,17 @@ type providerRelaySlots struct {
 	background chan struct{}
 }
 
+// laneOf reports whether ch is the background lane's pool channel. An
+// uninitialised background pool means any non-nil channel is foreground.
+func (s *providerRelaySlots) laneOf(ch chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ch == s.background
+}
+
 func (s *providerRelaySlots) slots(background bool, bgLimit int) chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -82,9 +93,10 @@ func (h *investigationHost) releaseUnusedPost() {
 // The private worker pipe carries one provider POST per admitted attempt.
 // The supervisor chooses the destination from its configured model client.
 type providerPost struct {
-	Header   http.Header
-	Body     []byte
-	Reviewer bool `json:",omitempty"` // nested approval-review POST: root uses parent model client
+	Header     http.Header
+	Body       []byte
+	Reviewer   bool `json:",omitempty"` // nested approval-review POST: root uses parent model client
+	Background bool `json:",omitempty"` // effective relay lane of the requesting chain
 }
 
 // A response starts with its HTTP status and headers, followed by body

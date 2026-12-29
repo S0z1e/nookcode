@@ -16,8 +16,9 @@ import (
 // supervisor's configured transport, cookies, and relay slot caps apply at every
 // depth. It never dials the provider from inside the worker.
 type nestedProviderTransport struct {
-	peer     *investigationPeer
-	reviewer bool
+	peer       *investigationPeer
+	reviewer   bool
+	background bool
 }
 
 func (t *nestedProviderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -51,7 +52,7 @@ func (t *nestedProviderTransport) RoundTrip(req *http.Request) (*http.Response, 
 	p.send(investigationRequest{
 		Kind: "provider_relay",
 		ID:   id,
-		Post: &providerPost{Header: req.Header, Body: data, Reviewer: t.reviewer},
+		Post: &providerPost{Header: req.Header, Body: data, Reviewer: t.reviewer, Background: t.background},
 	})
 	// Always release the upstream exchange if the caller abandons the context;
 	// Close is idempotent, so cancel-after-close only triggers a no-op.
@@ -77,14 +78,14 @@ func (b *nestedRelayBody) Close() error {
 	return nil
 }
 
-func clientWithPeerTransport(client *llm.Client, peer *investigationPeer, reviewer bool) *llm.Client {
+func clientWithPeerTransport(client *llm.Client, peer *investigationPeer, reviewer, background bool) *llm.Client {
 	if client == nil {
 		return nil
 	}
 	out := client.Clone()
 	if client.HTTP != nil {
 		copied := *client.HTTP
-		copied.Transport = &nestedProviderTransport{peer: peer, reviewer: reviewer}
+		copied.Transport = &nestedProviderTransport{peer: peer, reviewer: reviewer, background: background}
 		out.HTTP = &copied
 		return out
 	}
@@ -92,7 +93,7 @@ func clientWithPeerTransport(client *llm.Client, peer *investigationPeer, review
 	if timeout <= 0 {
 		timeout = llm.DefaultTotalTimeout
 	}
-	out.HTTP = &http.Client{Timeout: timeout, Transport: &nestedProviderTransport{peer: peer, reviewer: reviewer}}
+	out.HTTP = &http.Client{Timeout: timeout, Transport: &nestedProviderTransport{peer: peer, reviewer: reviewer, background: background}}
 	return out
 }
 
@@ -125,7 +126,10 @@ func (hub *providerRelayHub) start(id string, post *providerPost) {
 	hub.cancels[id] = cancel
 	hub.mu.Unlock()
 
-	slots := hub.parent.providerRelays.slots(true, hub.parent.backgroundLimit())
+	// Relay slots follow the caller's effective lane: foreground chains use
+	// the foreground pool and background chains (including inherited nested
+	// work) use the background pool.
+	slots := hub.parent.providerRelays.slots(post.Background, hub.parent.backgroundLimit())
 	go func() {
 		defer func() {
 			hub.mu.Lock()
@@ -150,6 +154,11 @@ func (hub *providerRelayHub) start(id string, post *providerPost) {
 			<-slots
 			_ = hub.write(investigationReply{Provider: &providerFrame{ID: id, Error: "no provider client configured"}})
 			return
+		}
+		if hub.parent.worker != nil {
+			// An intermediate worker forwards the relay up its own pipe to the
+			// root supervisor, preserving the caller's lane and reviewer flag.
+			client = clientWithPeerTransport(client, hub.parent.worker, post.Reviewer, post.Background)
 		}
 		frames := relayProviderPost(ctx, client, id, post, slots)
 		for {

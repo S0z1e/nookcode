@@ -485,9 +485,9 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 
 func (d *delegation) start(background bool) {
 	inv := d.inv
-	if d.spec != nil && d.spec.HTTPTimeout != nil {
-		d.posts = d.parent.providerRelays.slots(background, d.parent.backgroundLimit())
-	}
+	// Every delegation is relayed through the supervisor, including the default
+	// HTTP client path, so its provider requests must reserve a lane slot.
+	d.posts = d.parent.providerRelays.slots(background, d.parent.backgroundLimit())
 	deadline := time.Time{}
 	if parentDeadline, ok := d.ctx.Deadline(); ok {
 		deadline = parentDeadline

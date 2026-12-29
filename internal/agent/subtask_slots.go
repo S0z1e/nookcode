@@ -46,33 +46,33 @@ func maxSubtaskProcesses(maxDepth, baseConcurrency int) int {
 }
 
 type subtaskPipeOwner struct {
+	parent string
 	counts map[int]int
 	closed bool
 }
 
 // subtaskSlotBroker lives only in the root supervisor process. Root memory
 // channels cannot be shared with re-exec'd OS children, so workers acquire and
-// release per-depth process slots over their peer pipes and the root host
-// tracks outstanding pipe tokens per top-level child subtree to reclaim them on
-// exit.
+// release per-depth process slots over their peer pipes. Each token is owned by
+// the pipe that carried the request (and records its owner ancestry), so closing
+// any intermediate pipe reclaims every descendant token beneath it.
 type subtaskSlotBroker struct {
-	mu    sync.Mutex
-	pools map[int]chan struct{} // depth -> occupied slot tokens
-	owned map[*investigationHost]*subtaskPipeOwner
+	mu     sync.Mutex
+	pools  map[int]chan struct{} // depth -> occupied slot tokens
+	owners map[string]*subtaskPipeOwner
 }
 
-func (b *subtaskSlotBroker) initLocked(baseConcurrency int) {
+func (b *subtaskSlotBroker) initLocked() {
 	if b.pools == nil {
 		b.pools = make(map[int]chan struct{})
 	}
-	if b.owned == nil {
-		b.owned = make(map[*investigationHost]*subtaskPipeOwner)
+	if b.owners == nil {
+		b.owners = make(map[string]*subtaskPipeOwner)
 	}
-	_ = baseConcurrency
 }
 
 func (b *subtaskSlotBroker) poolLocked(depth, baseConcurrency int) chan struct{} {
-	b.initLocked(baseConcurrency)
+	b.initLocked()
 	if depth < 1 {
 		depth = 1
 	}
@@ -98,21 +98,57 @@ func (b *subtaskSlotBroker) acquireLocal(ctx context.Context, baseConcurrency in
 	return func() { once.Do(func() { <-pool }) }, nil
 }
 
-func (b *subtaskSlotBroker) acquirePipe(ctx context.Context, h *investigationHost, depth, baseConcurrency int) error {
+// ensureOwnerLocked registers an owner and its ancestry. A closed tombstone is
+// never deleted, so a late request arriving after a pipe closed is rejected
+// instead of creating a fresh unclosed owner that would hold a token forever.
+func (b *subtaskSlotBroker) ensureOwnerLocked(owner string, ancestors []string) (*subtaskPipeOwner, error) {
+	b.initLocked()
+	ids := make([]string, 0, 1+len(ancestors))
+	ids = append(ids, owner)
+	ids = append(ids, ancestors...)
+	for i, id := range ids {
+		if id == "" {
+			continue
+		}
+		parent := ""
+		if i+1 < len(ids) {
+			parent = ids[i+1]
+		}
+		st := b.owners[id]
+		if st == nil {
+			st = &subtaskPipeOwner{parent: parent, counts: make(map[int]int)}
+			b.owners[id] = st
+		} else if st.parent == "" && parent != "" {
+			st.parent = parent
+		}
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if st := b.owners[id]; st.closed {
+			return nil, context.Canceled
+		}
+	}
+	return b.owners[owner], nil
+}
+
+func (b *subtaskSlotBroker) acquirePipe(ctx context.Context, owner string, ancestors []string, depth, baseConcurrency int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if owner == "" {
+		return context.Canceled
+	}
 	if depth < 1 {
 		depth = 1
 	}
 	b.mu.Lock()
 	pool := b.poolLocked(depth, baseConcurrency)
-	st := b.owned[h]
-	if st == nil {
-		st = &subtaskPipeOwner{counts: make(map[int]int)}
-		b.owned[h] = st
-	}
-	closed := st.closed
+	st, err := b.ensureOwnerLocked(owner, ancestors)
 	b.mu.Unlock()
-	if closed {
-		return context.Canceled
+	if err != nil {
+		return err
 	}
 	select {
 	case pool <- struct{}{}:
@@ -120,23 +156,28 @@ func (b *subtaskSlotBroker) acquirePipe(ctx context.Context, h *investigationHos
 		return ctx.Err()
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if st.closed {
+	if st.closed || ctx.Err() != nil {
 		<-pool
-		return context.Canceled
+		closed := st.closed
+		b.mu.Unlock()
+		if closed {
+			return context.Canceled
+		}
+		return ctx.Err()
 	}
 	st.counts[depth]++
+	b.mu.Unlock()
 	return nil
 }
 
-func (b *subtaskSlotBroker) releasePipe(h *investigationHost, depth int) {
-	if depth < 1 {
-		depth = 1
+func (b *subtaskSlotBroker) releasePipe(owner string, depth int) {
+	if owner == "" || depth < 1 {
+		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	st := b.owned[h]
-	if st == nil || st.counts[depth] <= 0 {
+	st := b.owners[owner]
+	if st == nil || st.closed || st.counts[depth] <= 0 {
 		return
 	}
 	st.counts[depth]--
@@ -148,17 +189,33 @@ func (b *subtaskSlotBroker) releasePipe(h *investigationHost, depth int) {
 	}
 }
 
-func (b *subtaskSlotBroker) closePipeOwner(h *investigationHost) {
+// closePipeOwner marks the owner closed (retaining the tombstone) and returns
+// every token held by it and by any nested pipe owner beneath it.
+func (b *subtaskSlotBroker) closePipeOwner(owner string) {
+	if owner == "" {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	st := b.owned[h]
+	b.closeOwnerLocked(owner)
+}
+
+func (b *subtaskSlotBroker) closeOwnerLocked(owner string) {
+	b.initLocked()
+	st := b.owners[owner]
 	if st == nil {
+		st = &subtaskPipeOwner{closed: true}
+		b.owners[owner] = st
+	}
+	if st.closed {
 		return
 	}
 	st.closed = true
-	delete(b.owned, h)
 	for depth, n := range st.counts {
 		pool := b.pools[depth]
+		if pool == nil {
+			continue
+		}
 		for range n {
 			select {
 			case <-pool:
@@ -167,6 +224,15 @@ func (b *subtaskSlotBroker) closePipeOwner(h *investigationHost) {
 		}
 	}
 	st.counts = nil
+	var children []string
+	for id, child := range b.owners {
+		if id != owner && child.parent == owner && !child.closed {
+			children = append(children, id)
+		}
+	}
+	for _, id := range children {
+		b.closeOwnerLocked(id)
+	}
 }
 
 // acquireChildSlot reserves one worker-process slot before host.run spawns an
@@ -179,10 +245,11 @@ func (h *investigationHost) acquireChildSlot(ctx context.Context) (func(), error
 	if h.parent.worker != nil {
 		peer := h.parent.worker
 		depth := h.parent.SubtaskDepth + 1
-		// Use a background context for the RPC itself so a canceled caller never
-		// abandons a grant in flight; cancellation is checked below and a granted
-		// slot is released immediately instead of leaking at the root broker.
-		reply, err := peer.slotCall(context.Background(), investigationRequest{Kind: "subtask_slot_acquire", Depth: depth})
+		// The caller's context reaches the broker through slotCall's cancel
+		// frame. A grant that races with cancellation is returned explicitly by
+		// deliverSlotReply; a grant that arrives together with ctx.Err() here
+		// is released by the normal release closure below.
+		reply, err := peer.slotCall(ctx, investigationRequest{Kind: "subtask_slot_acquire", Depth: depth})
 		if err != nil {
 			return nil, err
 		}
@@ -190,8 +257,6 @@ func (h *investigationHost) acquireChildSlot(ctx context.Context) (func(), error
 			return nil, err
 		}
 		release := func() {
-			// Release always uses its own async RPC id so it cannot be stuck
-			// behind a blocking callMu holder (e.g. an approval dialog).
 			_, _ = peer.slotCall(context.Background(), investigationRequest{Kind: "subtask_slot_release", Depth: depth})
 		}
 		if err := ctx.Err(); err != nil {
@@ -206,16 +271,46 @@ func (h *investigationHost) acquireChildSlot(ctx context.Context) (func(), error
 
 // handleSlotRequest serves a pipe slot request off the host serve loop so a
 // full pool never blocks provider relay frames, dialogs, or cancellations. Only
-// the caller of the matching peer.call is waiting on a non-Provider reply.
+// the caller of the matching peer.slotCall is waiting on a SlotID reply.
 func (h *investigationHost) handleSlotRequest(ctx context.Context, req investigationRequest, write func(investigationReply) error) {
+	reqCtx, cancel := context.WithCancel(ctx)
+	if req.SlotID != "" {
+		h.slotMu.Lock()
+		if h.slotCancels == nil {
+			h.slotCancels = make(map[string]context.CancelFunc)
+		}
+		h.slotCancels[req.SlotID] = cancel
+		h.slotMu.Unlock()
+	}
 	go func() {
+		defer cancel()
 		r := investigationReply{SlotID: req.SlotID}
-		err := h.forwardSlotRequest(ctx, req)
+		err := h.forwardSlotRequest(reqCtx, req)
 		if err != nil {
 			r.Error = err.Error()
 		}
+		if req.SlotID != "" {
+			h.slotMu.Lock()
+			delete(h.slotCancels, req.SlotID)
+			h.slotMu.Unlock()
+		}
 		_ = write(r)
 	}()
+}
+
+// cancelSlotRequest withdraws a pending acquire/forward waiter promptly. The
+// canceled broker waiter or upstream slotCall never consumes a token after
+// cancellation; a racing grant is released by the grant recipient.
+func (h *investigationHost) cancelSlotRequest(slotID string) {
+	if slotID == "" {
+		return
+	}
+	h.slotMu.Lock()
+	cancel := h.slotCancels[slotID]
+	h.slotMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (h *investigationHost) forwardSlotRequest(ctx context.Context, req investigationRequest) error {
@@ -224,16 +319,15 @@ func (h *investigationHost) forwardSlotRequest(ctx context.Context, req investig
 	}
 	if h.parent.worker == nil {
 		if req.Kind == "subtask_slot_acquire" {
-			return h.parent.subtaskSlots.acquirePipe(ctx, h, req.Depth, h.parent.backgroundLimit())
+			return h.parent.subtaskSlots.acquirePipe(ctx, req.Owner, req.Ancestors, req.Depth, h.parent.backgroundLimit())
 		}
-		h.parent.subtaskSlots.releasePipe(h, req.Depth)
+		h.parent.subtaskSlots.releasePipe(req.Owner, req.Depth)
 		return nil
 	}
 	// Inside an intermediate worker: forward up our own supervisor pipe with
-	// the same async slot RPC (never callMu), preserving our own waiter key.
-	// Forwarding is not canceled midway so a granted slot is never orphaned
-	// between hops; the requesting worker releases it after checking its ctx.
-	reply, err := h.parent.worker.slotCall(context.Background(), req)
+	// the same async slot RPC (never callMu). slotCall propagates this ctx as a
+	// cancel frame so an abandoned nested wait is withdrawn at every hop.
+	reply, err := h.parent.worker.slotCall(ctx, req)
 	if err != nil {
 		return err
 	}

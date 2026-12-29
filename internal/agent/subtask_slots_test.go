@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -59,18 +60,18 @@ func TestSubtaskSlotBrokerEnforcesPerDepthBounds(t *testing.T) {
 
 	totalHeld := 33
 	// Depths 2..8: min(33, 4) = 4 concurrent workers each.
-	var owners []*investigationHost
+	var owners []string
 	for depth := 2; depth <= 8; depth++ {
-		owner := &investigationHost{}
+		owner := fmt.Sprintf("depth-%d-owner", depth)
 		owners = append(owners, owner)
 		for i := 0; i < 4; i++ {
-			if err := b.acquirePipe(ctx, owner, depth, base); err != nil {
+			if err := b.acquirePipe(ctx, owner, nil, depth, base); err != nil {
 				t.Fatalf("depth-%d acquire %d: %v", depth, i, err)
 			}
 			totalHeld++
 		}
 		short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-		err := b.acquirePipe(short, owner, depth, base)
+		err := b.acquirePipe(short, owner, nil, depth, base)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("depth-%d acquire beyond cap: err=%v, want deadline exceeded", depth, err)
@@ -83,21 +84,21 @@ func TestSubtaskSlotBrokerEnforcesPerDepthBounds(t *testing.T) {
 	// Releasing one slot at a depth lets exactly one new worker start.
 	owner := owners[0]
 	b.releasePipe(owner, 2)
-	if err := b.acquirePipe(ctx, owner, 2, base); err != nil {
+	if err := b.acquirePipe(ctx, owner, nil, 2, base); err != nil {
 		t.Fatalf("re-acquire after release: %v", err)
 	}
 
 	// Closing a top-level child subtree reclaims every nested slot it held.
 	b.closePipeOwner(owners[1]) // depth 3 owner holds 4 slots
 	for i := 0; i < 4; i++ {
-		fresh := &investigationHost{}
-		if err := b.acquirePipe(ctx, fresh, 3, base); err != nil {
+		fresh := fmt.Sprintf("fresh-depth-3-%d", i)
+		if err := b.acquirePipe(ctx, fresh, nil, 3, base); err != nil {
 			t.Fatalf("acquire depth 3 after reclaim %d: %v", i, err)
 		}
 	}
 	short, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	if err := b.acquirePipe(short, &investigationHost{}, 3, base); !errors.Is(err, context.DeadlineExceeded) {
+	if err := b.acquirePipe(short, "overflow-depth-3", nil, 3, base); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("depth 3 cap drifted after reclaim: err=%v, want deadline exceeded", err)
 	}
 
@@ -113,7 +114,7 @@ func TestSubtaskSlotBrokerConcurrentWaitersStillBounded(t *testing.T) {
 	b := &subtaskSlotBroker{}
 	const base = 32
 	ctx := context.Background()
-	owner := &investigationHost{}
+	owner := "concurrent-owner"
 
 	var held atomic.Int64
 	var mu sync.Mutex
@@ -126,7 +127,7 @@ func TestSubtaskSlotBrokerConcurrentWaitersStillBounded(t *testing.T) {
 				defer wg.Done()
 				wctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 				defer cancel()
-				if err := b.acquirePipe(wctx, owner, depth, base); err != nil {
+				if err := b.acquirePipe(wctx, owner, nil, depth, base); err != nil {
 					return // pool full within deadline
 				}
 				held.Add(1)
@@ -150,16 +151,16 @@ func TestSubtaskSlotBrokerConcurrentWaitersStillBounded(t *testing.T) {
 			release()
 		}
 		for i := 0; i < 4; i++ {
-			if err := b.acquirePipe(ctx, owner, depth, base); err != nil {
+			if err := b.acquirePipe(ctx, owner, nil, depth, base); err != nil {
 				t.Fatalf("depth %d reacquire %d after drain: %v", depth, i, err)
 			}
 		}
 	}
 	b.closePipeOwner(owner)
 	for depth := 2; depth <= 8; depth++ {
-		fresh := &investigationHost{}
 		for i := 0; i < 4; i++ {
-			if err := b.acquirePipe(ctx, fresh, depth, base); err != nil {
+			fresh := fmt.Sprintf("fresh-after-close-%d-%d", depth, i)
+			if err := b.acquirePipe(ctx, fresh, nil, depth, base); err != nil {
 				t.Fatalf("depth %d acquire after owner close: %v", depth, err)
 			}
 		}

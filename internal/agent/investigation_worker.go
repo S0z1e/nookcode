@@ -43,6 +43,8 @@ type investigationSpec struct {
 	Client                                 *llm.Client
 	Reviewer                               *llm.Client `json:",omitempty"` // parent model for automatic approvals
 	SelectedModel                          bool        `json:",omitempty"` // foreground investigationModel override
+	Background                             bool        `json:",omitempty"` // inherited relay lane from the supervisor
+	SlotPath                               []string    `json:",omitempty"` // slot pipe ownership from this worker to the root host
 	HTTPTimeout                            *time.Duration
 	ReviewTimeout                          *time.Duration `json:",omitempty"`
 	Tools                                  []llm.ToolDef
@@ -72,6 +74,9 @@ type investigationRequest struct {
 	Team                *teamRelay           `json:",omitempty"`
 	Depth               int                  `json:",omitempty"` // child nesting depth for slot acquire/release
 	SlotID              string               `json:",omitempty"` // async slot RPC correlation, bypasses callMu
+	TargetSlotID        string               `json:",omitempty"` // subtask_slot_cancel: the acquire SlotID to withdraw
+	Owner               string               `json:",omitempty"` // pipe owner of a slot token (sender's upstream pipe)
+	Ancestors           []string             `json:",omitempty"` // owner chain from the immediate parent pipe to the root host
 }
 
 // teamRelay carries a member's team_send or team_mailbox call to the
@@ -137,7 +142,17 @@ type investigationPeer struct {
 	// SlotID, independent of callMu and the single replies channel.
 	slotSeq     atomic.Uint64
 	slotMu      sync.Mutex
-	slotWaiters map[string]chan investigationReply
+	slotWaiters map[string]*slotWaiter
+	// slotPath is the upstream pipe-owner chain assigned by the supervisor.
+	// inheritedBackground is the effective relay lane of this worker's parent.
+	slotPath            []string
+	inheritedBackground bool
+}
+
+type slotWaiter struct {
+	ch       chan investigationReply
+	req      investigationRequest
+	canceled bool
 }
 
 func (p *investigationPeer) queueSteer(text string) {
@@ -177,14 +192,22 @@ func (p *investigationPeer) call(req investigationRequest) investigationReply {
 // without taking callMu. This lets a nested worker release a descendant slot
 // while an intermediate slot acquire is blocked on another pipe.
 func (p *investigationPeer) slotCall(ctx context.Context, req investigationRequest) (investigationReply, error) {
+	if err := ctx.Err(); err != nil {
+		return investigationReply{}, err
+	}
+	if (req.Kind == "subtask_slot_acquire" || req.Kind == "subtask_slot_release") && req.Owner == "" && len(p.slotPath) > 0 {
+		req.Owner = p.slotPath[0]
+		req.Ancestors = append([]string(nil), p.slotPath[1:]...)
+	}
 	id := fmt.Sprintf("slot-%d", p.slotSeq.Add(1))
 	req.SlotID = id
 	ch := make(chan investigationReply, 1)
+	waiter := &slotWaiter{ch: ch, req: req}
 	p.slotMu.Lock()
 	if p.slotWaiters == nil {
-		p.slotWaiters = make(map[string]chan investigationReply)
+		p.slotWaiters = make(map[string]*slotWaiter)
 	}
-	p.slotWaiters[id] = ch
+	p.slotWaiters[id] = waiter
 	p.slotMu.Unlock()
 	p.send(req)
 	select {
@@ -192,25 +215,41 @@ func (p *investigationPeer) slotCall(ctx context.Context, req investigationReque
 		return reply, nil
 	case <-ctx.Done():
 		p.slotMu.Lock()
-		delete(p.slotWaiters, id)
+		if cur := p.slotWaiters[id]; cur != nil {
+			// Keep the waiter registered so a racing grant is released
+			// explicitly by deliverSlotReply instead of leaking a token.
+			cur.canceled = true
+			p.slotMu.Unlock()
+			p.send(investigationRequest{Kind: "subtask_slot_cancel", TargetSlotID: id})
+			return investigationReply{}, ctx.Err()
+		}
 		p.slotMu.Unlock()
-		return investigationReply{}, ctx.Err()
+		// The reply won the race and is already buffered in ch.
+		return <-ch, nil
 	}
 }
 
 func (p *investigationPeer) deliverSlotReply(r investigationReply) {
 	p.slotMu.Lock()
-	ch := p.slotWaiters[r.SlotID]
-	if ch != nil {
+	waiter := p.slotWaiters[r.SlotID]
+	if waiter != nil {
 		delete(p.slotWaiters, r.SlotID)
 	}
 	p.slotMu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- r:
-		default:
-		}
+	if waiter == nil {
+		return
 	}
+	if waiter.canceled {
+		if waiter.req.Kind == "subtask_slot_acquire" && r.Error == "" {
+			// The pool granted the slot after the caller was canceled. Nobody
+			// owns it now, so return it to the broker exactly once.
+			go func() {
+				_, _ = p.slotCall(context.Background(), investigationRequest{Kind: "subtask_slot_release", Depth: waiter.req.Depth, Owner: waiter.req.Owner, Ancestors: waiter.req.Ancestors})
+			}()
+		}
+		return
+	}
+	waiter.ch <- r
 }
 
 func (p *investigationPeer) send(req investigationRequest) {
@@ -271,6 +310,8 @@ func failedInvestigation(reason string, err error) investigationResult {
 }
 
 func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (result investigationResult) {
+	p.slotPath = append([]string(nil), s.SlotPath...)
+	p.inheritedBackground = s.Background
 	store, err := session.OpenSubtaskWriter(s.Family, s.TranscriptID)
 	if err != nil {
 		result = failedInvestigation("error", err)

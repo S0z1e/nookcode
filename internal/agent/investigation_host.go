@@ -37,6 +37,9 @@ type investigationHost struct {
 	writeMu       sync.Mutex
 	writer        *json.Encoder
 	relayHub      *providerRelayHub
+	slotOwner     string // unique pipe owner ID for slots acquired by this host's child
+	slotMu        sync.Mutex
+	slotCancels   map[string]context.CancelFunc
 }
 
 func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) investigationResult {
@@ -107,6 +110,7 @@ func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) in
 		}
 	})
 	writer := json.NewEncoder(in)
+	h.initSlotPath(spec)
 	var result investigationResult
 	if err := writer.Encode(spec); err != nil {
 		result = failedInvestigation("child_exit", err)
@@ -142,9 +146,7 @@ type investigationInput struct {
 func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer *json.Encoder) investigationResult {
 	defer h.releaseUnusedPost()
 	h.writer = writer
-	if h.parent != nil && h.parent.worker == nil {
-		defer h.parent.subtaskSlots.closePipeOwner(h)
-	}
+	defer h.closeSlotOwner()
 	relayCtx, cancelRelays := context.WithCancel(ctx)
 	defer cancelRelays()
 	h.relayHub = &providerRelayHub{ctx: relayCtx, parent: h.parent, model: h.model, write: h.writeReply}
@@ -213,7 +215,13 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 			// pending dialog's reply slot; only peer.call requests expect replies.
 			switch req.Kind {
 			case "provider_relay":
-				h.relayHub.start(req.ID, req.Post)
+				post := req.Post
+				if post != nil && h.relayBackground() {
+					copied := *post
+					copied.Background = true
+					post = &copied
+				}
+				h.relayHub.start(req.ID, post)
 				continue
 			case "provider_relay_done", "provider_relay_cancel":
 				h.relayHub.cancel(req.ID)
@@ -223,6 +231,12 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				continue
 			case "subtask_slot_acquire", "subtask_slot_release":
 				h.handleSlotRequest(ctx, req, h.writeReply)
+				continue
+			case "subtask_slot_cancel":
+				h.cancelSlotRequest(req.TargetSlotID)
+				continue
+			case "subtask_slot_owner_closed":
+				h.handleSlotOwnerClosed(req.Owner)
 				continue
 			}
 			if dialog != nil {
@@ -342,7 +356,7 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		if client != nil && h.parent != nil && h.parent.worker != nil {
 			// Inside a worker host, forward nested downstream POSTs up our own
 			// supervisor pipe rather than calling this worker's pipe RoundTrip.
-			client = clientWithPeerTransport(client, h.parent.worker, isReview)
+			client = clientWithPeerTransport(client, h.parent.worker, isReview, h.relayBackground())
 		}
 		if client == nil {
 			err = errors.New("investigation has no provider client")
