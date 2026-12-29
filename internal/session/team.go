@@ -54,6 +54,29 @@ func TeamTaskBlocked(task TeamTask, byID map[string]TeamTask) bool {
 	return false
 }
 
+// TeamTaskUnreachable reports whether a task can never become unblocked: a
+// dependency, direct or transitive, was discarded or no longer exists.
+func TeamTaskUnreachable(task TeamTask, byID map[string]TeamTask) bool {
+	return teamTaskUnreachable(task, byID, make(map[string]bool))
+}
+
+func teamTaskUnreachable(task TeamTask, byID map[string]TeamTask, seen map[string]bool) bool {
+	for _, depID := range task.DependsOn {
+		if seen[depID] {
+			continue // already found reachable; dependencies are acyclic
+		}
+		dep, ok := byID[depID]
+		if !ok || dep.Status == TeamTaskDiscarded {
+			return true
+		}
+		if dep.Status != TeamTaskCompleted && dep.Status != TeamTaskAccepted && teamTaskUnreachable(dep, byID, seen) {
+			return true
+		}
+		seen[depID] = true
+	}
+	return false
+}
+
 func (s *Store) withTeamTasks(mutate bool, fn func(tasks *[]TeamTask) error) error {
 	return s.withOpenManagementLock(func() error {
 		family, _, err := s.openFamilyRootLocked(mutate)
@@ -206,6 +229,13 @@ func (s *Store) GetTeamTask(id string) (TeamTask, bool, error) {
 	return found, ok, err
 }
 
+func blockedTaskError(t TeamTask, byID map[string]TeamTask) error {
+	if TeamTaskUnreachable(t, byID) {
+		return fmt.Errorf("task %q depends on a discarded or missing task and can never start; discard it or create a new task", t.ID)
+	}
+	return fmt.Errorf("task %q is blocked by unfinished dependencies", t.ID)
+}
+
 func (s *Store) ClaimTeamTask(id, owner string) (TeamTask, error) {
 	id = strings.TrimSpace(id)
 	owner = strings.TrimSpace(owner)
@@ -227,7 +257,7 @@ func (s *Store) ClaimTeamTask(id, owner string) (TeamTask, error) {
 				return fmt.Errorf("task %q cannot be claimed in status %q", id, t.Status)
 			}
 			if TeamTaskBlocked(*t, byID) {
-				return fmt.Errorf("task %q is blocked by unfinished dependencies", id)
+				return blockedTaskError(*t, byID)
 			}
 			t.Status = TeamTaskInProgress
 			t.Owner = owner
@@ -264,7 +294,7 @@ func (s *Store) StartTeamTask(id, owner string) (prev, updated TeamTask, err err
 			switch t.Status {
 			case TeamTaskPending:
 				if TeamTaskBlocked(*t, byID) {
-					return fmt.Errorf("task %q is blocked by unfinished dependencies", id)
+					return blockedTaskError(*t, byID)
 				}
 			case TeamTaskInProgress, TeamTaskCompleted:
 			default:

@@ -19,6 +19,10 @@ const (
 	maxTeamMessageBytes    = 8192
 	maxTeamMailboxMessages = 200
 	maxTeamMailboxBytes    = 256 * 1024
+	// maxTeamMailboxFileBytes caps a mailbox file on disk. An append that
+	// would pass it first rewrites the file down to its newest
+	// maxTeamMailboxBytes, which is all a read returns anyway.
+	maxTeamMailboxFileBytes = 1 << 20
 )
 
 const (
@@ -269,6 +273,9 @@ func (s *Store) SendTeamMessage(from, to, body string) (TeamMessage, error) {
 		if err != nil {
 			return err
 		}
+		if info != nil && info.Size()+int64(len(line)) > maxTeamMailboxFileBytes {
+			return compactTeamMailbox(mbDir, fileName, info, line)
+		}
 		f, err := mbDir.OpenFile(fileName, os.O_CREATE|os.O_APPEND|os.O_WRONLY|metadataReadFlags, 0600)
 		if err != nil {
 			return err
@@ -284,6 +291,50 @@ func (s *Store) SendTeamMessage(from, to, body string) (TeamMessage, error) {
 		return errors.Join(f.Sync(), f.Close(), syncRootDirectory(mbDir))
 	})
 	return msg, err
+}
+
+// compactTeamMailbox atomically replaces a full mailbox with its newest whole
+// lines, up to maxTeamMailboxBytes, followed by line.
+func compactTeamMailbox(mbDir *os.Root, fileName string, info os.FileInfo, line []byte) error {
+	f, err := mbDir.OpenFile(fileName, os.O_RDONLY|metadataReadFlags, 0)
+	if err != nil {
+		return err
+	}
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) || checkTranscriptLinks(f) != nil {
+		_ = f.Close()
+		return fmt.Errorf("mailbox %s changed or has unsafe links", fileName)
+	}
+	start := max(opened.Size()-maxTeamMailboxBytes, 0)
+	tail := make([]byte, opened.Size()-start)
+	_, err = f.ReadAt(tail, start)
+	_ = f.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if start > 0 {
+		// Drop the partial line the window starts in.
+		if i := bytes.IndexByte(tail, '\n'); i >= 0 {
+			tail = tail[i+1:]
+		} else {
+			tail = nil
+		}
+	}
+	tmpName := fileName + ".tmp-" + rand.Text()
+	tf, err := mbDir.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = tf.Write(append(tail, line...))
+	if err = errors.Join(err, tf.Sync(), tf.Close()); err != nil {
+		_ = mbDir.Remove(tmpName)
+		return err
+	}
+	if err := mbDir.Rename(tmpName, fileName); err != nil {
+		_ = mbDir.Remove(tmpName)
+		return err
+	}
+	return syncRootDirectory(mbDir)
 }
 
 func (s *Store) ReadTeamMailbox(name string) ([]TeamMessage, error) {
