@@ -1,12 +1,9 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -159,7 +156,7 @@ func (c *Config) teamTask(argsJSON string) (tools.ToolResult, error) {
 		if c.teamRuns.taskActive(strings.TrimSpace(args.ID)) {
 			return tools.ToolResult{}, fmt.Errorf("team task %q has a running delegation; wait for it to finish", args.ID)
 		}
-		var applied []string
+		var applied *appliedTaskPatch
 		if args.Action == "accept" {
 			task, ok, err := c.Session.GetTeamTask(args.ID)
 			if err != nil {
@@ -175,8 +172,14 @@ func (c *Config) teamTask(argsJSON string) (tools.ToolResult, error) {
 				return tools.ToolResult{}, err
 			}
 		}
+		defer applied.close()
 		t, err := c.Session.SettleTeamTask(args.ID, args.Action)
 		if err != nil {
+			// Keep accept all-or-nothing: the task stays completed, so its
+			// changes must not stay in the workspace either.
+			if revertErr := applied.revert(); revertErr != nil {
+				return tools.ToolResult{}, errors.Join(err, fmt.Errorf("revert applied changes: %w", revertErr))
+			}
 			return tools.ToolResult{}, err
 		}
 		cleaned := c.cleanupTaskWorktree(t)
@@ -185,7 +188,11 @@ func (c *Config) teamTask(argsJSON string) (tools.ToolResult, error) {
 			"worktree_cleaned": cleaned,
 		}
 		if args.Action == "accept" {
-			out["applied_files"] = applied
+			var files []string
+			if applied != nil {
+				files = applied.files
+			}
+			out["applied_files"] = files
 		}
 		payload = out
 	default:
@@ -251,15 +258,24 @@ func (c *Config) sendTeamMessage(from, to, body string) (map[string]any, error) 
 	if to == from {
 		return nil, fmt.Errorf("team_send cannot send a message to yourself (%s)", from)
 	}
+	var member session.TeamMember
+	if to != teamLead {
+		m, ok, err := c.Session.GetTeamMember(to)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("team member %q is unknown; teammates join when delegated with member", to)
+		}
+		member = m
+	}
 	msg, err := c.Session.SendTeamMessage(from, to, body)
 	if err != nil {
 		return nil, err
 	}
 	steered := false
-	if msg.To != teamLead {
-		if m, ok, err := c.Session.GetTeamMember(msg.To); err == nil && ok && m.InvocationID != "" {
-			steered = c.SteerSubtask(m.InvocationID, fmt.Sprintf("[mailbox from %s]: %s", msg.From, msg.Body))
-		}
+	if member.InvocationID != "" {
+		steered = c.SteerSubtask(member.InvocationID, fmt.Sprintf("[mailbox from %s]: %s", msg.From, msg.Body))
 	}
 	return map[string]any{"message": msg, "steered": steered}, nil
 }
@@ -286,85 +302,6 @@ func (c *Config) teamMailbox(argsJSON string) (tools.ToolResult, error) {
 		return tools.ToolResult{}, err
 	}
 	return tools.ToolResult{Text: string(data)}, nil
-}
-
-// applyTaskWorktree applies the changes a completed task made in its kept
-// worktree to the parent workspace and returns the changed paths, relative to
-// the repository root. git apply is all-or-nothing, so on any conflict the
-// workspace is untouched and the task stays completed with its worktree.
-func (c *Config) applyTaskWorktree(task session.TeamTask) ([]string, error) {
-	if task.WorktreeDir == "" {
-		return nil, nil
-	}
-	if c.ActiveToolMode() == ToolModePlan {
-		return nil, errors.New("accepting a task with a worktree writes to the workspace and is not available in plan mode")
-	}
-	if c.Exec == nil || c.Exec.Root == "" {
-		return nil, errors.New("accept requires a workspace")
-	}
-	if !strings.HasPrefix(filepath.Base(filepath.Dir(filepath.Clean(task.WorktreeDir))), "gmh-worktree-") {
-		return nil, fmt.Errorf("task %q worktree %s is not a delegation worktree", task.ID, task.WorktreeDir)
-	}
-	if info, err := os.Stat(task.WorktreeDir); err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("task %q worktree %s is missing; discard the task or delegate it again", task.ID, task.WorktreeDir)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*worktreeGitTimeout)
-	defer cancel()
-	top, err := runGit(ctx, c.Exec.Root, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, fmt.Errorf("accept requires a git workspace: %w", err)
-	}
-	repoRoot := strings.TrimSpace(top)
-	wt := &worktreeHandle{dir: task.WorktreeDir, tmpBase: filepath.Dir(filepath.Clean(task.WorktreeDir))}
-	if err := wt.stageAll(ctx); err != nil {
-		return nil, fmt.Errorf("stage worktree changes: %w", err)
-	}
-	base := wt.changeBase()
-	names, err := runGit(ctx, wt.dir, "diff", "--cached", "--name-only", "-z", base)
-	if err != nil {
-		return nil, fmt.Errorf("list worktree changes: %w", err)
-	}
-	workspaceRoot := c.Exec.Root
-	if resolved, err := filepath.EvalSymlinks(workspaceRoot); err == nil {
-		workspaceRoot = resolved // git reports the canonical top level
-	}
-	var files []string
-	for _, rel := range strings.Split(names, "\x00") {
-		if rel == "" {
-			continue
-		}
-		inWorkspace, err := filepath.Rel(workspaceRoot, filepath.Join(repoRoot, rel))
-		if err != nil || inWorkspace == ".." || strings.HasPrefix(inWorkspace, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("task %q changes %s outside the workspace; apply it manually from %s", task.ID, rel, task.WorktreeDir)
-		}
-		if tools.IsProtectedWorkspacePath(c.Exec.Root, inWorkspace) {
-			return nil, fmt.Errorf("task %q changes protected path %s; review and apply it manually from %s", task.ID, rel, task.WorktreeDir)
-		}
-		files = append(files, rel)
-	}
-	if len(files) == 0 {
-		return nil, nil
-	}
-	patch, err := runGit(ctx, wt.dir, "diff", "--cached", "--binary", "--no-color", base)
-	if err != nil {
-		return nil, fmt.Errorf("build worktree patch: %w", err)
-	}
-	f, err := os.CreateTemp("", "nook-accept-*.patch")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.WriteString(patch); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	if _, err := runGit(ctx, repoRoot, "apply", "--binary", "--whitespace=nowarn", f.Name()); err != nil {
-		return nil, fmt.Errorf("task %q does not apply cleanly to the workspace (it changed since the delegation started?); nothing was written: %w", task.ID, err)
-	}
-	return files, nil
 }
 
 func (c *Config) readTeamMailbox(name string) (map[string]any, error) {
