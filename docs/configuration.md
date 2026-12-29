@@ -273,6 +273,11 @@ ends the turn immediately, and no advance reminder is injected.
     (unlimited). The counter resets on the next user turn.
   - Any other non-empty string is a configuration error.
 
+The notices these actions inject (the step reminder, the `"extend"` grace
+notice, the early-finish self-check, and the grace closing instruction) are
+turn-local: they stay in the session transcript, but once a later user turn
+starts they are left out of the prompt sent to the model, because the step
+counters they describe have been reset.
 
 ## LLM retry budget & empty replies
 
@@ -294,9 +299,9 @@ Error handling is split by category:
 | Category | Behavior |
 | --- | --- |
 | Quota-exhausted 429 (`insufficient_quota`, `credit balance`, `usage limit`, `额度已用完`, etc.) | Never retried; fails immediately (ordinary rate-limit 429s still retry). |
-| DNS `IsNotFound` (NXDOMAIN / no such host) | Never retried; fails immediately. |
+| DNS `IsNotFound` (NXDOMAIN / no such host) | Retried up to `min(maxLLMAttempts, 4)` attempts (default budget: backoff 2s, 4s, 8s). On macOS a brief offline period (Wi-Fi switch, VPN reconnect, wake from sleep) also surfaces as `IsNotFound`, so it does not fail fast; a dead or mistyped hostname still fails after at most 4 attempts instead of consuming up to `maxLLMAttempts` attempts. |
 | Transport-level `ECONNREFUSED` / Windows `WSAECONNREFUSED` (connection refused) | Never retried; fails immediately. Classification uses typed transport errors (`net.OpError` / syscall errno) only, never API response body text: a 502/503 gateway body mentioning `Connection refused` is still a transient API error and remains retryable. Local proxy users: this is intentional so a stopped local proxy/gateway fails fast instead of looping on backoff — start the local proxy and retry. |
-| Transient 408/500/502/503/504/529, ordinary 429/403 waves, idle stream timeout, protocol/stream cutoff | Retried up to `maxLLMAttempts` (default 4). Backoff is `2s, 4s, 8s, 16s` capped at 16s without Retry-After; with `Retry-After` (seconds or HTTP-date) or `retry-after-ms`, delay is `min(max(retryAfter, backoff), 60s)`. |
+| Transient 408/500/502/503/504/529, ordinary 429/403 waves, idle stream timeout, protocol/stream cutoff | Retried up to `maxLLMAttempts` (default 4). Backoff is `2s, 4s, 8s, 16s`, capped at 16s. With `Retry-After` (seconds or HTTP-date) or `retry-after-ms`, delay is `min(max(retryAfter, cappedBackoff), 60s)`. |
 | Context length exceeded | Reactive compaction recovery (at most 2 times) and re-send. |
 | Tool JSON / schema argument errors | Returned as `ToolError` observation for the model to fix; the whole LLM call is not re-issued, and failed-fix budgets use `maxFailedFixAttempts`. |
 | Refusal / `content_filter` | Immediate error, no retry. |

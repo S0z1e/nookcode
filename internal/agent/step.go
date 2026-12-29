@@ -26,6 +26,14 @@ func (c *Config) maxLLMAttempts() int {
 	return c.MaxLLMAttempts
 }
 
+// dnsNotFoundMaxAttempts bounds retries of a DNS "no such host" failure. A
+// typo'd or dead hostname never resolves, so it must not consume the full
+// maxLLMAttempts budget (up to 20 attempts). On macOS, however, a brief offline
+// period (Wi-Fi switch, VPN reconnect, wake from sleep) also surfaces as
+// net.DNSError{IsNotFound: true}, so it keeps the default 4-attempt budget
+// (2s, 4s, 8s of backoff) instead of failing fast.
+const dnsNotFoundMaxAttempts = 4
+
 // maxFailedFixAttempts returns the consecutive-failure budget.
 func (c *Config) maxFailedFixAttempts() int {
 	if c.MaxFailedFixAttempts <= 0 {
@@ -37,21 +45,19 @@ func (c *Config) maxFailedFixAttempts() int {
 // retryDelay is the backoff before attempt `attempt+1`, after
 // attempt `attempt` failed: exponential 2s, 4s, 8s, capped at 16s.
 // When the provider supplies Retry-After, the delay is
-// min(max(retryAfter, backoff), 60s): a short Retry-After never
+// min(max(retryAfter, cappedBackoff), 60s): a short Retry-After never
 // shortens a longer exponential backoff, and long ones cap at 60s.
 func retryDelay(attempt int, retryAfter time.Duration) time.Duration {
 	d := time.Duration(1<<uint(attempt)) * time.Second
-	if retryAfter > 0 {
-		if retryAfter > d {
-			d = retryAfter
-		}
-		if d > 60*time.Second {
-			return 60 * time.Second
-		}
+	if d > 16*time.Second {
+		d = 16 * time.Second
+	}
+	if retryAfter <= 0 {
 		return d
 	}
-	if d > 16*time.Second {
-		return 16 * time.Second
+	d = max(d, retryAfter)
+	if d > 60*time.Second {
+		return 60 * time.Second
 	}
 	return d
 }
@@ -116,7 +122,11 @@ func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, o
 			return attempt, spent, nil
 		}
 		contextOverflow := llm.IsContextLengthExceeded(err)
-		retry := !doneSeen && !contextOverflow && ctx.Err() == nil && llm.IsRetryable(err) && attempt < attempts
+		budget := attempts
+		if llm.IsDNSNotFound(err) && budget > dnsNotFoundMaxAttempts {
+			budget = dnsNotFoundMaxAttempts
+		}
+		retry := !doneSeen && !contextOverflow && ctx.Err() == nil && llm.IsRetryable(err) && attempt < budget
 		var protocolErr *llm.ProtocolError
 		var runawayErr *llm.RunawayToolInputError
 		var reasoningErr *llm.ReasoningLoopError
@@ -134,7 +144,7 @@ func (c *Config) streamStepWithClient(ctx context.Context, client *llm.Client, o
 			return attempt, spent, err
 		}
 		delay := retryDelay(attempt, llm.RetryAfter(err))
-		c.emit(Event{Kind: EventStepRetry, Text: fmt.Sprintf("%s failed (attempt %d/%d): %v; retrying in %s", operation, attempt, attempts, err, delay), RetryAttempt: attempt + 1})
+		c.emit(Event{Kind: EventStepRetry, Text: fmt.Sprintf("%s failed (attempt %d/%d): %v; retrying in %s", operation, attempt, budget, err, delay), RetryAttempt: attempt + 1})
 		if !c.sleep(ctx, delay) {
 			return attempt, spent, err
 		}

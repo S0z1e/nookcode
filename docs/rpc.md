@@ -455,8 +455,8 @@ Transient LLM failures are retried, not fatal: a failed LLM call is
 retried up to 4 attempts in total (the first attempt plus up to 3
 retries) when the failure is transient — HTTP 403, 429, 500, 502,
 503 or 504, a dropped connection, or a stream cut off mid-reply —
-with exponential backoff of 2s, 4s, 8s (a provider
-`Retry-After` header replaces the backoff, capped at 60s). 401 and
+with exponential backoff of 2s, 4s, 8s, 16s (capped at 16s; a provider
+`Retry-After` header raises the delay to `min(max(retryAfter, backoff), 60s)`). 401 and
 other 4xx are never retried. A cut-off stream is retried too: the
 partial reply is discarded first (a `step_discard` event tells the
 GUI to drop it), so streamed text is never duplicated. Only a

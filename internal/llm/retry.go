@@ -35,6 +35,31 @@ type RetryableTransportError string
 
 func (e RetryableTransportError) Error() string { return string(e) }
 
+// DNSNotFoundTransportError retains a supervisor transport's DNS not-found
+// classification when its concrete net.DNSError cannot cross the investigation
+// pipe. agent.streamStep gives it the same bounded retry budget as a direct
+// net.DNSError.
+type DNSNotFoundTransportError string
+
+func (e DNSNotFoundTransportError) Error() string { return string(e) }
+
+// IsDNSNotFound reports whether err is a name-resolution failure for a host
+// that does not exist (NXDOMAIN / "no such host"). It is retried with a small
+// bounded budget rather than failing fast: on macOS a brief offline period
+// (Wi-Fi switch, VPN reconnect, wake from sleep) surfaces as
+// net.DNSError{IsNotFound: true} too.
+func IsDNSNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return true
+	}
+	var transport DNSNotFoundTransportError
+	return errors.As(err, &transport)
+}
+
 // parseRetryAfter reads a Retry-After header as either delta-seconds or an
 // RFC 7231 HTTP-date. Past dates and unparsable values return zero duration.
 func parseRetryAfter(h string) time.Duration {
@@ -118,21 +143,22 @@ func IsRetryable(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	// Quota exhaustion, non-existent DNS names and refused TCP ports do not
-	// recover within a backoff window (e.g. local proxy not started). Refusal
-	// is classified from transport errors only: a gateway 502/503 response
-	// body that mentions "connection refused" is still a transient API error.
+	// Quota exhaustion and refused TCP ports do not recover within a backoff
+	// window (e.g. local proxy not started). Refusal is classified from
+	// transport errors only: a gateway 502/503 response body that mentions
+	// "connection refused" is still a transient API error. DNS "no such host"
+	// is retryable (see IsDNSNotFound); agent.streamStep caps its attempts.
 	if isQuotaExhausted(err) || isConnectionRefused(err) {
-		return false
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
 		return false
 	}
 	var runaway *RunawayToolInputError
 	var reasoning *ReasoningLoopError
 	if errors.As(err, &runaway) || errors.As(err, &reasoning) {
 		return false
+	}
+	var dnsNotFound DNSNotFoundTransportError
+	if errors.As(err, &dnsNotFound) {
+		return true
 	}
 	var transport RetryableTransportError
 	if errors.As(err, &transport) {

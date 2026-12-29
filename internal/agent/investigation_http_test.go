@@ -226,3 +226,13 @@ func TestChildRetriesRelayedTCPResetAfterPartialUsage(t *testing.T) {
 		t.Fatalf("usage=%+v", usage)
 	}
 }
+
+func TestProviderExchangePreservesDNSNotFoundForWorkerBudget(t *testing.T) {
+	frames := make(chan *providerFrame, 1)
+	frames <- &providerFrame{Error: "Post \"https://nonexistent.invalid/v1\": dial tcp: lookup nonexistent.invalid: no such host", Retryable: true, DNSNotFound: true}
+	x := &providerExchange{ctx: context.Background(), frames: frames}
+	_, err := x.next()
+	if !llm.IsDNSNotFound(err) || !llm.IsRetryable(err) {
+		t.Fatalf("relayed DNS not-found = %T %v, want a retryable DNSNotFoundTransportError", err, err)
+	}
+}

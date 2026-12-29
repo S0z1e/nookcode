@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"nook/internal/llm"
+	"nook/internal/session"
 	"nook/internal/tools"
 )
 
@@ -339,4 +341,130 @@ func TestEarlyFinishActionVerifyFiniteUnlimitedAndReset(t *testing.T) {
 	if err != nil || text != "allowed finish" || len(*reqs) != 1 {
 		t.Fatalf("allow: text=%q err=%v requests=%d, want 1", text, err, len(*reqs))
 	}
+}
+
+func TestStaleTurnNoticesExcludedFromLaterTurns(t *testing.T) {
+	c := stepBudgetTestConfig(t, "http://127.0.0.1:1")
+	history := []llm.Message{
+		{Role: "user", Kind: "task", Content: "first task"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{budgetCall("c1", "read", stepBudgetToolArgs(0))}},
+		{Role: "tool", ToolCallID: "c1", Content: "line 1"},
+		{Role: "user", Kind: "step_reminder", Content: "Step budget reminder: prepare to wrap up."},
+		{Role: "user", Kind: "step_extend", Content: "Step cap reached. no further extension will be given."},
+		{Role: "user", Kind: "early_finish_verify", Content: "Before ending this turn, check your work."},
+		{Role: "user", Kind: "grace", Content: "You have reached the step limit. Do not call any more tools."},
+		{Role: "user", Kind: "empty_reply_retry", Content: "Your previous response was empty."},
+		{Role: "assistant", Content: "first answer"},
+		{Role: "user", Kind: "task", Content: "second task"},
+		{Role: "user", Kind: "step_reminder", Content: "Step budget reminder: current turn only."},
+	}
+	view := c.promptView(history)
+	if len(history) != 11 || history[3].Kind != "step_reminder" {
+		t.Fatalf("promptView mutated the transcript: len=%d", len(history))
+	}
+	if n := countWireContent(view, "Step budget reminder:"); n != 1 {
+		t.Fatalf("promptView kept %d step reminders, want only the current turn's 1", n)
+	}
+	for _, needle := range []string{"no further extension will be given", "Before ending this turn, check your work", "Do not call any more tools", "Your previous response was empty"} {
+		if n := countWireContent(view, needle); n != 0 {
+			t.Fatalf("promptView kept %d stale notices containing %q, want 0", n, needle)
+		}
+	}
+	for _, needle := range []string{"first task", "first answer", "second task", "current turn only"} {
+		if n := countWireContent(view, needle); n != 1 {
+			t.Fatalf("promptView dropped real message %q (count=%d), want 1", needle, n)
+		}
+	}
+	if want := c.promptViewRepaired(history); !slices.EqualFunc(view, want, func(a, b llm.Message) bool {
+		return a.Role == b.Role && a.Kind == b.Kind && a.Content == b.Content
+	}) {
+		t.Fatalf("promptView and promptViewRepaired disagree on stale notice filtering")
+	}
+	gotBytes, gotImages := estimateRepairedPromptStats(history, c.Tools, true)
+	wantBytes, wantImages := estimatePromptStats(view, c.Tools)
+	if gotBytes != wantBytes || gotImages != wantImages {
+		t.Fatalf("estimateRepairedPromptStats = (%d, %d), want (%d, %d)", gotBytes, gotImages, wantBytes, wantImages)
+	}
+	// A mid-turn incremental tail has no turn start and keeps its own notice.
+	tail := c.promptView(history[len(history)-2:])
+	if countWireContent(tail, "Step budget reminder:") != 1 {
+		t.Fatalf("mid-turn tail dropped its current reminder")
+	}
+}
+
+func TestLaterTurnPromptDropsStaleStepBudgetNotices(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	srv, reqs := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
+		switch i {
+		case 0:
+			return 200, toolCallSSE("r0", "read", stepBudgetToolArgs(0))
+		case 1:
+			return 200, textSSE("early final")
+		case 2:
+			return 200, toolCallSSE("r2", "read", stepBudgetToolArgs(2))
+		case 4:
+			return 200, toolCallSSE("r4", "read", stepBudgetToolArgs(4))
+		case 5:
+			return 200, toolCallSSE("r5", "read", stepBudgetToolArgs(5))
+		case 6:
+			return 200, toolCallSSE("r6", "read", stepBudgetToolArgs(6))
+		default:
+			return 200, textSSE(fmt.Sprintf("turn finished %d", i))
+		}
+	})
+	defer srv.Close()
+	c := stepBudgetTestConfig(t, srv.URL)
+	c.MaxSteps = 3
+	c.StepReminderRemaining = 1
+	c.StepCapOverAction = "extend"
+	c.StepCapExtendSteps = 1 // hard cap 4: steps 0..3
+	c.EarlyFinishAction = "verify"
+	store, err := session.Open("stale-step-notices", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+
+	// Turn 1: tool call, final text (early-finish self-check), tool call
+	// (reminder), final text (extend notice).
+	firstTask := llm.Message{Role: "user", Kind: "task", Content: "first task"}
+	if err := store.Append(firstTask); err != nil {
+		t.Fatal(err)
+	}
+	text, _, err := c.Run(context.Background(), []llm.Message{firstTask})
+	if err != nil || text != "turn finished 3" || c.LastTerminalReason != TerminalEndTurn || len(*reqs) != 4 {
+		t.Fatalf("turn 1: text=%q err=%v reason=%s requests=%d toolErrors=%q", text, err, c.LastTerminalReason, len(*reqs), lastStepBudgetToolErrors(t, *reqs))
+	}
+	lastTurn1 := decodeWireMessages(t, (*reqs)[3].body)
+	if countWireContent(lastTurn1, "Step budget reminder:") != 1 || countWireContent(lastTurn1, "no further extension will be given") != 1 || countWireContent(lastTurn1, "Before ending this turn, check your work") != 1 {
+		t.Fatalf("turn 1 last request notices: reminder=%d extend=%d verify=%d, want 1 each", countWireContent(lastTurn1, "Step budget reminder:"), countWireContent(lastTurn1, "no further extension will be given"), countWireContent(lastTurn1, "Before ending this turn, check your work"))
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if countWireContent(saved, "Step budget reminder:") != 1 || countWireContent(saved, "no further extension will be given") != 1 || countWireContent(saved, "Before ending this turn, check your work") != 1 {
+		t.Fatal("persisted transcript should keep turn 1 notices")
+	}
+
+	// Turn 2 starts from the persisted transcript, as the app does.
+	history := append(saved, llm.Message{Role: "user", Kind: "task", Content: "second task"})
+	text, _, err = c.Run(context.Background(), history)
+	if err != nil || text != "turn finished 7" || c.LastTerminalReason != TerminalEndTurn || len(*reqs) != 8 {
+		t.Fatalf("turn 2: text=%q err=%v reason=%s requests=%d toolErrors=%q", text, err, c.LastTerminalReason, len(*reqs), lastStepBudgetToolErrors(t, *reqs))
+	}
+	firstTurn2 := decodeWireMessages(t, (*reqs)[4].body)
+	if countWireContent(firstTurn2, "Step budget reminder:") != 0 || countWireContent(firstTurn2, "no further extension will be given") != 0 || countWireContent(firstTurn2, "Before ending this turn, check your work") != 0 {
+		t.Fatalf("turn 2 replayed stale turn 1 notices: reminder=%d extend=%d verify=%d", countWireContent(firstTurn2, "Step budget reminder:"), countWireContent(firstTurn2, "no further extension will be given"), countWireContent(firstTurn2, "Before ending this turn, check your work"))
+	}
+	if countWireContent(firstTurn2, "first task") != 1 || countWireContent(firstTurn2, "second task") != 1 {
+		t.Fatal("turn 2 prompt lost earlier conversation")
+	}
+	lastTurn2 := decodeWireMessages(t, (*reqs)[7].body)
+	if countWireContent(lastTurn2, "Step budget reminder:") != 1 || countWireContent(lastTurn2, "no further extension will be given") != 1 {
+		t.Fatalf("turn 2 notices: reminder=%d extend=%d, want 1 each", countWireContent(lastTurn2, "Step budget reminder:"), countWireContent(lastTurn2, "no further extension will be given"))
+	}
+	assertWireToolPairing(t, lastTurn2)
 }

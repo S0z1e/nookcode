@@ -88,6 +88,9 @@ type providerFrame struct {
 	Data       []byte      `json:",omitempty"`
 	Error      string      `json:",omitempty"`
 	Retryable  bool        `json:",omitempty"`
+	// DNSNotFound keeps a supervisor's net.DNSError{IsNotFound: true}
+	// classification across the pipe so the worker bounds its retries.
+	DNSNotFound bool `json:",omitempty"`
 }
 
 func relayProviderPost(ctx context.Context, client *llm.Client, id string, post *providerPost, slots chan struct{}) <-chan *providerFrame {
@@ -133,6 +136,7 @@ func relayProviderPost(ctx context.Context, client *llm.Client, id string, post 
 		case err != nil && err != io.EOF:
 			end.Error = err.Error()
 			end.Retryable = llm.IsRetryable(err)
+			end.DNSNotFound = llm.IsDNSNotFound(err)
 		}
 		send(end)
 	}()
@@ -205,6 +209,9 @@ func (x *providerExchange) next() (*providerFrame, error) {
 		case io.ErrUnexpectedEOF.Error():
 			return nil, io.ErrUnexpectedEOF
 		default:
+			if f.DNSNotFound {
+				return nil, llm.DNSNotFoundTransportError(f.Error)
+			}
 			if f.Retryable {
 				return nil, llm.RetryableTransportError(f.Error)
 			}
