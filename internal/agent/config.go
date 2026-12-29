@@ -77,9 +77,22 @@ type Config struct {
 	// MaxBackgroundSubtasks bounds concurrent background delegate slots.
 	// 0 or negative uses the default (maxBackgroundSubtasks = 2).
 	MaxBackgroundSubtasks int
-	Session               *session.Store
-	Verification          *verification.Policy
-	verifier              *verificationRun
+	// SubtaskMaxDepth bounds nested delegation depth: 0 applies DefaultSubtaskMaxDepth (1).
+	SubtaskMaxDepth int
+	// SubtaskDepth is this agent's own nesting depth (0 = main agent, 1 = child, ...).
+	SubtaskDepth int
+	// SubtaskWritable reports whether this subtask itself was granted writable tools.
+	SubtaskWritable bool
+	// SubtaskWorktree: nil enables temporary worktrees for writable subtasks;
+	// false runs writable subtasks directly in the main workspace.
+	SubtaskWorktree *bool
+
+	nestedUsageMu sync.Mutex
+	nestedUsage   llm.Usage
+
+	Session      *session.Store
+	Verification *verification.Policy
+	verifier     *verificationRun
 	// OnEvent receives every loop event; the caller renders them.
 	// (There is no OnText: streamed text arrives as TextDelta events.)
 	OnEvent func(Event)

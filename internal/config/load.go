@@ -219,6 +219,9 @@ func Merge(dst, src *File) {
 
 	overridePtrClone(&dst.MaxSteps, src.MaxSteps)
 	overridePtrClone(&dst.MaxBackgroundSubtasks, src.MaxBackgroundSubtasks)
+	overridePtrClone(&dst.SubtaskConcurrency, src.SubtaskConcurrency)
+	overridePtrClone(&dst.SubtaskMaxDepth, src.SubtaskMaxDepth)
+	overridePtrClone(&dst.SubtaskWorktree, src.SubtaskWorktree)
 	overridePtrClone(&dst.MaxFailedFixAttempts, src.MaxFailedFixAttempts)
 	overridePtrClone(&dst.BashTimeoutSeconds, src.BashTimeoutSeconds)
 	overridePtrClone(&dst.BashOutputInlineMaxBytes, src.BashOutputInlineMaxBytes)

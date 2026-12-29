@@ -262,6 +262,7 @@ func (c *Config) deliverSubtask(msgs []llm.Message, done subtaskCompletion) []ll
 	b := c.background
 	b.pending--
 	c.addObservedUsage(&b.usage, done.usage)
+	c.addNestedUsage(done.usage)
 	defer c.activeSubtasks.remove(done.report.InvocationID)
 	if !done.finalized {
 		c.noteStorageErr(done.err)

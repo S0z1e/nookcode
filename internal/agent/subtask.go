@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,11 @@ const (
 	delegateProfileExplore  = "explore"
 	delegateProfileReviewer = "reviewer"
 	delegateProfileCoder    = "coder"
+
+	// DefaultSubtaskMaxDepth allows the main agent to delegate one level when subtaskMaxDepth is unset or 0.
+	DefaultSubtaskMaxDepth = 1
+	// MaxSubtaskMaxDepth caps nested delegation depth at 8 levels below the main agent.
+	MaxSubtaskMaxDepth = 8
 )
 
 func resolveDelegateProfile(profile string, writable bool) (string, error) {
@@ -80,8 +86,29 @@ func investigationTools(offered []llm.ToolDef) []llm.ToolDef {
 	return defs
 }
 
-func writableSubtaskPrompt(defs []llm.ToolDef) string {
+func writableSubtaskPrompt(defs []llm.ToolDef, worktreeEnabled ...bool) string {
+	wt := len(worktreeEnabled) == 0 || worktreeEnabled[0]
+	if !wt {
+		return formatSubtaskPrompt("Complete the delegated coding task. This subtask runs in the main working directory and edits files directly; keep_worktree is ignored. You may read, write, edit files, and run shell commands to verify your changes. Changes are written straight into the shared main workspace and no automatic worktree diff summary is produced, so list exact edited paths in your report. End with a concise report covering: (1) changes made (files and behavior), (2) verification run (exact commands and results), (3) what was not verified and why, and (4) remaining risks or open items.", defs)
+	}
 	return formatSubtaskPrompt("Complete the delegated coding task inside an isolated temporary git worktree. You may read, write, edit files, and run shell commands to verify your changes. The parent working tree is untouched; changed files and diff are summarized back to the parent automatically. End with a concise report covering: (1) changes made (files and behavior), (2) verification run (exact commands and results), (3) what was not verified and why, and (4) remaining risks or open items.", defs)
+}
+
+// SubtaskWorktreeEnabled reports whether writable subtasks run in isolated worktrees.
+func (c *Config) SubtaskWorktreeEnabled() bool {
+	return c == nil || c.SubtaskWorktree == nil || *c.SubtaskWorktree
+}
+
+// ApplySubtaskWorktreeToolDescription returns a copy of defs whose delegate
+// description matches the configured worktree mode.
+func ApplySubtaskWorktreeToolDescription(defs []llm.ToolDef, worktreeEnabled bool) []llm.ToolDef {
+	out := slices.Clone(defs)
+	for i := range out {
+		if out[i].Function.Name == tools.DelegateTool {
+			out[i].Function.Description = tools.DelegateToolDescription(worktreeEnabled)
+		}
+	}
+	return out
 }
 
 func writableSubtaskTools(offered []llm.ToolDef) []llm.ToolDef {
@@ -110,17 +137,32 @@ func reviewerTools(offered []llm.ToolDef) []llm.ToolDef {
 	return defs
 }
 
-func subtaskToolsAndPrompt(profile string, writable bool, offered []llm.ToolDef) ([]llm.ToolDef, string, int) {
-	if writable || profile == delegateProfileCoder {
-		defs := writableSubtaskTools(offered)
-		return defs, writableSubtaskPrompt(defs), maxWritableSubtaskSteps
+func appendDelegateTool(defs, offered []llm.ToolDef, allowDelegate bool) []llm.ToolDef {
+	if !allowDelegate || toolOffered(defs, tools.DelegateTool) || !toolOffered(offered, tools.DelegateTool) {
+		return defs
 	}
-	if profile == delegateProfileReviewer {
-		defs := reviewerTools(offered)
+	for _, def := range offered {
+		if def.Function.Name == tools.DelegateTool {
+			return append(defs, def)
+		}
+	}
+	return defs
+}
+
+func subtaskToolsAndPrompt(profile string, writable bool, offered []llm.ToolDef, allowDelegate bool, worktreeEnabled ...bool) ([]llm.ToolDef, string, int) {
+	wt := len(worktreeEnabled) == 0 || worktreeEnabled[0]
+	switch {
+	case writable || profile == delegateProfileCoder:
+		defs := appendDelegateTool(writableSubtaskTools(offered), offered, allowDelegate)
+		defs = ApplySubtaskWorktreeToolDescription(defs, wt)
+		return defs, writableSubtaskPrompt(defs, wt), maxWritableSubtaskSteps
+	case profile == delegateProfileReviewer:
+		defs := appendDelegateTool(reviewerTools(offered), offered, allowDelegate)
 		return defs, reviewerPrompt(defs), maxReviewerSubtaskSteps
+	default:
+		defs := appendDelegateTool(investigationTools(offered), offered, allowDelegate)
+		return defs, investigationPrompt(defs), maxSubtaskSteps
 	}
-	defs := investigationTools(offered)
-	return defs, investigationPrompt(defs), maxSubtaskSteps
 }
 
 func subtaskCacheKey(parentKey, childID string) string {
@@ -142,8 +184,9 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 	if c.Client == nil {
 		return nil, errors.New("investigation requires a configured provider")
 	}
-	writable := wt != nil
-	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.Tools)
+	writable := profile == delegateProfileCoder
+	childRemaining := c.remainingSubtaskDepth() - 1
+	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.Tools, childRemaining > 0, c.SubtaskWorktreeEnabled())
 	if limit, limited := c.EffectiveMaxSteps(); limited {
 		steps = min(steps, limit)
 	}
@@ -155,8 +198,11 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		Sandbox: c.Exec.Sandbox, Untrusted: c.Exec.UntrustedWorkspace, ImageInput: c.Exec.ImageInput,
 		Client: childClient, Reviewer: reviewerClient, Tools: offeredTools, History: history, Invocation: inv, Intent: intent,
 		MaxSteps: steps, ContextLimit: c.ContextLimit, Attempts: c.MaxLLMAttempts,
-		Trace:    c.TraceRequests,
-		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
+		SubtaskDepth: c.SubtaskDepth + 1, SubtaskMaxDepth: c.effectiveSubtaskMaxDepth(),
+		MaxBackgroundSubtasks: c.backgroundLimit(),
+		SubtaskWorktree:       c.SubtaskWorktree,
+		Trace:                 c.TraceRequests,
+		Headless:              c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
 		HasContinuation: c.ConfirmContinuation != nil,
 	}
 	if wt != nil {
@@ -240,6 +286,9 @@ func (c *Config) waitForeground(ctx context.Context, d *delegation) (subtaskComp
 }
 
 func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON string, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, background *delegation, promoted bool, stopParent, toolErr error) {
+	if c.remainingSubtaskDepth() <= 0 {
+		return res, nil, false, nil, fmt.Errorf("delegate is not available: subtask maximum depth %d reached", c.effectiveSubtaskMaxDepth())
+	}
 	if c.Session == nil || c.Exec == nil {
 		return res, nil, false, nil, errors.New("delegation requires a workspace and a parent session")
 	}
@@ -264,6 +313,9 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if err != nil {
 		return res, nil, false, nil, err
 	}
+	if c.SubtaskDepth > 0 && !c.SubtaskWritable && args.Writable {
+		return res, nil, false, nil, errors.New("writable delegation is not available from a read-only subtask")
+	}
 	member := strings.TrimSpace(args.Member)
 	if member != "" {
 		if err := session.ValidateTeamMemberName(member); err != nil {
@@ -273,7 +325,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 			return res, nil, false, nil, errors.New("member requires team mode; omit member or turn team mode on")
 		}
 	}
-	if args.KeepWorktree && !args.Writable {
+	if args.KeepWorktree && !args.Writable && c.SubtaskWorktreeEnabled() {
 		return res, nil, false, nil, errors.New("keep_worktree requires writable=true")
 	}
 	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(c.Tools, "write") && !toolOffered(c.Tools, "edit") && !toolOffered(c.Tools, "bash"))) {
@@ -357,7 +409,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		claimedPrev = &prev
 	}
 	// Create the worktree only once the investigation can actually run.
-	if args.Writable && !unavailable && hooksErr == nil {
+	if args.Writable && !unavailable && hooksErr == nil && c.SubtaskWorktreeEnabled() {
 		var err error
 		wt, err = createWorktree(ctx, c.Exec.Root, args.KeepWorktree || taskID != "")
 		if err != nil {
@@ -390,6 +442,17 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if spec != nil {
 		model = applyInvestigation(spec, c, choice)
 	}
+	// A worker's own Client.HTTP points back at its supervisor pipe; a nested
+	// worker must relay grandchild provider posts over direct HTTP instead.
+	if spec != nil && c.worker != nil && model != nil && model.Client != nil && model.Client.HTTP != nil {
+		directClient := model.Client.Clone()
+		httpCopy := *directClient.HTTP
+		httpCopy.Transport = nil
+		directClient.HTTP = &httpCopy
+		// The investigation host only reads model.Client; construct a fresh wrapper
+		// instead of shallow-copying Config (which would copy sync.Mutex locks).
+		model = &Config{Client: directClient}
+	}
 	d := &delegation{parent: c, store: store, ctx: ctx, inv: inv, spec: spec, specErr: specErr, model: model, wt: wt, keepWorktree: args.KeepWorktree, taskID: taskID, taskPrev: claimedPrev, member: member, profile: profile}
 	if args.Background {
 		cleanupOnEarlyExit = false
@@ -408,6 +471,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	}
 	c.activeSubtasks.remove(inv.ID)
 	c.addObservedUsage(total, done.usage)
+	c.addNestedUsage(done.usage)
 	report := done.report
 	if !done.finalized {
 		c.emit(Event{Kind: EventSubtaskDone, Text: "failed", ToolName: inv.ToolName, ToolCallID: inv.ToolCallID,
@@ -469,6 +533,9 @@ func (d *delegation) run() subtaskCompletion {
 		result = failedInvestigation("error", d.specErr)
 	} else {
 		result = host.run(d.ctx, d.spec)
+	}
+	if d.parent != nil {
+		d.parent.addObservedUsage(&host.spent, result.NestedUsage)
 	}
 	cancelErr := d.parent.activeSubtasks.finish(inv.ID)
 	report := result.Report

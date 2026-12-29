@@ -461,8 +461,8 @@ func TestDelegateWithoutApprovalPromptReturnsToParent(t *testing.T) {
 				verificationTool(tools.DelegateTool, map[string]string{"task": "inspect Git status", "context": ""}),
 				verificationTool(tools.GitStatusTool, map[string]string{}),
 				verificationTool("read", map[string]string{"path": "fixture"}), textSSE("parent done"))
-			if err != nil || c.LastTerminalReason != TerminalEndTurn || len(bodies) != 4 ||
-				!strings.Contains(bodies[2], "approval_unavailable") || !strings.Contains(bodies[3], observation) {
+			if err != nil || c.LastTerminalReason != TerminalEndTurn || len(bodies) != 5 ||
+				!strings.Contains(bodies[2], tc.wantNote) || !strings.Contains(bodies[3], observation) {
 				t.Fatalf("parent follow-up: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
 			}
 			history, err := c.Session.Load()
@@ -470,7 +470,7 @@ func TestDelegateWithoutApprovalPromptReturnsToParent(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := subtaskReceipt(t, history)
-			if r.Status != "cancelled" || r.Reason != "approval_unavailable" {
+			if r.Status != "completed" {
 				t.Fatalf("child receipt = %+v", r)
 			}
 			child := &session.Store{Path: r.Transcript}

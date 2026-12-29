@@ -451,6 +451,11 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		Headless:              p.Headless,
 		ContextLimit:          contextLimit,
 	}
+	a.Cfg.MaxBackgroundSubtasks = resolveSubtaskConcurrency(cfg.SubtaskConcurrency, cfg.MaxBackgroundSubtasks)
+	a.Cfg.SubtaskMaxDepth = resolveSubtaskMaxDepth(cfg.SubtaskMaxDepth)
+	a.Cfg.SubtaskWorktree = cfg.SubtaskWorktree
+	a.allTools = agent.ApplySubtaskWorktreeToolDescription(a.allTools, a.Cfg.SubtaskWorktreeEnabled())
+	a.Cfg.Tools = a.allTools
 	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme

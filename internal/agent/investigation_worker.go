@@ -36,6 +36,9 @@ type investigationSpec struct {
 	Headless, Deny, Trace                  bool
 	HasContinuation                        bool
 	MaxSteps, ContextLimit, Attempts, Doom int
+	SubtaskDepth, SubtaskMaxDepth          int
+	MaxBackgroundSubtasks                  int
+	SubtaskWorktree                        *bool `json:",omitempty"`
 	Client                                 *llm.Client
 	Reviewer                               *llm.Client `json:",omitempty"` // parent model for automatic approvals
 	SelectedModel                          bool        `json:",omitempty"` // foreground investigationModel override
@@ -77,6 +80,7 @@ type teamRelay struct {
 type investigationResult struct {
 	Report       session.SubtaskResult
 	StorageError string
+	NestedUsage  llm.Usage
 }
 
 type investigationReply struct {
@@ -117,6 +121,7 @@ type investigationPeer struct {
 	pendingSteerBytes int
 	exchanges         sync.Map // attempt ID to *providerExchange
 	replies           <-chan investigationReply
+	callMu            sync.Mutex
 }
 
 func (p *investigationPeer) queueSteer(text string) {
@@ -144,6 +149,8 @@ func (p *investigationPeer) takeSteers() []string {
 // The serial child loop has at most one request outstanding. Losing the
 // supervisor revokes the worker, including a callback stuck outside this loop.
 func (p *investigationPeer) call(req investigationRequest) investigationReply {
+	p.callMu.Lock()
+	defer p.callMu.Unlock()
 	p.send(req)
 	return <-p.replies
 }
@@ -258,15 +265,11 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	} else {
 		p.reviewer = s.Client.CloneWithCacheKey(approvalReviewCacheKey(s.Client.PromptCacheKey))
 	}
-	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools)
-	if s.Member != "" {
-		defs = append(defs, tools.TeamMemberToolDefs()...)
-		prompt += fmt.Sprintf("\nYou are team member %q. Use team_send to message the lead (to \"lead\") or another teammate, and team_mailbox to read messages sent to you.", s.Member)
-	}
 	c := &Config{
 		worker: p, selectedModel: s.SelectedModel, Client: s.Client, Exec: executor, Session: store,
-		Tools: defs, System: prompt,
 		MaxSteps: s.MaxSteps, ContextLimit: s.ContextLimit, MaxLLMAttempts: s.Attempts,
+		MaxBackgroundSubtasks: s.MaxBackgroundSubtasks, SubtaskWorktree: s.SubtaskWorktree,
+		SubtaskMaxDepth: s.SubtaskMaxDepth, SubtaskDepth: s.SubtaskDepth, SubtaskWritable: s.Writable,
 		Headless: s.Headless, DenyInsteadOfPrompt: s.Deny, DoomLoopThreshold: s.Doom,
 		TraceRequests: s.Trace,
 		ReceiveSteering: func(finishing bool, deliver func(string) bool) {
@@ -292,7 +295,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 				e.SubtaskID = s.Invocation.ID
 				e.Err, e.ToolErr = nil, nil
 				p.send(investigationRequest{Kind: "stream_event", Event: &e})
-			case EventThinkingDelta, EventTextDelta, EventToolStart, EventToolEnd, EventStepRetry, EventStepDiscard:
+			case EventThinkingDelta, EventTextDelta, EventToolStart, EventToolEnd, EventStepRetry, EventStepDiscard, EventSubtaskStarted, EventSubtaskDone:
 				e.SubtaskID = s.Invocation.ID
 				var streamErr string
 				if e.ToolErr != nil {
@@ -309,6 +312,12 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 			return reply.Approved, reply.err()
 		},
 	}
+	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools, c.remainingSubtaskDepth() > 0, s.WorktreeRoot != "" || !s.Writable)
+	if s.Member != "" {
+		defs = append(defs, tools.TeamMemberToolDefs()...)
+		prompt += fmt.Sprintf("\nYou are team member %q. Use team_send to message the lead (to \"lead\") or another teammate, and team_mailbox to read messages sent to you.", s.Member)
+	}
+	c.Tools, c.System = defs, prompt
 	if s.HasContinuation {
 		c.ConfirmContinuation = func(req ContinuationRequest) (ContinuationDecision, error) {
 			req.SubtaskID = s.Invocation.ID
@@ -317,6 +326,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		}
 	}
 	answer, _, runErr := c.runTask(ctx, s.History, s.Intent)
+	result.NestedUsage = c.takeNestedUsage()
 	result.Report = session.SubtaskResult{Status: "completed", Reason: string(c.LastTerminalReason)}
 	if errors.Is(runErr, ErrApprovalDetached) {
 		result.Report.Status, result.Report.Reason = "cancelled", "approval_detached"

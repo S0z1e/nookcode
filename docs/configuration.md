@@ -220,6 +220,41 @@ In Go, constructing an `agent.Config` with `MaxSteps` set to zero selects
 the default of 50. A positive value sets the cap and a negative value
 disables it.
 
+## Subagent depth and concurrency
+
+- `subtaskMaxDepth` (integer, default `1` when omitted or `0`, range `0`–`8`)
+  sets the maximum nesting depth of delegated subagents below the main agent.
+  `1` keeps the default behavior (the main agent can delegate; subagents are
+  not offered `delegate`). `2` lets a subagent delegate one more level
+  (grandchildren get no `delegate` tool), and so on up to `8`; values above
+  `8` or below `0` are configuration errors. Only subagents whose remaining
+  depth is above zero and whose parent tool list includes `delegate` receive
+  the `delegate` tool. Read-only profiles (`explore`, `reviewer`) never gain
+  write/edit/bash tools and cannot pass `writable=true` for nested delegation;
+  by default writable subagents use the existing temporary git worktree path (see `subtaskWorktree`).
+- `subtaskConcurrency` (integer, default `2` when omitted or `0`, range `0`–`32`)
+  sets the maximum number of concurrent background subagents. Values above
+  `32` or below `0` are configuration errors. When both `subtaskConcurrency`
+  and the legacy `maxBackgroundSubtasks` (range `0`–`16`) are set to positive
+  values, `subtaskConcurrency` takes precedence.
+
+
+## Subagent worktree mode (`subtaskWorktree`)
+
+`subtaskWorktree` is an optional boolean (`null`/omitted = `true`):
+
+- `true` (default): `coder` / `writable=true` subagents run in an isolated
+  temporary git worktree and return an automatic worktree diff summary;
+  `keep_worktree` works as before.
+- `false`: no worktree is created for writable subtasks. The coder subagent runs
+  directly in the main working directory and edits files there directly. Its
+  system prompt and the `delegate` tool description state this explicitly
+  ("runs in the main working directory and edits files directly; keep_worktree
+  is ignored"), no `[Worktree Summary]` is attached, and `keep_worktree` is
+  ignored without error. Non-git workspace directories work in this mode. Read-only
+  `explore`/`reviewer` profiles are unchanged.
+
+
 ## Failed-fix attempt limit
 
 `maxFailedFixAttempts` bounds consecutive failed tool attempts that

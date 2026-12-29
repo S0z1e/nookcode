@@ -126,6 +126,8 @@ func Validate(f *File) error {
 	if err := validateIntBounds("", []intBound{
 		{"maxSteps", f.MaxSteps, 0, 0, " (0 disables the step cap)"},
 		{"maxBackgroundSubtasks", f.MaxBackgroundSubtasks, 0, 16, " (0 uses the default of 2)"},
+		{"subtaskConcurrency", f.SubtaskConcurrency, 0, 32, " (0 uses the default of 2)"},
+		{"subtaskMaxDepth", f.SubtaskMaxDepth, 0, 8, " (0 uses the default of 1)"},
 		{"maxFailedFixAttempts", f.MaxFailedFixAttempts, 1, 0, ""},
 		{"bashTimeoutSeconds", f.BashTimeoutSeconds, 1, MaxDurationSeconds, ""},
 		{"bashOutputInlineMaxBytes", f.BashOutputInlineMaxBytes, 1024, 65536, ""},

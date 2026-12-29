@@ -198,6 +198,11 @@ type File struct {
 	// CoreTools overrides the default eager built-in tool set when deferredTools
 	// is enabled (e.g. ["read", "bash", "load_skill"] for minimal chat roles).
 	CoreTools []string `json:"coreTools,omitempty"`
+
+	// Subagent runtime control settings.
+	SubtaskConcurrency *int  `json:"subtaskConcurrency,omitempty"`
+	SubtaskMaxDepth    *int  `json:"subtaskMaxDepth,omitempty"`
+	SubtaskWorktree    *bool `json:"subtaskWorktree,omitempty"`
 	// DisableSkillListing omits the auto-injected skills listing from the system
 	// prompt (useful when a host app injects its own skill list).
 	DisableSkillListing *bool `json:"disableSkillListing,omitempty"`

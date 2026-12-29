@@ -216,7 +216,7 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 					ev.ToolErr = errors.New(req.StreamError)
 				}
 				switch ev.Kind {
-				case EventThinkingDelta, EventThinkingEnd, EventTextDelta, EventToolStart, EventToolEnd, EventStepRetry, EventStepDiscard:
+				case EventThinkingDelta, EventThinkingEnd, EventTextDelta, EventToolStart, EventToolEnd, EventStepRetry, EventStepDiscard, EventSubtaskStarted, EventSubtaskDone:
 					h.parent.publishEvent(ev)
 				}
 				continue

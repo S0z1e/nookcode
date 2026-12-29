@@ -820,9 +820,9 @@ func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvo
 		}
 		_ = t.c.Session.Audit(entry)
 	}
-	if t.c.worker != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
-		err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
-	}
+	// Policy denials (DenyInsteadOfPrompt, headless mode, reviewer DENY) stay
+	// ordinary single-tool rejections below so a subagent can adapt instead of
+	// losing its whole turn. Real errors (ctx cancel / detach) still abort.
 	if err != nil && !timedOut {
 		t.c.rejectSkippedTools(remaining, err, inv.ID)
 		reason := TerminalError

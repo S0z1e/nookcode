@@ -240,6 +240,20 @@ func resolveMaxBackgroundSubtasks(cfgVal *int) int {
 	return *cfgVal
 }
 
+func resolveSubtaskConcurrency(cfgVal, legacyCfgVal *int) int {
+	if cfgVal != nil && *cfgVal > 0 {
+		return *cfgVal
+	}
+	return resolveMaxBackgroundSubtasks(legacyCfgVal)
+}
+
+func resolveSubtaskMaxDepth(cfgVal *int) int {
+	if cfgVal == nil || *cfgVal <= 0 {
+		return 0
+	}
+	return *cfgVal
+}
+
 func parseEnvInt(envName string) (int, bool) {
 	v := strings.TrimSpace(os.Getenv(envName))
 	if v == "" {

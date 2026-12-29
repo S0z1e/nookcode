@@ -23,13 +23,29 @@ var (
 	defsByName  map[string]json.RawMessage
 )
 
+const (
+	// DelegateToolDescWorktree describes writable delegation using isolated worktrees.
+	DelegateToolDescWorktree = "Delegate a bounded workspace subtask with its own transcript and return a concise summary. Use for broad exploration that would bloat the main context or independent subtasks; skip for small known lookups or quick edits (batch read/grep/glob/lsp in one turn instead). Read-only by default (profile: explore|reviewer); pass writable=true (profile: coder) to run in an isolated temp git worktree (keep_worktree=true preserves it), background=true to run async (max 2 outstanding by default), resume=<transcript path or subtask-id> to continue from a prior subtask's history, task_id=<team task id> to attach a team task (keeps writable worktree until team_task accept/discard cleans it up), or member=<name> to register a named teammate for team_send. Give a self-contained task, relevant context, and expected output or verification."
+	// DelegateToolDescMainWorkspace describes writable delegation directly in the main workspace.
+	DelegateToolDescMainWorkspace = "Delegate a bounded workspace subtask with its own transcript and return a concise summary. Use for broad exploration that would bloat the main context or independent subtasks; skip for small known lookups or quick edits (batch read/grep/glob/lsp in one turn instead). Read-only by default (profile: explore|reviewer); pass writable=true (profile: coder) to run in the main working directory (it runs in the main working directory and edits files directly; keep_worktree is ignored), background=true to run async (max 2 outstanding by default), resume=<transcript path or subtask-id> to continue from a prior subtask's history, task_id=<team task id> to attach a team task, or member=<name> to register a named teammate for team_send. Give a self-contained task, relevant context, and expected output or verification."
+)
+
+// DelegateToolDescription returns the delegate tool description matching the
+// subtask worktree mode so prompts and wire schemas never describe the wrong root.
+func DelegateToolDescription(worktreeEnabled bool) string {
+	if worktreeEnabled {
+		return DelegateToolDescWorktree
+	}
+	return DelegateToolDescMainWorkspace
+}
+
 func init() {
 	proxyDefs = []llm.ToolDef{
 		llm.Tool(ToolSearchTool, "Search deferred tools by name or keyword to retrieve their full JSON parameter schemas before calling them via tool_call.", `{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}`),
 		llm.Tool(ToolCallTool, "Invoke a deferred tool by exact name with its JSON arguments object. Use tool_search first if you do not know its schema.", `{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","minLength":1},"arguments":{"type":"object"}},"required":["name","arguments"]}`),
 	}
 	builtinDefs = []llm.ToolDef{
-		llm.Tool(DelegateTool, "Delegate a bounded workspace subtask with its own transcript and return a concise summary. Use for broad exploration that would bloat the main context or independent subtasks; skip for small known lookups or quick edits (batch read/grep/glob/lsp in one turn instead). Read-only by default (profile: explore|reviewer); pass writable=true (profile: coder) to run in an isolated temp git worktree (keep_worktree=true preserves it), background=true to run async (max 2 outstanding by default), resume=<transcript path or subtask-id> to continue from a prior subtask's history, task_id=<team task id> to attach a team task (keeps writable worktree until team_task accept/discard cleans it up), or member=<name> to register a named teammate for team_send. Give a self-contained task, relevant context, and expected output or verification.", `{"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","pattern":"\\S","maxLength":2048},"context":{"type":"string","maxLength":8192},"profile":{"type":"string","enum":["explore","reviewer","coder"]},"background":{"type":"boolean"},"writable":{"type":"boolean"},"keep_worktree":{"type":"boolean"},"resume":{"type":"string","minLength":1,"maxLength":512},"task_id":{"type":"string","minLength":1,"maxLength":64},"member":{"type":"string","minLength":1,"maxLength":32}},"required":["task","context"]}`),
+		llm.Tool(DelegateTool, DelegateToolDescWorktree, `{"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","pattern":"\\S","maxLength":2048},"context":{"type":"string","maxLength":8192},"profile":{"type":"string","enum":["explore","reviewer","coder"]},"background":{"type":"boolean"},"writable":{"type":"boolean"},"keep_worktree":{"type":"boolean"},"resume":{"type":"string","minLength":1,"maxLength":512},"task_id":{"type":"string","minLength":1,"maxLength":64},"member":{"type":"string","minLength":1,"maxLength":32}},"required":["task","context"]}`),
 		llm.Tool("read", "Read a file (1-based offset/limit) or list a directory (default 100, max 500). Images (png/jpg/gif/webp) are returned visually. Partial reads >8 MiB do not establish line-edit version.", `{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0}},"required":["path"]}`),
 		llm.Tool(GuidanceTool, "Read next bytes from a harness-listed project guidance source using its target, path, sha256, and offset (default limit 8192).", `{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":8192}},"required":["target","path","sha256","offset"]}`),
 		llm.Tool(GitStatusTool, "Read current branch and short working tree status for this trusted workspace.", `{"type":"object","additionalProperties":false,"properties":{}}`),
