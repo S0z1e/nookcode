@@ -99,3 +99,38 @@ func TestSubtaskWorktreeDisabledCoderEditsMainNonGitWorkspace(t *testing.T) {
 }
 
 func subtaskWorktreeBoolPtr(b bool) *bool { return &b }
+
+func TestSubtaskWorktreeDisabledRejectsTaskIDBeforeSpawn(t *testing.T) {
+	c := &Config{
+		Exec:            &tools.Executor{Root: t.TempDir()},
+		Tools:           append(ToolDefs(), tools.TeamToolDefs()...),
+		Mode:            approvalmode.Auto,
+		SubtaskWorktree: subtaskWorktreeBoolPtr(false),
+	}
+	openSubtaskTestSession(t, c)
+	_, _, _, _, err := c.delegate(context.Background(), llm.ToolInvocation{ID: "inv-taskid", ToolCallID: "c1", ToolName: tools.DelegateTool},
+		`{"task":"work","context":"","writable":true,"task_id":"task-1"}`, approvalIntent{}, nil)
+	if err == nil {
+		t.Fatal("task_id with subtaskWorktree=false must be rejected")
+	}
+	if !strings.Contains(err.Error(), "subtaskWorktree=false") {
+		t.Fatalf("task_id rejection error = %q, want mention of subtaskWorktree=false", err)
+	}
+}
+
+func TestApplySubtaskWorktreeToolDescriptionIsCanonicalAndIdempotent(t *testing.T) {
+	base := ToolDefs()
+	for _, enabled := range []bool{false, true, false} {
+		base = ApplySubtaskWorktreeToolDescription(base, enabled)
+		base = ApplySubtaskWorktreeToolDescription(base, enabled)
+		var got string
+		for _, d := range base {
+			if d.Function.Name == tools.DelegateTool {
+				got = d.Function.Description
+			}
+		}
+		if want := tools.DelegateToolDescription(enabled); got != want {
+			t.Fatalf("worktreeEnabled=%v description is not canonical:\n got: %s\nwant: %s", enabled, got, want)
+		}
+	}
+}

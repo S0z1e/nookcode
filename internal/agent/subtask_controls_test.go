@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -67,7 +68,7 @@ func TestSubtaskMaxDepthToolVisibilityAndProfileBounds(t *testing.T) {
 
 	// Profile whitelists stay non-writable even with delegate enabled.
 	for _, profile := range []string{delegateProfileExplore, delegateProfileReviewer} {
-		defs, _, _ := subtaskToolsAndPrompt(profile, false, ToolDefs(), true)
+		defs, _, _ := subtaskToolsAndPrompt(profile, false, ToolDefs(), true, true)
 		if !toolOffered(defs, tools.DelegateTool) {
 			t.Fatalf("profile %s: expected delegate tool", profile)
 		}
@@ -127,9 +128,10 @@ func TestNestedDelegateDepthTwoEndToEnd(t *testing.T) {
 		}
 	})
 	defer srv.Close()
-	c.Client = &llm.Client{API: "chat", APIKey: "k", Provider: "p", Model: "m", BaseURL: srv.URL, MaxTokens: 128}
+	rt := &countingRoundTripper{next: http.DefaultTransport}
+	c.Client = &llm.Client{API: "chat", APIKey: "k", Provider: "p", Model: "m", BaseURL: srv.URL, MaxTokens: 128, HTTP: &http.Client{Transport: rt}}
 
-	ans, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "start"}})
+	ans, usage, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "start"}})
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -138,6 +140,12 @@ func TestNestedDelegateDepthTwoEndToEnd(t *testing.T) {
 	}
 	if len(bodies) != 5 {
 		t.Fatalf("expected 5 LLM requests, got %d", len(bodies))
+	}
+	if hits := rt.hits.Load(); hits != 5 {
+		t.Fatalf("root custom transport saw %d requests, want 5 (grandchild must relay through the supervisor, not dial directly)", hits)
+	}
+	if usage.PromptTokens != 80 || usage.CompletionTokens != 19 || usage.TotalTokens != 99 {
+		t.Fatalf("aggregated usage = %+v, want prompt=80 completion=19 total=99 with no double counting", usage)
 	}
 	if !strings.Contains(bodies[1], `"name":"delegate"`) {
 		t.Fatalf("child request should offer delegate tool: %s", bodies[1])

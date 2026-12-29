@@ -105,3 +105,74 @@ func TestReloadPluginsUpdatesToolsPreservesTeamModeAndRebuildsDeferredDir(t *tes
 		t.Fatalf("expected deferred directory removed when defer=false, got %q", a.Cfg.System)
 	}
 }
+
+func TestReloadPluginsKeepsCanonicalDelegateDescriptionAcrossRebuilds(t *testing.T) {
+	home := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("NOOK_PLUGINS", "1")
+
+	writeAppTestPlugin(t, root, "alpha", `harness.registerTool("alpha_tool", "Alpha helper.", {type: "object"}, () => "alpha");`)
+	deferOn := true
+	worktree := false
+	a := &App{
+		Root:             root,
+		WorkspaceTrusted: true,
+		Config:           &config.File{DeferredTools: &deferOn, SubtaskWorktree: &worktree},
+		baseSystem:       "BASE SYSTEM",
+		Cfg: &agent.Config{
+			Exec:            &tools.Executor{Root: root},
+			System:          "BASE SYSTEM",
+			SubtaskWorktree: &worktree,
+		},
+	}
+	check := func(step, wantWorktree string) {
+		t.Helper()
+		seen := 0
+		checkDefs := func(defs []llm.ToolDef) {
+			for _, d := range defs {
+				if d.Function.Name != tools.DelegateTool {
+					continue
+				}
+				seen++
+				want := tools.DelegateToolDescription(wantWorktree == "true")
+				if d.Function.Description != want {
+					t.Fatalf("%s: delegate description not canonical:\n got: %s\nwant: %s", step, d.Function.Description, want)
+				}
+				if wantWorktree == "false" && strings.Contains(d.Function.Description, "isolated temporary git worktree") {
+					t.Fatalf("%s: worktree-off description still advertises worktree isolation: %s", step, d.Function.Description)
+				}
+			}
+		}
+		checkDefs(a.Cfg.Tools)
+		checkDefs(a.Cfg.DeferredTools)
+		if seen == 0 {
+			t.Fatalf("%s: delegate tool missing from both eager and deferred tables", step)
+		}
+		if wantWorktree == "false" && strings.Contains(a.Cfg.System, "isolated temporary git worktree") {
+			t.Fatalf("%s: system prompt advertises worktree isolation: %q", step, a.Cfg.System)
+		}
+	}
+
+	for i := 0; i < 3; i++ {
+		a.ReloadPlugins(context.Background())
+		check("reload-"+string(rune('0'+i)), "false")
+	}
+	// Eager mode (no deferred partition) still canonicalizes the delegate tool.
+	deferOn = false
+	a.ReloadPlugins(context.Background())
+	check("eager", "false")
+	// Toggling worktree back on regenerates the canonical isolation text rather
+	// than appending to the previous description.
+	worktree = true
+	a.Config.SubtaskWorktree = &worktree
+	a.Cfg.SubtaskWorktree = &worktree
+	a.ReloadPlugins(context.Background())
+	check("worktree-on", "true")
+	worktree = false
+	a.Config.SubtaskWorktree = &worktree
+	a.Cfg.SubtaskWorktree = &worktree
+	a.ReloadPlugins(context.Background())
+	check("worktree-off-again", "false")
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nook/internal/guidance"
@@ -69,6 +70,8 @@ type investigationRequest struct {
 	Result              *investigationResult `json:",omitempty"`
 	Post                *providerPost        `json:",omitempty"`
 	Team                *teamRelay           `json:",omitempty"`
+	Depth               int                  `json:",omitempty"` // child nesting depth for slot acquire/release
+	SlotID              string               `json:",omitempty"` // async slot RPC correlation, bypasses callMu
 }
 
 // teamRelay carries a member's team_send or team_mailbox call to the
@@ -80,7 +83,6 @@ type teamRelay struct {
 type investigationResult struct {
 	Report       session.SubtaskResult
 	StorageError string
-	NestedUsage  llm.Usage
 }
 
 type investigationReply struct {
@@ -92,6 +94,7 @@ type investigationReply struct {
 	Error, StorageError string
 	Detached, TimedOut  bool
 	Provider            *providerFrame `json:",omitempty"`
+	SlotID              string         `json:",omitempty"` // reply to an async slot RPC
 	Text                string         `json:",omitempty"` // team relay result
 }
 
@@ -121,7 +124,20 @@ type investigationPeer struct {
 	pendingSteerBytes int
 	exchanges         sync.Map // attempt ID to *providerExchange
 	replies           <-chan investigationReply
-	callMu            sync.Mutex
+	// callMu serializes blocking request/reply round-trips so concurrent callers
+	// never read each other's reply off the single replies channel. Holding it
+	// across a blocking ask (approval dialog) is intentional: while a prompt is
+	// open, this worker's begin/usage/event peer.call frames wait until the dialog
+	// closes. Streaming, fire-and-forget frames (stream_event, provider_post,
+	// provider_relay, relay_usage) and async slot RPCs use send plus their own
+	// exchange/reply routing and never wait on callMu, so a slot request blocked
+	// on a nested child can neither stall nor deadlock reply delivery.
+	callMu sync.Mutex
+	// slotSeq/slotMu/slotWaiters implement async slot RPC replies keyed by
+	// SlotID, independent of callMu and the single replies channel.
+	slotSeq     atomic.Uint64
+	slotMu      sync.Mutex
+	slotWaiters map[string]chan investigationReply
 }
 
 func (p *investigationPeer) queueSteer(text string) {
@@ -146,13 +162,55 @@ func (p *investigationPeer) takeSteers() []string {
 	return out
 }
 
-// The serial child loop has at most one request outstanding. Losing the
-// supervisor revokes the worker, including a callback stuck outside this loop.
+// The serial child loop has at most one call request outstanding; callMu keeps
+// each reply paired with its caller (see the callMu field comment for the dialog
+// blocking trade-off). Losing the supervisor revokes the worker, including a
+// callback stuck outside this loop.
 func (p *investigationPeer) call(req investigationRequest) investigationReply {
 	p.callMu.Lock()
 	defer p.callMu.Unlock()
 	p.send(req)
 	return <-p.replies
+}
+
+// slotCall sends an async slot RPC and waits for its SlotID-matched reply
+// without taking callMu. This lets a nested worker release a descendant slot
+// while an intermediate slot acquire is blocked on another pipe.
+func (p *investigationPeer) slotCall(ctx context.Context, req investigationRequest) (investigationReply, error) {
+	id := fmt.Sprintf("slot-%d", p.slotSeq.Add(1))
+	req.SlotID = id
+	ch := make(chan investigationReply, 1)
+	p.slotMu.Lock()
+	if p.slotWaiters == nil {
+		p.slotWaiters = make(map[string]chan investigationReply)
+	}
+	p.slotWaiters[id] = ch
+	p.slotMu.Unlock()
+	p.send(req)
+	select {
+	case reply := <-ch:
+		return reply, nil
+	case <-ctx.Done():
+		p.slotMu.Lock()
+		delete(p.slotWaiters, id)
+		p.slotMu.Unlock()
+		return investigationReply{}, ctx.Err()
+	}
+}
+
+func (p *investigationPeer) deliverSlotReply(r investigationReply) {
+	p.slotMu.Lock()
+	ch := p.slotWaiters[r.SlotID]
+	if ch != nil {
+		delete(p.slotWaiters, r.SlotID)
+	}
+	p.slotMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- r:
+		default:
+		}
+	}
 }
 
 func (p *investigationPeer) send(req investigationRequest) {
@@ -195,6 +253,8 @@ func serveInvestigation() int {
 				peer.queueSteer(r.Steer)
 			} else if r.Provider != nil {
 				peer.receiveProviderFrame(r.Provider)
+			} else if r.SlotID != "" {
+				peer.deliverSlotReply(r)
 			} else {
 				replies <- r
 			}
@@ -254,17 +314,28 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		}
 		executor.Plugins = reg
 	}
+	// All worker LLM HTTP traffic goes over the supervisor pipe transport.
+	httpTimeout := s.Client.Timeout
 	if s.HTTPTimeout != nil {
-		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout, Transport: p}
+		httpTimeout = *s.HTTPTimeout
 	}
+	if httpTimeout <= 0 {
+		httpTimeout = llm.DefaultTotalTimeout
+	}
+	s.Client.HTTP = &http.Client{Timeout: httpTimeout, Transport: p}
 	if s.Reviewer != nil {
 		p.reviewer = s.Reviewer.CloneWithCacheKey(approvalReviewCacheKey(s.Reviewer.PromptCacheKey))
-		if s.ReviewTimeout != nil {
-			p.reviewer.HTTP = &http.Client{Timeout: *s.ReviewTimeout, Transport: p}
-		}
 	} else {
 		p.reviewer = s.Client.CloneWithCacheKey(approvalReviewCacheKey(s.Client.PromptCacheKey))
 	}
+	reviewTimeout := p.reviewer.Timeout
+	if s.ReviewTimeout != nil {
+		reviewTimeout = *s.ReviewTimeout
+	}
+	if reviewTimeout <= 0 {
+		reviewTimeout = llm.DefaultTotalTimeout
+	}
+	p.reviewer.HTTP = &http.Client{Timeout: reviewTimeout, Transport: p}
 	c := &Config{
 		worker: p, selectedModel: s.SelectedModel, Client: s.Client, Exec: executor, Session: store,
 		MaxSteps: s.MaxSteps, ContextLimit: s.ContextLimit, MaxLLMAttempts: s.Attempts,
@@ -312,7 +383,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 			return reply.Approved, reply.err()
 		},
 	}
-	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools, c.remainingSubtaskDepth() > 0, s.WorktreeRoot != "" || !s.Writable)
+	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools, c.remainingSubtaskDepth() > 0, subtaskWorktreeSettingEnabled(s.SubtaskWorktree))
 	if s.Member != "" {
 		defs = append(defs, tools.TeamMemberToolDefs()...)
 		prompt += fmt.Sprintf("\nYou are team member %q. Use team_send to message the lead (to \"lead\") or another teammate, and team_mailbox to read messages sent to you.", s.Member)
@@ -326,12 +397,9 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		}
 	}
 	answer, _, runErr := c.runTask(ctx, s.History, s.Intent)
-	result.NestedUsage = c.takeNestedUsage()
 	result.Report = session.SubtaskResult{Status: "completed", Reason: string(c.LastTerminalReason)}
 	if errors.Is(runErr, ErrApprovalDetached) {
 		result.Report.Status, result.Report.Reason = "cancelled", "approval_detached"
-	} else if errors.Is(runErr, errSubtaskApprovalUnavailable) {
-		result.Report.Status, result.Report.Reason = "cancelled", "approval_unavailable"
 	} else if ctx.Err() != nil {
 		result.Report.Status, result.Report.Reason = "cancelled", string(TerminalAbort)
 	} else if runErr != nil {

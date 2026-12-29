@@ -47,6 +47,7 @@ func (a *App) ReloadPlugins(ctx context.Context) []error {
 		if a.Config != nil && len(a.Config.DisabledTools) > 0 {
 			all = agent.FilterDisabledTools(all, a.Config.DisabledTools)
 		}
+		all = agent.ApplySubtaskWorktreeToolDescription(all, a.Cfg.SubtaskWorktreeEnabled())
 		deferTools := len(mcpTools) > 0
 		if a.Config != nil && a.Config.DeferredTools != nil {
 			deferTools = *a.Config.DeferredTools
@@ -58,9 +59,9 @@ func (a *App) ReloadPlugins(ctx context.Context) []error {
 		if a.TeamMode() {
 			all = append(all, tools.TeamToolDefs()...)
 		}
-		a.allTools = all
+		a.allTools = agent.ApplySubtaskWorktreeToolDescription(all, a.Cfg.SubtaskWorktreeEnabled())
 		a.Cfg.Tools = a.allTools
-		a.Cfg.DeferredTools = deferred
+		a.Cfg.DeferredTools = agent.ApplySubtaskWorktreeToolDescription(deferred, a.Cfg.SubtaskWorktreeEnabled())
 		if a.baseSystem != "" {
 			a.Cfg.System = a.baseSystem + agent.BuildDeferredDirectory(deferred)
 		}

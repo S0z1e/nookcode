@@ -78,7 +78,7 @@ func TestSubtaskPromptsRequireStructuredReports(t *testing.T) {
 			t.Fatalf("investigationPrompt missing %q: %s", needle, inv)
 		}
 	}
-	wr := writableSubtaskPrompt(nil)
+	wr := writableSubtaskPrompt(nil, true)
 	for _, needle := range []string{"changes made", "verification run", "not verified", "remaining risks"} {
 		if !strings.Contains(wr, needle) {
 			t.Fatalf("writableSubtaskPrompt missing %q: %s", needle, wr)

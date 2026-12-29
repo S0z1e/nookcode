@@ -61,6 +61,18 @@ func TestSubtaskControlsConfigValidation(t *testing.T) {
 	}
 }
 
+func TestSubtaskControlsExampleConfig(t *testing.T) {
+	f, err := LoadExplicit(filepath.Join("..", "..", "config.example.json"))
+	if err != nil {
+		t.Fatalf("LoadExplicit(config.example.json): %v", err)
+	}
+	if f.SubtaskMaxDepth == nil || *f.SubtaskMaxDepth != 1 ||
+		f.SubtaskConcurrency == nil || *f.SubtaskConcurrency != 2 ||
+		f.SubtaskWorktree == nil || !*f.SubtaskWorktree {
+		t.Fatalf("config.example.json subtask fields = %+v, want maxDepth=1 concurrency=2 worktree=true", f)
+	}
+}
+
 func TestSubtaskControlsConfigMerge(t *testing.T) {
 	depth, conc := 3, 6
 	b := false

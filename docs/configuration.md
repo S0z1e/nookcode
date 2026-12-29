@@ -237,7 +237,18 @@ disables it.
   `32` or below `0` are configuration errors. When both `subtaskConcurrency`
   and the legacy `maxBackgroundSubtasks` (range `0`–`16`) are set to positive
   values, `subtaskConcurrency` takes precedence.
-
+  In addition, the root supervisor enforces per-depth process quotas so the
+  whole delegation tree has a finite bound and cannot deadlock: depth 1 allows
+  at most `subtaskConcurrency + 1` live worker OS processes (foreground child
+  plus background pool), and every deeper level `d >= 2` allows at most
+  `min(subtaskConcurrency + 1, 4)` live workers at once across all parents at
+  that depth. The worst-case live worker count is therefore
+  `(B + 1) + min(B + 1, 4) * (D - 1)` for `B = subtaskConcurrency` and
+  `D = subtaskMaxDepth` (the default configuration gives `3`; maximum configuration `B=32, D=8` gives
+  `33 + 4*7 = 61`). Nested workers acquire and release their depth slot over
+  the supervisor pipe before spawning; a waiter at depth `d` only depends on
+  workers at greater depth, which always terminate, so the wait graph is
+  acyclic.
 
 ## Subagent worktree mode (`subtaskWorktree`)
 
@@ -253,7 +264,12 @@ disables it.
   is ignored"), no `[Worktree Summary]` is attached, and `keep_worktree` is
   ignored without error. Non-git workspace directories work in this mode. Read-only
   `explore`/`reviewer` profiles are unchanged.
-
+  `task_id` requires worktree isolation and is rejected with a tool error when
+  `subtaskWorktree` is `false` (team task accept/discard needs a worktree diff to
+  apply or revert). Warning: with `subtaskWorktree: false`, concurrent background
+  coders write directly into the same main working directory, so parallel edits
+  to the same file can overwrite each other; keep `subtaskConcurrency` small (or
+  `1`) and avoid concurrent writes to shared files.
 
 ## Failed-fix attempt limit
 

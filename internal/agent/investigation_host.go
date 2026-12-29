@@ -34,12 +34,20 @@ type investigationHost struct {
 	invID         string
 	member        string // team member name the child runs as, if any
 	steer         <-chan string
+	writeMu       sync.Mutex
+	writer        *json.Encoder
+	relayHub      *providerRelayHub
 }
 
 func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) investigationResult {
 	if err := ctx.Err(); err != nil {
 		return failedInvestigation("abort", err)
 	}
+	releaseSlot, err := h.acquireChildSlot(ctx)
+	if err != nil {
+		return failedInvestigation("abort", err)
+	}
+	defer releaseSlot()
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	if h.timeout > 0 {
@@ -133,6 +141,14 @@ type investigationInput struct {
 
 func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer *json.Encoder) investigationResult {
 	defer h.releaseUnusedPost()
+	h.writer = writer
+	if h.parent != nil && h.parent.worker == nil {
+		defer h.parent.subtaskSlots.closePipeOwner(h)
+	}
+	relayCtx, cancelRelays := context.WithCancel(ctx)
+	defer cancelRelays()
+	h.relayHub = &providerRelayHub{ctx: relayCtx, parent: h.parent, model: h.model, write: h.writeReply}
+	defer h.relayHub.stopAll()
 	done := make(chan struct{})
 	defer close(done)
 	input := make(chan investigationInput)
@@ -193,6 +209,22 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				h.parent.activeSubtasks.touch(h.invID)
 			}
 			req := item.request
+			// Async relay, metering, and slot frames never wait on or write into a
+			// pending dialog's reply slot; only peer.call requests expect replies.
+			switch req.Kind {
+			case "provider_relay":
+				h.relayHub.start(req.ID, req.Post)
+				continue
+			case "provider_relay_done", "provider_relay_cancel":
+				h.relayHub.cancel(req.ID)
+				continue
+			case "relay_usage":
+				h.handleRelayUsage(req)
+				continue
+			case "subtask_slot_acquire", "subtask_slot_release":
+				h.handleSlotRequest(ctx, req, h.writeReply)
+				continue
+			}
 			if dialog != nil {
 				return failedInvestigation("child_exit", errors.New("unexpected request during an investigation dialog"))
 			}
@@ -241,10 +273,16 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				}
 			}
 		}
-		if err := writer.Encode(reply); err != nil {
+		if err := h.writeReply(reply); err != nil {
 			return failedInvestigation("child_exit", err)
 		}
 	}
+}
+
+func (h *investigationHost) writeReply(r investigationReply) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	return h.writer.Encode(r)
 }
 
 // A dialog belongs to the frontend. Its context and reply channel belong to
@@ -293,17 +331,29 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 			return r, errors.New("invalid investigation dispatch")
 		}
 		model := h.model
-		if req.Operation == "Subtask approval_review" {
+		isReview := req.Operation == "Subtask approval_review"
+		if isReview {
 			model = h.parent
 		}
-		if model.Client.HTTP != nil {
+		var client *llm.Client
+		if model != nil {
+			client = model.Client
+		}
+		if client != nil && h.parent != nil && h.parent.worker != nil {
+			// Inside a worker host, forward nested downstream POSTs up our own
+			// supervisor pipe rather than calling this worker's pipe RoundTrip.
+			client = clientWithPeerTransport(client, h.parent.worker, isReview)
+		}
+		if client == nil {
+			err = errors.New("investigation has no provider client")
+		} else {
 			err = h.reservePost(ctx)
 		}
 		if err == nil {
 			err = ctx.Err()
 		}
 		if err == nil {
-			h.pendingClient = model.Client
+			h.pendingClient = client
 			h.pending = req.ID
 		}
 		if err != nil {
@@ -326,6 +376,11 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 			h.parent.addObservedUsage(&h.spent, *trace.Usage)
 		}
 		h.pending = ""
+		if h.parent.worker != nil {
+			// Nested trace: mirror usage up to the root supervisor pipe so root
+			// accounts it in host.spent exactly once without manual accumulation.
+			h.parent.worker.send(investigationRequest{Kind: "relay_usage", Trace: req.Trace})
+		}
 	default:
 		return r, fmt.Errorf("unknown investigation request %q", req.Kind)
 	}

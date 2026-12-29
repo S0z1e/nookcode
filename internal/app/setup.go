@@ -415,6 +415,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if len(cfg.DisabledTools) > 0 {
 		a.allTools = agent.FilterDisabledTools(a.allTools, cfg.DisabledTools)
 	}
+	a.allTools = agent.ApplySubtaskWorktreeToolDescription(a.allTools, (&agent.Config{SubtaskWorktree: cfg.SubtaskWorktree}).SubtaskWorktreeEnabled())
 	deferTools := len(mcpTools) > 0
 	if cfg.DeferredTools != nil {
 		deferTools = *cfg.DeferredTools
@@ -456,6 +457,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	a.Cfg.SubtaskWorktree = cfg.SubtaskWorktree
 	a.allTools = agent.ApplySubtaskWorktreeToolDescription(a.allTools, a.Cfg.SubtaskWorktreeEnabled())
 	a.Cfg.Tools = a.allTools
+	a.Cfg.DeferredTools = agent.ApplySubtaskWorktreeToolDescription(deferredTools, a.Cfg.SubtaskWorktreeEnabled())
 	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme

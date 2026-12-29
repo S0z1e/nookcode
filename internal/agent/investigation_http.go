@@ -18,11 +18,14 @@ var errChildTransportLimit = errors.New("configured provider transport calls are
 // Background calls use their own capped pool so they cannot consume the
 // foreground slot (1).
 type providerRelaySlots struct {
+	mu         sync.Mutex
 	foreground chan struct{}
 	background chan struct{}
 }
 
 func (s *providerRelaySlots) slots(background bool, bgLimit int) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if background {
 		if bgLimit <= 0 {
 			bgLimit = maxBackgroundSubtasks
@@ -49,6 +52,9 @@ func (h *investigationHost) reservePost(ctx context.Context) error {
 		}
 	}
 	if h.posts == nil {
+		// No configured slot pool (e.g. default HTTP client): still admit the
+		// POST so provider_post is accepted, just without a cap token.
+		h.postReserved = true
 		return nil
 	}
 	timer := time.NewTimer(investigationStopGrace)
@@ -66,7 +72,9 @@ func (h *investigationHost) reservePost(ctx context.Context) error {
 
 func (h *investigationHost) releaseUnusedPost() {
 	if h.postReserved {
-		<-h.posts
+		if h.posts != nil {
+			<-h.posts
+		}
 		h.postReserved = false
 	}
 }
@@ -74,8 +82,9 @@ func (h *investigationHost) releaseUnusedPost() {
 // The private worker pipe carries one provider POST per admitted attempt.
 // The supervisor chooses the destination from its configured model client.
 type providerPost struct {
-	Header http.Header
-	Body   []byte
+	Header   http.Header
+	Body     []byte
+	Reviewer bool `json:",omitempty"` // nested approval-review POST: root uses parent model client
 }
 
 // A response starts with its HTTP status and headers, followed by body
@@ -102,7 +111,11 @@ func relayProviderPost(ctx context.Context, client *llm.Client, id string, post 
 		}
 	}
 	go func() {
-		defer func() { <-slots }()
+		defer func() {
+			if slots != nil {
+				<-slots
+			}
+		}()
 		if ctx.Err() != nil {
 			return
 		}

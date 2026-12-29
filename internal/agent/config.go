@@ -51,6 +51,7 @@ type Config struct {
 	teamRuns       teamRuns
 	background     *backgroundSubtasks
 	providerRelays providerRelaySlots
+	subtaskSlots   subtaskSlotBroker // root-owned global worker process slot pool
 	eventMu        sync.Mutex
 	Client         *llm.Client
 	// ProviderName is the Select key of the provider this client is using.
@@ -86,9 +87,6 @@ type Config struct {
 	// SubtaskWorktree: nil enables temporary worktrees for writable subtasks;
 	// false runs writable subtasks directly in the main workspace.
 	SubtaskWorktree *bool
-
-	nestedUsageMu sync.Mutex
-	nestedUsage   llm.Usage
 
 	Session      *session.Store
 	Verification *verification.Policy
