@@ -31,7 +31,7 @@ func overCapVideoHistory() []llm.Message {
 	}
 }
 
-func TestVideoCapRecoveryCompactsOverCapHistory(t *testing.T) {
+func TestVideoCapRecoveryPreservesTextHistoryWithoutCompaction(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,8 +63,8 @@ func TestVideoCapRecoveryCompactsOverCapHistory(t *testing.T) {
 	if text != "ok" {
 		t.Fatalf("RunTask text = %q, want ok", text)
 	}
-	if compactCalls.Load() != 1 {
-		t.Fatalf("compaction calls = %d, want 1", compactCalls.Load())
+	if compactCalls.Load() != 0 {
+		t.Fatalf("video-only over-cap request ran %d summary compactions, want 0", compactCalls.Load())
 	}
 	mu.Lock()
 	got := append([]string(nil), bodies...)
@@ -73,25 +73,33 @@ func TestVideoCapRecoveryCompactsOverCapHistory(t *testing.T) {
 		t.Fatalf("HTTP requests = %d, want 1", len(got))
 	}
 	body := got[0]
-	if !strings.Contains(body, `"video_url"`) || !strings.Contains(body, "TkVX") {
-		t.Fatalf("request after compaction missing current-turn video: %.500s", body)
-	}
-	for _, old := range []string{"T0xEMQ", "T0xEMg"} {
-		if strings.Contains(body, old) {
-			t.Fatalf("request after compaction still carried old video %s", old)
+	// Text history is kept verbatim; only the oldest over-cap video becomes
+	// placeholder text in the transient request view.
+	for _, want := range []string{"first clip", "saw first", "second clip", "saw second", "new clip"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("request after cap fit lost text history %q: %.500s", want, body)
 		}
 	}
-	if strings.Contains(body, "request video byte limit exceeded") {
-		t.Fatalf("compaction recovery should not need placeholders: %.500s", body)
+	if !strings.Contains(body, `"video_url"`) || !strings.Contains(body, "TkVX") {
+		t.Fatalf("request after cap fit missing current-turn video: %.500s", body)
 	}
-	// Live history keeps its original videos even though compaction replaced
-	// the agent loop's retained copy.
+	if strings.Contains(body, "T0xEMQ") {
+		t.Fatalf("request after cap fit still carried oldest video: %.500s", body)
+	}
+	if !strings.Contains(body, "T0xEMg") {
+		t.Fatalf("request after cap fit dropped newer history video that still fits: %.500s", body)
+	}
+	if !strings.Contains(body, `[video omitted: request video byte limit exceeded]`) {
+		t.Fatalf("request missing cap placeholder text: %.500s", body)
+	}
+	// Live history keeps its original videos even though the request view
+	// replaced one with a placeholder.
 	if len(history[0].Videos) != 1 || history[0].Videos[0].Data != "T0xEMQ==" {
 		t.Fatalf("input history mutated: %+v", history[0].Videos)
 	}
 }
 
-func TestVideoCapRecoveryFallsBackToOldestPlaceholders(t *testing.T) {
+func TestVideoCapRecoveryOmitsOldestVideosFirstWithoutCompaction(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +123,23 @@ func TestVideoCapRecoveryFallsBackToOldestPlaceholders(t *testing.T) {
 			return "", llm.Usage{}, errors.New("summary provider unavailable")
 		},
 	}
-	history := overCapVideoHistory()
+	history := []llm.Message{
+		{Role: "user", Kind: "task", Content: "clip one", Videos: []llm.Video{{
+			Path: "old1.mp4", MediaType: "video/mp4", Bytes: 50 << 20, Data: "T0xEMQ==",
+		}}},
+		{Role: "assistant", Content: "saw one"},
+		{Role: "user", Kind: "task", Content: "clip two", Videos: []llm.Video{{
+			Path: "old2.mp4", MediaType: "video/mp4", Bytes: 40 << 20, Data: "T0xEMg==",
+		}}},
+		{Role: "assistant", Content: "saw two"},
+		{Role: "user", Kind: "task", Content: "clip three", Videos: []llm.Video{{
+			Path: "old3.mp4", MediaType: "video/mp4", Bytes: 40 << 20, Data: "T0xEMw==",
+		}}},
+		{Role: "assistant", Content: "saw three"},
+		{Role: "user", Kind: "task", Content: "new clip", Videos: []llm.Video{{
+			Path: "new.mp4", MediaType: "video/mp4", Bytes: 30 << 20, Data: "TkVX",
+		}}},
+	}
 	text, _, err := c.RunTask(context.Background(), history, "new clip")
 	if err != nil {
 		t.Fatalf("RunTask failed instead of omitting oldest over-cap videos: %v", err)
@@ -123,8 +147,8 @@ func TestVideoCapRecoveryFallsBackToOldestPlaceholders(t *testing.T) {
 	if text != "ok" {
 		t.Fatalf("RunTask text = %q, want ok", text)
 	}
-	if compactCalls.Load() != 1 {
-		t.Fatalf("compaction attempts = %d, want 1", compactCalls.Load())
+	if compactCalls.Load() != 0 {
+		t.Fatalf("video-only over-cap request ran %d summary compactions, want 0", compactCalls.Load())
 	}
 	mu.Lock()
 	got := append([]string(nil), bodies...)
@@ -133,21 +157,32 @@ func TestVideoCapRecoveryFallsBackToOldestPlaceholders(t *testing.T) {
 		t.Fatalf("HTTP requests = %d, want 1", len(got))
 	}
 	body := got[0]
-	if strings.Contains(body, "T0xEMQ") {
-		t.Fatalf("oldest video was not omitted from request: %.500s", body)
+	for _, old := range []string{"T0xEMQ", "T0xEMg"} {
+		if strings.Contains(body, old) {
+			t.Fatalf("over-cap request still carried video %s: %.500s", old, body)
+		}
 	}
-	if strings.Contains(body, "T0xEMg") == false || strings.Contains(body, "TkVX") == false {
-		t.Fatalf("newer and current videos should remain inline: %.500s", body)
+	for _, keep := range []string{"T0xEMw", "TkVX"} {
+		if !strings.Contains(body, keep) {
+			t.Fatalf("request dropped video %s that fits the cap: %.500s", keep, body)
+		}
 	}
-	if !strings.Contains(body, `[video omitted: request video byte limit exceeded]`) {
-		t.Fatalf("request missing cap placeholder text: %.500s", body)
+	if n := strings.Count(body, `[video omitted: request video byte limit exceeded]`); n != 2 {
+		t.Fatalf("cap placeholder count = %d, want 2: %.500s", n, body)
+	}
+	for _, want := range []string{"clip one", "clip two", "clip three", "new clip"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("request after cap fit lost text history %q: %.500s", want, body)
+		}
 	}
 	// The transient request view must not mutate live history.
 	if len(history[0].Videos) != 1 || history[0].Videos[0].Data != "T0xEMQ==" {
 		t.Fatalf("placeholder fallback mutated history: %+v", history[0].Videos)
 	}
-	if len(history[2].Videos) != 1 || len(history[4].Videos) != 1 {
-		t.Fatalf("placeholder fallback mutated retained history: %+v", history)
+	for _, idx := range []int{2, 4, 6} {
+		if len(history[idx].Videos) != 1 {
+			t.Fatalf("placeholder fallback mutated retained history[%d]: %+v", idx, history[idx])
+		}
 	}
 }
 

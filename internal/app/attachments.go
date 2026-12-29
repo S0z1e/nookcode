@@ -64,15 +64,14 @@ func (a *App) AttachVideo(path string) (llm.Video, error) {
 }
 
 // checkRequestVideoCap refuses a video attachment that would make the next
-// request exceed the provider-independent payload cap, combining inline videos
-// already in history with the pending queue and the candidate video.
+// turn exceed the provider-independent payload cap, counting the pending queue
+// (which already includes the candidate video). Historical videos are left to
+// the request-time fitter, which omits the oldest ones from the transient
+// request view when the total exceeds the cap.
 func (a *App) checkRequestVideoCap(pending []llm.Video) error {
 	total := llm.RequestVideoBytes([]llm.Message{{Videos: pending}})
-	for i := range a.History {
-		total += llm.RequestVideoBytes(a.History[i : i+1])
-	}
 	if total > llm.MaxRequestVideoBytes {
-		return fmt.Errorf("video attachments would make the request total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); remove attached videos, start a new session, or wait for compaction to drop older videos",
+		return fmt.Errorf("video attachments would make the request total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); remove attached videos or start a new session",
 			total, float64(total)/(1<<20), llm.MaxRequestVideoBytes, llm.MaxRequestVideoBytes>>20)
 	}
 	return nil

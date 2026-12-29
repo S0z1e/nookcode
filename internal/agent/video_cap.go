@@ -14,12 +14,6 @@ import (
 // video references and blobs.
 const requestVideoCapPlaceholder = "[video omitted: request video byte limit exceeded]"
 
-// videoCapRecoveryState tracks per-task recovery so a failed or ineffective
-// cap compaction is attempted at most once per turn.
-type videoCapRecoveryState struct {
-	compactionTried bool
-}
-
 // videoCapTurnStart returns the first message belonging to the current user
 // turn. Videos from this point forward are protected from cap recovery.
 func videoCapTurnStart(view []llm.Message) int {
@@ -37,17 +31,16 @@ func videoCapTurnStart(view []llm.Message) int {
 }
 
 func requestVideoCapError(payload int) error {
-	return fmt.Errorf("videos in this request total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); the current turn's videos alone exceed the cap: remove or trim videos, start a new session, or wait for compaction to drop older videos",
+	return fmt.Errorf("videos in this request total %d bytes (%.1f MiB), over the per-request cap of %d bytes (%d MiB); the current turn's videos alone exceed the cap: remove or trim videos or start a new session",
 		payload, float64(payload)/(1<<20), llm.MaxRequestVideoBytes, llm.MaxRequestVideoBytes>>20)
 }
 
-// ensureVideoRequestCap recovers a history whose cumulative videos exceed the
-// request cap by compacting once per turn through the normal summary path.
-// If the current turn's own videos exceed the cap it returns a clear error
-// without attempting compaction or a model request. Transient placeholder
-// replacement is handled in streamTurnStep when compaction fails or leaves the
-// request above the cap.
-func (t *taskRun) ensureVideoRequestCap(state *videoCapRecoveryState) error {
+// ensureVideoRequestCap refuses a turn whose own videos exceed the request cap
+// before any model request is sent. Historical videos over the cap are handled
+// transiently by fitVideoRequestCap in streamTurnStep, which replaces the
+// oldest ones with placeholders; summary compaction still runs only when
+// maybeCompact decides the text context needs it.
+func (t *taskRun) ensureVideoRequestCap() error {
 	view := t.promptView()
 	if llm.RequestVideoBytes(view) <= llm.MaxRequestVideoBytes {
 		return nil
@@ -56,30 +49,6 @@ func (t *taskRun) ensureVideoRequestCap(state *videoCapRecoveryState) error {
 	if protected := llm.RequestVideoBytes(view[start:]); protected > llm.MaxRequestVideoBytes {
 		return requestVideoCapError(protected)
 	}
-	if state.compactionTried {
-		return nil
-	}
-	state.compactionTried = true
-	if t.c.CompactHistory == nil && t.c.Client == nil {
-		return nil
-	}
-	prepare := &checkpointPreparation{guidance: t.guidance, skipFork: true}
-	compacted, usage, err := t.c.compactMessagesPrepared(t.ctx, t.msgs, true, prepare)
-	t.c.addObservedUsage(&t.total, usage)
-	t.c.emit(Event{Kind: EventStepUsage, Usage: usage})
-	if err != nil {
-		if t.ctx.Err() != nil {
-			return t.ctx.Err()
-		}
-		if t.c.persistErr != nil {
-			return t.c.persistErr
-		}
-		// Compaction is a recovery attempt; placeholder omission still lets
-		// the turn proceed when summarization is unavailable.
-		return nil
-	}
-	t.msgs = compacted
-	t.viewCache.invalidate()
 	return nil
 }
 

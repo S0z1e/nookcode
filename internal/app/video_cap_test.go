@@ -66,7 +66,7 @@ func TestAttachVideoPrechecksRequestCap(t *testing.T) {
 		if err == nil {
 			t.Fatalf("attach %d of 50 MiB video was accepted over the request cap", i+1)
 		}
-		for _, want := range []string{"per-request cap", "150.0 MiB", "remove attached videos", "new session", "compaction"} {
+		for _, want := range []string{"per-request cap", "150.0 MiB", "remove attached videos", "new session"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("attach %d error %q missing %q", i+1, err, want)
 			}
@@ -76,27 +76,29 @@ func TestAttachVideoPrechecksRequestCap(t *testing.T) {
 		t.Fatalf("pending videos = %d after cap refusals, want 2", len(a.PendingVideos))
 	}
 
-	// Historical inline videos count together with the new candidate.
+	// Historical inline videos are left to the request-time fitter and do not
+	// block attaching a new candidate. Two 50 MiB history videos already sit at
+	// the cap, yet the tiny candidate must still be accepted at attach time.
 	a.PendingVideos = nil
-	a.History = []llm.Message{{
-		Role: "user", Kind: "task", Content: "old clip",
-		Videos: []llm.Video{{Path: "old.mp4", MediaType: "video/mp4", Bytes: 60 << 20, Data: "QUFBQQ=="}},
-	}}
-	if _, err := a.AttachVideo("clip1.mp4"); err == nil {
-		t.Fatal("AttachVideo ignored historical video bytes in the request cap")
-	} else if !strings.Contains(err.Error(), "per-request cap") || !strings.Contains(err.Error(), "110.0 MiB") {
-		t.Fatalf("historical cap error = %q, want total and cap details", err)
+	a.History = []llm.Message{
+		{
+			Role: "user", Kind: "task", Content: "old clip 1",
+			Videos: []llm.Video{{Path: "old1.mp4", MediaType: "video/mp4", Bytes: fiftyMiB, Data: "QUFBQQ=="}},
+		},
+		{
+			Role: "user", Kind: "task", Content: "old clip 2",
+			Videos: []llm.Video{{Path: "old2.mp4", MediaType: "video/mp4", Bytes: fiftyMiB, Data: "QkJCQg=="}},
+		},
 	}
-	if len(a.PendingVideos) != 0 {
-		t.Fatalf("rejected historical-over-cap attach queued %d videos", len(a.PendingVideos))
+	writeSparseTestMP4(t, root, "tiny.mp4", 29)
+	vid, err := a.AttachVideo("tiny.mp4")
+	if err != nil {
+		t.Fatalf("AttachVideo counted historical videos toward the request cap: %v", err)
 	}
-
-	// A missing historical blob is sent as placeholder text, not inline bytes.
-	a.History[0].Videos[0].Data = ""
-	if _, err := a.AttachVideo("clip1.mp4"); err != nil {
-		t.Fatalf("AttachVideo counted unavailable historical blob toward request cap: %v", err)
+	if vid.Bytes != 29 {
+		t.Fatalf("attached tiny video bytes = %d, want 29", vid.Bytes)
 	}
 	if len(a.PendingVideos) != 1 {
-		t.Fatalf("pending videos = %d after valid attach, want 1", len(a.PendingVideos))
+		t.Fatalf("pending videos = %d after tiny attach over full history, want 1", len(a.PendingVideos))
 	}
 }

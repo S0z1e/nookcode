@@ -136,7 +136,6 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 	}
 
-	var videoCap videoCapRecoveryState
 	for step := 0; !hasCap || step < steps; step++ {
 		canContinue := !hasCap || step+1 < steps
 		t.receiveSteering(false, nil)
@@ -154,7 +153,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		if err := t.maybeCompact(); err != nil {
 			return t.lastText, t.total, err
 		}
-		if err := t.ensureVideoRequestCap(&videoCap); err != nil {
+		if err := t.ensureVideoRequestCap(); err != nil {
 			return t.lastText, t.total, err
 		}
 
@@ -309,7 +308,10 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 			return "", total, errors.New("grace call does not fit the context budget")
 		}
 	}
-	apiMsgs := c.promptView(graceMsgs)
+	apiMsgs, _, err := fitVideoRequestCap(c.promptView(graceMsgs))
+	if err != nil {
+		return "", total, err
+	}
 	// Bound grace calls to a single attempt without mutating c.MaxLLMAttempts.
 	result, err := c.streamVisibleStep(graceCtx, apiMsgs, c.Tools, 1)
 	final, usage, spent := result.assistant, result.usage, result.spent
