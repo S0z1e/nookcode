@@ -53,6 +53,7 @@ var builtinSlashCommands = []SlashCommandSpec{
 	{Name: "/permissions", Usage: "/permissions [mode]", Description: "Show or change approval mode", TakesArg: true, RPCType: "get_state", Kind: SlashReadOnly},
 	{Name: "/attach", Usage: "/attach [path]", Description: "Attach a UTF-8 text file (or list pending attachments)", TakesArg: true, RPCType: "list_pending_files", Kind: SlashControl},
 	{Name: "/image", Usage: "/image <path>", Description: "Attach an image to the next turn", TakesArg: true, RPCType: "list_pending_images", Kind: SlashControl},
+	{Name: "/video", Usage: "/video <path>", Description: "Attach a video to the next turn", TakesArg: true, RPCType: "list_pending_videos", Kind: SlashControl},
 	{Name: "/sessions", Usage: "/sessions [search <q>]", Description: "List saved sessions or search transcripts by keyword", Subcommands: []string{"search"}, TakesArg: true, RPCType: "list_sessions", Kind: SlashReadOnly},
 	{Name: "/resume", Usage: "/resume <id>", Description: "Switch to an existing session", TakesArg: true, RPCType: "resume_session", Kind: SlashControl},
 	{Name: "/rename", Usage: "/rename <old> <new>", Description: "Rename a session", TakesArg: true, RPCType: "rename_session", Kind: SlashControl},
@@ -136,6 +137,11 @@ func ParseSlashCommand(line string) (SlashCommand, bool) {
 			return SlashCommand{Name: "/image", RPCType: "list_pending_images", Kind: SlashControl}, true
 		}
 		return SlashCommand{Name: "/image", Arg: arg, RPCType: "attach_image", Kind: SlashControl}, true
+	case "/video":
+		if arg == "" {
+			return SlashCommand{Name: "/video", RPCType: "list_pending_videos", Kind: SlashControl}, true
+		}
+		return SlashCommand{Name: "/video", Arg: arg, RPCType: "attach_video", Kind: SlashControl}, true
 	case "/sessions":
 		if arg == "" {
 			return SlashCommand{Name: "/sessions", RPCType: "list_sessions", Kind: SlashReadOnly}, true
@@ -316,6 +322,8 @@ func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, han
 		r.handleAttach(cmd.Arg)
 	case "/image":
 		r.handleImage(cmd.Arg)
+	case "/video":
+		r.handleVideo(cmd.Arg)
 	case "/sessions":
 		if cmd.Subcommand == "search" {
 			r.printSessionSearch(cmd.Arg)

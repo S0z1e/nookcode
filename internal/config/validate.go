@@ -254,8 +254,8 @@ func validateModel(provider string, m Model) error {
 		return err
 	}
 	for _, in := range m.Input {
-		if in != "text" && in != "image" {
-			return fmt.Errorf("%sinput %q: use text or image", prefix, in)
+		if in != "text" && in != "image" && in != "video" {
+			return fmt.Errorf("%sinput %q: use text, image or video", prefix, in)
 		}
 	}
 	return nil

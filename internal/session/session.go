@@ -316,7 +316,7 @@ func (s *Store) withOpenManagementLock(fn func() error) error {
 func (s *Store) Append(m llm.Message) error {
 	return s.withOpenManagementLock(func() error {
 		var err error
-		m, err = persistImages(m)
+		m, err = persistMedia(m)
 		if err != nil {
 			return err
 		}
@@ -435,7 +435,7 @@ func (s *Store) MarkCompact(summary string) error {
 func (s *Store) MarkCompactMessages(msgs []llm.Message) error {
 	return s.withOpenManagementLock(func() error {
 		var err error
-		msgs, err = persistMessageImages(msgs)
+		msgs, err = persistMessageMedia(msgs)
 		if err != nil {
 			return err
 		}
@@ -547,7 +547,7 @@ func IsTurnStart(m llm.Message) bool {
 	if m.Kind != "" {
 		return m.Kind == "task"
 	}
-	if m.Role != "user" || len(m.Images) > 0 || strings.TrimSpace(m.Content) == "" {
+	if m.Role != "user" || len(m.Images) > 0 || len(m.Videos) > 0 || strings.TrimSpace(m.Content) == "" {
 		return false
 	}
 	for _, p := range []string{"Skill ", "Background job ", "Previous conversation summary:"} {
@@ -599,7 +599,7 @@ func (s *Store) Rewrite(msgs []llm.Message) error {
 			return err
 		}
 		var err error
-		msgs, err = persistMessageImages(msgs)
+		msgs, err = persistMessageMedia(msgs)
 		if err != nil {
 			return err
 		}

@@ -38,6 +38,20 @@ func (a *App) AttachImage(path string) (llm.Image, error) {
 	return img, nil
 }
 
+// AttachVideo loads one video file and queues it for the next turn.
+// At most MaxVideosPerMessage wait for a turn.
+func (a *App) AttachVideo(path string) (llm.Video, error) {
+	if len(a.PendingVideos) >= tools.MaxVideosPerMessage {
+		return llm.Video{}, fmt.Errorf("at most %d videos per message", tools.MaxVideosPerMessage)
+	}
+	vid, err := a.Cfg.Exec.LoadVideo(path)
+	if err != nil {
+		return llm.Video{}, err
+	}
+	a.PendingVideos = append(a.PendingVideos, vid)
+	return vid, nil
+}
+
 // AttachFile queues a snapshot of a text file for the next task.
 func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
 	if len(a.PendingFiles) >= maxFilesPerMessage {
@@ -103,10 +117,26 @@ func (a *App) hydrateImages(msgs []llm.Message) {
 			needsDisk = true
 		}
 	}
-	if !needsDisk {
+	needsVideoDisk := false
+	for i := range msgs {
+		for j := range msgs[i].Videos {
+			if msgs[i].Videos[j].Data == "" {
+				needsVideoDisk = true
+			}
+		}
+	}
+	if !needsDisk && !needsVideoDisk {
 		return
 	}
-	session.HydrateImages(msgs)
+	if needsDisk {
+		session.HydrateImages(msgs)
+	}
+	if needsVideoDisk {
+		session.HydrateVideos(msgs)
+	}
+	if !needsDisk || a == nil {
+		return
+	}
 	if a == nil {
 		return
 	}
@@ -151,6 +181,25 @@ func (r *Runner) handleImage(arg string) {
 		return
 	}
 	r.Print("Attached %s — will be sent with your next message.", img.Describe())
+}
+
+func (r *Runner) handleVideo(arg string) {
+	if arg == "" {
+		if len(r.App.PendingVideos) == 0 {
+			r.Print("No videos attached. Usage: /video <path> (mp4, mov, m4v, webm).")
+			return
+		}
+		for _, vid := range r.App.PendingVideos {
+			r.Print("Attached: %s", vid.Describe())
+		}
+		return
+	}
+	vid, err := r.App.AttachVideo(arg)
+	if err != nil {
+		r.Print("[error] %v", err)
+		return
+	}
+	r.Print("Attached %s — will be sent with your next message.", vid.Describe())
 }
 
 func (r *Runner) handleAttach(arg string) {

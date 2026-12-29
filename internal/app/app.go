@@ -50,6 +50,7 @@ type App struct {
 	// PendingImages are images attached for the next turn (/image,
 	// -image, RPC attach_image).
 	PendingImages []llm.Image
+	PendingVideos []llm.Video
 	PendingFiles  []llm.TextAttachment
 	// Plugins is the loaded plugin registry (nil = none loaded).
 	Plugins *plugins.Registry
@@ -197,10 +198,15 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	if !imageInput && len(a.PendingImages) > 0 {
 		return "", "", "", fmt.Errorf("cannot switch to text-only model %q while %d image(s) are pending", mdl.ID, len(a.PendingImages))
 	}
+	videoInput := slices.Contains(mdl.Input, "video")
+	if !videoInput && len(a.PendingVideos) > 0 {
+		return "", "", "", fmt.Errorf("cannot switch to model %q without video input while %d video(s) are pending", mdl.ID, len(a.PendingVideos))
+	}
 	contextLimit := resolveContextLimit(0, mdl, cfg)
 	a.Cfg.Client = buildLLMClient(provName, mdl, apiMode, baseURL, apiKey, headers, cfg, contextLimit, a.sessionID())
 	if a.Cfg.Exec != nil {
 		a.Cfg.Exec.ImageInput = imageInput
+		a.Cfg.Exec.VideoInput = videoInput
 	}
 	a.Model = mdl
 	a.Provider = provName
@@ -353,6 +359,7 @@ func (a *App) activateSession(old, store *session.Store, history []llm.Message, 
 	a.hydrateImages(history)
 	a.History = history
 	a.PendingImages = nil
+	a.PendingVideos = nil
 	a.PendingFiles = nil
 	a.ResumedMessage = resumedMsg
 	a.resetToolMode()

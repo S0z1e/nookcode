@@ -84,6 +84,9 @@ type Executor struct {
 	// reads refuse when it is false, so a text-only model never
 	// receives image bytes it cannot use.
 	ImageInput bool
+	// VideoInput is true only when the model declares "video" in config
+	// input. LoadVideo refuses when it is false.
+	VideoInput bool
 	// Sandbox runs bash calls under bwrap (opt-in, --sandbox): the
 	// workspace root is the only writable directory. BwrapPath names
 	// the bwrap binary ("" = "bwrap" on PATH; Setup resolves it and

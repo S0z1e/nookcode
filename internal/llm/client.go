@@ -409,6 +409,13 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []ToolDef
 	if c.APIKey == "" {
 		return fmt.Errorf("missing API key: set OPENAI_API_KEY")
 	}
+	if mode := c.Mode(); mode != "chat" {
+		for _, m := range messages {
+			if len(m.Videos) > 0 {
+				return fmt.Errorf("video attachments are not supported with api %q: use api \"chat\" for video input", mode)
+			}
+		}
+	}
 	switch c.Mode() {
 	case "responses":
 		err = c.streamResponses(streamCtx, messages, tools, onText, onDone, onThinking)

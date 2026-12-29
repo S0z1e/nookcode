@@ -68,6 +68,7 @@ Paths are jailed to the workspace root, bash has a timeout and output cap, and `
 | [safety](docs/safety.md) | Approval modes, sandboxing, and tool restrictions |
 | [background-bash](docs/background-bash.md) | Long bash calls as in-process background jobs |
 | [images](docs/images.md) | Sending images to a model that accepts them |
+| [videos](docs/videos.md) | Sending videos to a model that accepts them |
 | [file attachments](docs/attachments.md) | Attach logs and other UTF-8 text files to a turn |
 | [plugins](docs/plugins.md) | JavaScript plugins: tools, commands, hooks, plan mode |
 | [architecture](docs/architecture.md) | Source layout |

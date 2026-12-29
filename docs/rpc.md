@@ -308,6 +308,8 @@ echoed in the response):
 - `attach_image` `{"path":"..."}` → `{"attached":true,"path":"...","media_type":"...","bytes":N,"width":W,"height":H}`. Queues the image for the next turn, like `/image` in the REPL (same caps, same model-input check).
 - `attach_file` `{"path":"server.log"}` → `{"attached":true,"path":"server.log","media_type":"text/plain","bytes":N}`. Snapshots a [UTF-8 text file](attachments.md) for the next turn. Relative paths resolve against the workspace. Up to ten files totaling 64 KiB can be queued per turn, subject to the model's input budget.
 - `list_pending_files` → `{"files":[{"path":"server.log","media_type":"text/plain","bytes":N}]}`. Lists queued text attachments in order, like `/attach` without a path.
+- `attach_video` `{"path":"clip.mp4"}` → `{"attached":true,"path":"...","media_type":"video/mp4","bytes":N}`. Queues a video (`mp4`, `mov`, `m4v`, `webm`, max 50 MiB each, max 4 per turn) for the next turn by file path (never base64 inside the JSON frame), like `/video`. Requires `"video"` in the model's `input` and `api: "chat"`; refuses otherwise and never falls back to `attach_file`. See [videos](videos.md).
+- `list_pending_videos` → `{"videos":[{"path":"clip.mp4","media_type":"video/mp4","bytes":N}]}`. Lists queued videos in order.
 - `set_model` `{"provider":"...","model":"..."}` (either may be omitted: no provider keeps the current one, no model takes the provider default; a bare `model` searches the current provider first, then the rest) → `{"provider":"...","model":"...","api":"..."}`. Same switch as `/model` in the REPL; `get_state` reports the new model and api at once.
 - `list_sessions` → `{"sessions":[{"id":"...","messages":N,"modified":"...","preview":"...","current":true}]}` (newest first; audit sidecars and pre-compact archives are not sessions).
 - `search_sessions` `{"query":"...","count":20}` → `{"matches":[{"session":"...","role":"user"|"assistant"|"tool"|"session","snippet":"...","messages":N,"modified":"...","current":bool}]}`. Case-insensitive full-text search across saved session IDs and transcripts (also routed from `/sessions search <query>`).
@@ -318,7 +320,7 @@ echoed in the response):
   transcript in the session-file JSON shape (`role`/`content`/
   `tool_calls`/`tool_call_id`/`images`/`files`). The `files` list on a task
   contains `{ "path": "...", "content": "..." }` snapshots of attached text
-  files. Image entries contain metadata and a digest. Defaults to the current session;
+  files. Image and `videos` entries contain metadata and a digest (never inline bytes). Defaults to the current session;
   `{"session":"<id>"}` fetches another session's transcript (an
   unknown id is an error). The full history, no truncation — the GUI
   asked for it, subject to the output frame limit. After a `/clear` or a compact the active view only holds

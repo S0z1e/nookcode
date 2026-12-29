@@ -38,6 +38,9 @@ func FormatMarkdown(id string, msgs []llm.Message) string {
 			for _, img := range m.Images {
 				fmt.Fprintf(&b, "_Attached image: `%s` (%s)_\n\n", img.Path, img.MediaType)
 			}
+			for _, v := range m.Videos {
+				fmt.Fprintf(&b, "_Attached video: `%s` (%s)_\n\n", v.Path, v.MediaType)
+			}
 		case "assistant":
 			b.WriteString("### Assistant\n\n")
 			if strings.TrimSpace(m.Content) != "" {

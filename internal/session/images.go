@@ -227,6 +227,14 @@ func ImageReferences(msgs []llm.Message) ([]llm.Message, error) {
 			}
 			out[i].Images[j] = ref
 		}
+		out[i].Videos = slices.Clone(out[i].Videos)
+		for j, v := range out[i].Videos {
+			ref, _, err := videoReference(v)
+			if err != nil {
+				return nil, err
+			}
+			out[i].Videos[j] = ref
+		}
 	}
 	return out, nil
 }

@@ -60,7 +60,7 @@ func slashToRequest(id string, cmd app.SlashCommand) Request {
 	switch cmd.RPCType {
 	case "skill":
 		ctrl.Name = cmd.Arg
-	case "attach_image", "attach_file", "export":
+	case "attach_image", "attach_file", "attach_video", "export":
 		ctrl.Path = cmd.Arg
 	case "set_model":
 		ctrl.Provider, ctrl.Model = app.SplitModelArg(cmd.Arg)
@@ -424,6 +424,22 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 		return struct {
 			Files []textAttachmentRow `json:"files"`
 		}{Files: files}, false, nil
+	case "attach_video":
+		vid, err := s.app.AttachVideo(req.Path)
+		if err != nil {
+			return nil, false, err
+		}
+		return videoAttachmentRow{
+			Attached: true, Path: vid.Path, MediaType: vid.MediaType, Bytes: vid.Bytes,
+		}, false, nil
+	case "list_pending_videos":
+		videos := make([]videoAttachmentRow, 0, len(s.app.PendingVideos))
+		for _, vid := range s.app.PendingVideos {
+			videos = append(videos, videoAttachmentRow{Path: vid.Path, MediaType: vid.MediaType, Bytes: vid.Bytes})
+		}
+		return struct {
+			Videos []videoAttachmentRow `json:"videos"`
+		}{Videos: videos}, false, nil
 	case "set_model":
 		provName, modelID, api, err := s.app.SwitchModel(req.Provider, req.Model)
 		if err != nil {

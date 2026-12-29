@@ -266,11 +266,12 @@ func hookMessagesResult(p *Plugin, res any) ([]llm.Message, bool) {
 	return out, true
 }
 
-// rehydrateImages restores image bytes on a context hook's rewritten history
-// and drops any image reference invented by the hook.
+// rehydrateImages restores image and video bytes on a context hook's rewritten
+// history and drops any media reference invented by the hook.
 func rehydrateImages(orig, rewritten []llm.Message) []llm.Message {
 	type key struct{ path, digest string }
 	var byImage map[key]llm.Image
+	var byVideo map[key]llm.Video
 	for _, m := range orig {
 		for _, img := range m.Images {
 			if byImage == nil {
@@ -278,18 +279,32 @@ func rehydrateImages(orig, rewritten []llm.Message) []llm.Message {
 			}
 			byImage[key{img.Path, img.Digest}] = img
 		}
+		for _, vid := range m.Videos {
+			if byVideo == nil {
+				byVideo = map[key]llm.Video{}
+			}
+			byVideo[key{vid.Path, vid.Digest}] = vid
+		}
 	}
 	for i := range rewritten {
-		if len(rewritten[i].Images) == 0 {
-			continue
-		}
-		kept := rewritten[i].Images[:0]
-		for _, img := range rewritten[i].Images {
-			if src, ok := byImage[key{img.Path, img.Digest}]; ok {
-				kept = append(kept, src)
+		if len(rewritten[i].Images) > 0 {
+			kept := rewritten[i].Images[:0]
+			for _, img := range rewritten[i].Images {
+				if src, ok := byImage[key{img.Path, img.Digest}]; ok {
+					kept = append(kept, src)
+				}
 			}
+			rewritten[i].Images = kept
 		}
-		rewritten[i].Images = kept
+		if len(rewritten[i].Videos) > 0 {
+			kept := rewritten[i].Videos[:0]
+			for _, vid := range rewritten[i].Videos {
+				if src, ok := byVideo[key{vid.Path, vid.Digest}]; ok {
+					kept = append(kept, src)
+				}
+			}
+			rewritten[i].Videos = kept
+		}
 	}
 	return rewritten
 }

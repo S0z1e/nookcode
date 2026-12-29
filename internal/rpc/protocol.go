@@ -26,6 +26,7 @@ type Request struct {
 	// question_response, abort, clear_queue, steer_prompt, get_state, help,
 	// status, export, new_session, clear, compact, usage, jobs, skill, quit,
 	// attach_image, list_pending_images, attach_file, list_pending_files,
+	// attach_video, list_pending_videos,
 	// set_model, list_sessions, search_sessions, rename_session,
 	// resume_session, delete_session, set_tool_mode, set_approval_mode,
 	// undo, rollback, prune_artifacts, stop_job, list_plugins, list_models,
@@ -42,7 +43,7 @@ type Request struct {
 	// Name is the skill name for skill, and the command name for
 	// command (without the leading "/").
 	Name string `json:"name,omitempty"`
-	// Path is the user-selected file for attach_image, attach_file, or export.
+	// Path is the user-selected file for attach_image, attach_video, attach_file, or export.
 	Path string `json:"path,omitempty"`
 	// Model and Provider select a model for set_model: "provider/model"
 	// arrives split via app.SplitModelArg; a bare model id searches the
@@ -430,6 +431,13 @@ type imageAttachmentRow struct {
 }
 
 type textAttachmentRow struct {
+	Attached  bool   `json:"attached,omitempty"`
+	Path      string `json:"path"`
+	MediaType string `json:"media_type"`
+	Bytes     int    `json:"bytes"`
+}
+
+type videoAttachmentRow struct {
 	Attached  bool   `json:"attached,omitempty"`
 	Path      string `json:"path"`
 	MediaType string `json:"media_type"`

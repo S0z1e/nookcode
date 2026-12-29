@@ -177,6 +177,7 @@ func configureExecutor(a *App, p Params, cfg *config.File, identity workspace.Id
 	executor := &tools.Executor{
 		Root: absRoot, UntrustedWorkspace: !trusted,
 		ImageInput: slices.Contains(mdl.Input, "image"),
+		VideoInput: slices.Contains(mdl.Input, "video"),
 		Plugins:    pluginReg, Hooks: hookRunner, Memory: memStore,
 		WebSearchConfig: cfg.WebSearch, Undo: undoStack,
 		BashEnv: cfg.BashEnv, OutputDir: store.OutputDir(), OutputID: store.OutputID(),
@@ -460,6 +461,11 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	for _, imgPath := range p.Images {
 		if _, err := a.AttachImage(imgPath); err != nil {
 			return nil, fmt.Errorf("-image %s: %w", imgPath, err)
+		}
+	}
+	for _, vidPath := range p.Videos {
+		if _, err := a.AttachVideo(vidPath); err != nil {
+			return nil, fmt.Errorf("-video %s: %w", vidPath, err)
 		}
 	}
 	for _, path := range p.Files {

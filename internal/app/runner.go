@@ -248,7 +248,7 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 	}
 	userMsg := llm.Message{
 		Role: "user", Kind: "task", Content: task,
-		Images: r.App.PendingImages, Files: r.App.PendingFiles,
+		Images: r.App.PendingImages, Videos: r.App.PendingVideos, Files: r.App.PendingFiles,
 	}
 	if err := r.App.checkAttachmentContext(userMsg); err != nil {
 		r.LastErr = err
@@ -262,6 +262,7 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 		return
 	}
 	r.App.PendingImages = nil
+	r.App.PendingVideos = nil
 	r.App.PendingFiles = nil
 	r.App.History = append(r.App.History, userMsg)
 	if err := r.App.Store.Append(turnContext); err != nil {

@@ -132,7 +132,8 @@ the session prints one non-error notice. See [usage](usage.md) for the
 default token caps and what they mean in illustrative dollars.
 `input` declares what the model accepts
 (`["text"]`, or `["text", "image"]` for image input — see
-[images](images.md)).
+[images](images.md), or with `"video"` for video input over `api: "chat"` — see
+[videos](videos.md)).
 
 `investigationModel` on a provider selects the model for a `delegate`
 subtask (read-only or writable, foreground or background). Omit the field to

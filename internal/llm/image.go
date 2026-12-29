@@ -53,7 +53,7 @@ type chatWireMessage struct {
 // toChatWireMessage converts one shared Message to its wire form,
 // reporting unavailable images as text instead of empty image parts.
 func toChatWireMessage(m Message) chatWireMessage {
-	if len(m.Images) == 0 {
+	if len(m.Images) == 0 && len(m.Videos) == 0 {
 		content := m.Content
 		if m.Role == "user" && len(m.Files) > 0 {
 			var texts []string
@@ -84,6 +84,16 @@ func toChatWireMessage(m Message) chatWireMessage {
 		parts = append(parts, map[string]any{
 			"type":      "image_url",
 			"image_url": map[string]any{"url": img.DataURL()},
+		})
+	}
+	for _, vid := range m.Videos {
+		if vid.Data == "" {
+			parts = append(parts, map[string]any{"type": "text", "text": vid.UnavailableText()})
+			continue
+		}
+		parts = append(parts, map[string]any{
+			"type":      "video_url",
+			"video_url": map[string]any{"url": vid.DataURL()},
 		})
 	}
 	if len(parts) == 0 {

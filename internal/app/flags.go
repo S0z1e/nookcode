@@ -46,6 +46,7 @@ type CommonFlags struct {
 	BgThresh       *int
 	BgMaxLifetime  *int
 	Images         StringList
+	Videos         StringList
 	Files          StringList
 }
 
@@ -72,6 +73,7 @@ func RegisterCommonFlags(fs *flag.FlagSet) *CommonFlags {
 		BgMaxLifetime:  fs.Int("bg-max-lifetime", -1, "max lifetime in seconds for background:true jobs without a per-call timeout (-1 = env OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS, config, or 7200s default, 0 = unlimited)"),
 	}
 	fs.Var(&cf.Images, "image", "attach an image file to the first turn (repeatable; png, jpg, gif, webp; the model must declare image input)")
+	fs.Var(&cf.Videos, "video", "attach a video file to the first turn (repeatable; mp4, mov, m4v, webm; the model must declare video input)")
 	fs.Var(&cf.Files, "attach", "attach a UTF-8 text file to the first turn (repeatable)")
 	return cf
 }
@@ -98,6 +100,7 @@ func (cf *CommonFlags) Params() Params {
 		BackgroundThresholdSeconds:   *cf.BgThresh,
 		BackgroundMaxLifetimeSeconds: BackgroundMaxLifetimeSecondsFromFlag(*cf.BgMaxLifetime),
 		Images:                       cf.Images,
+		Videos:                       cf.Videos,
 		Files:                        cf.Files,
 	}
 }
@@ -145,6 +148,8 @@ type Params struct {
 	DisableBackground bool
 	// Images are image files attached to the first turn (-image flag).
 	Images []string
+	// Videos are video files attached to the first turn (-video flag).
+	Videos []string
 	// Files are UTF-8 text files attached to the first turn (-attach flag).
 	Files []string
 }

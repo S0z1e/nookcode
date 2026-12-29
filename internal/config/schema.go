@@ -99,7 +99,7 @@ type Model struct {
 	// (such as Anthropic cache_control). Pointer so an explicit false on
 	// a model overrides true on its provider or top-level config.
 	DisablePromptCache *bool `json:"disablePromptCache,omitempty"`
-	// Input lists the modalities the model accepts ("text", "image").
+	// Input lists the modalities the model accepts ("text", "image", "video").
 	// Default ["text"].
 	Input []string `json:"input"`
 }
