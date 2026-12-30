@@ -267,6 +267,7 @@ func (c *Config) deliverSubtask(msgs []llm.Message, done subtaskCompletion) []ll
 		c.noteStorageErr(done.err)
 		return msgs
 	}
+	done.report.TeamHint = c.teamWaitingHint(done.report.InvocationID)
 	m := done.report.BackgroundDelivery()
 	if c.persist(m) {
 		c.emit(Event{Kind: EventSubtaskDone, Text: done.report.Status, ToolName: tools.DelegateTool, ToolCallID: done.callID,

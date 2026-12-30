@@ -381,6 +381,9 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		return res, nil, false, err, err
 	}
 	history = append(history, llm.Message{Role: "user", Kind: "task", Content: args.Task})
+	if ref := strings.TrimSpace(args.Resume); ref != "" {
+		history = append(history, resumeNotice(ref))
+	}
 	if args.Context != "" {
 		history = append(history, llm.Message{Role: "user", Kind: "subtask_context", Content: args.Context})
 	}
@@ -394,8 +397,9 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		return res, nil, false, stop, toolErr
 	}
 	spec, specErr := c.investigationSpec(store, inv, history, intent, wt, profile, pluginHooks, hooksErr)
-	if spec != nil && member != "" {
-		spec.Member = member // team mode is on: give the member its mailbox tools
+	if spec != nil {
+		// Both require team mode, which was checked above.
+		spec.Member, spec.TaskID = member, taskID
 	}
 	model := c
 	if spec != nil {
@@ -420,6 +424,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	c.activeSubtasks.remove(inv.ID)
 	c.addObservedUsage(total, done.usage)
 	report := done.report
+	report.TeamHint = c.teamWaitingHint(inv.ID)
 	if !done.finalized {
 		c.emit(Event{Kind: EventSubtaskDone, Text: "failed", ToolName: inv.ToolName, ToolCallID: inv.ToolCallID,
 			InvocationID: inv.ID, ToolOutputFile: report.Transcript, Background: false})
