@@ -26,6 +26,7 @@ type Request struct {
 	// question_response, abort, clear_queue, steer_prompt, get_state, help,
 	// status, export, new_session, clear, compact, usage, jobs, skill, quit,
 	// attach_image, list_pending_images, attach_file, list_pending_files,
+	// attach_document, list_pending_documents,
 	// set_model, set_effort, list_sessions, search_sessions, rename_session,
 	// resume_session, delete_session, set_tool_mode, set_approval_mode,
 	// undo, rollback, prune_artifacts, stop_job, list_plugins, list_models,
@@ -454,6 +455,18 @@ type textAttachmentRow struct {
 	Path      string `json:"path"`
 	MediaType string `json:"media_type"`
 	Bytes     int    `json:"bytes"`
+}
+
+type documentAttachmentRow struct {
+	Attached       bool   `json:"attached,omitempty"`
+	Path           string `json:"path"`
+	Name           string `json:"name"`
+	MediaType      string `json:"media_type"`
+	Kind           string `json:"kind"`
+	Bytes          int64  `json:"bytes"`
+	Extraction     string `json:"extraction"`
+	ExtractedBytes int    `json:"extracted_bytes"`
+	Truncated      bool   `json:"truncated"`
 }
 
 type stopJobResponse struct {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -437,6 +438,29 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 		return struct {
 			Files []textAttachmentRow `json:"files"`
 		}{Files: files}, false, nil
+	case "attach_document":
+		doc, err := s.app.AttachDocument(req.Path)
+		if err != nil {
+			return nil, false, err
+		}
+		return documentAttachmentRow{
+			Attached: true, Path: doc.Path, Name: filepath.Base(doc.Path), MediaType: doc.MediaType,
+			Kind: documentKind(doc.Path), Bytes: doc.Size, Extraction: doc.Kind,
+			ExtractedBytes: len(doc.Text), Truncated: doc.Truncated,
+		}, false, nil
+	case "list_pending_documents":
+		infos := s.app.PendingDocumentsInfo()
+		documents := make([]documentAttachmentRow, 0, len(infos))
+		for _, doc := range infos {
+			documents = append(documents, documentAttachmentRow{
+				Path: doc.Path, Name: doc.Name, MediaType: doc.MediaType,
+				Kind: documentKind(doc.Path), Bytes: doc.Size, Extraction: doc.Extraction,
+				ExtractedBytes: doc.ExtractedBytes, Truncated: doc.Truncated,
+			})
+		}
+		return struct {
+			Documents []documentAttachmentRow `json:"documents"`
+		}{Documents: documents}, false, nil
 	case "set_model":
 		result, err := s.app.SwitchModelWithEffort(req.Provider, req.Model, req.Effort)
 		if err != nil {
@@ -557,5 +581,20 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 		}{Plugins: s.pluginsList(), Warnings: warnings}, true, nil
 	default:
 		return nil, false, fmt.Errorf("unknown control request %q", req.Type)
+	}
+}
+
+func documentKind(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".pdf":
+		return "pdf"
+	case ".docx":
+		return "docx"
+	case ".xlsx":
+		return "xlsx"
+	case ".pptx":
+		return "pptx"
+	default:
+		return "text"
 	}
 }
