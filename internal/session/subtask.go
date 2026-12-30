@@ -72,6 +72,9 @@ type SubtaskResult struct {
 	Provider     string `json:"provider,omitempty"`
 	Model        string `json:"model,omitempty"`
 	Truncated    bool   `json:"truncated,omitempty"`
+	// TeamHint is set by the parent at delivery in team mode when the board
+	// needs the lead; it is not part of the child's finalized receipt.
+	TeamHint string `json:"team_hint,omitempty"`
 }
 
 // OpenSubtaskWriter attaches the worker to the existing transcript. The

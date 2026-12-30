@@ -9,6 +9,11 @@ const (
 	TeamStatusTool  = "team_status"
 )
 
+// teamLeadGuidance tells the lead how to split and settle work. It lives in
+// the team_task description so it costs nothing until team mode is on and
+// stays stable for prompt caching while it is.
+const teamLeadGuidance = "As lead: split off only work that can proceed independently, and do small or tightly coupled steps yourself. Give each running task files no other running task edits. A member starts fresh and sees only its delegate task and context, so state what it owns, what it must not touch, facts it cannot easily find, and what done means, including which tests to run. Refer to earlier results by task id or transcript path instead of pasting them. A member's final report starts with [done], [partial] or [blocked]; a completed task is only finished when it says [done]. Before accept, check the result, and for non-trivial changes delegate a fresh reviewer with the diff and the original request. When no delegation is running and tasks remain, the next step is yours."
+
 // TeamToolDefs returns the opt-in coordination tools for explicit team mode.
 // They are intentionally excluded from default ToolDefs() so normal single-agent
 // sessions stay minimal and never spawn teams unprompted.
@@ -16,7 +21,7 @@ func TeamToolDefs() []llm.ToolDef {
 	return []llm.ToolDef{
 		llm.Tool(
 			TeamTaskTool,
-			"Manage the session's shared team task board (create, list, claim, complete, release, accept, discard). release returns an in_progress task with no running delegation to pending. accept applies the task's worktree changes to the workspace (all-or-nothing; fails without writing on conflict or protected paths) and then removes the worktree; discard removes the worktree without applying it. Prefer delegating with task_id for writable work so the worktree is kept until lead accepts.",
+			"Manage the session's shared team task board (create, list, claim, complete, release, accept, discard). release returns an in_progress task with no running delegation to pending. accept applies the task's worktree changes to the workspace (all-or-nothing; fails without writing on conflict or protected paths) and then removes the worktree; discard removes the worktree without applying it. Prefer delegating with task_id for writable work so the worktree is kept until lead accepts. "+teamLeadGuidance,
 			`{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["create","list","claim","complete","release","accept","discard"]},"id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1,"maxLength":512},"owner":{"type":"string","minLength":1,"maxLength":64},"depends_on":{"type":"array","items":{"type":"string","minLength":1}},"summary":{"type":"string","maxLength":4096}},"required":["action"]}`,
 		),
 		llm.Tool(
