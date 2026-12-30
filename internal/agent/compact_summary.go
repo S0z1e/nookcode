@@ -322,6 +322,30 @@ func buildForkCompactInstruction(extras []string) string {
 	return b.String()
 }
 
+// summaryDesiredMaxTokens is the default summary output cap. Reasoning models
+// spend reasoning tokens from the same completion budget, so a small
+// non-reasoning cap truncates summaries mid-thought and wastes a full call.
+const summaryDesiredMaxTokens = 16384
+
+// summaryOutputBudget returns MaxTokens and reasoning Effort for a summary call
+// given its estimated input tokens. Effort is forced to "low" to curb reasoning
+// burn, and MaxTokens is bounded by remaining context window headroom.
+func (c *Config) summaryOutputBudget(inTokens int) (maxTokens int, effort string) {
+	maxTokens = summaryDesiredMaxTokens
+	if c.Client != nil && c.Client.MaxTokens > maxTokens {
+		maxTokens = min(c.Client.MaxTokens, 32768)
+	}
+	if c.ContextLimit > 0 {
+		room := c.ContextLimit - inTokens - 128
+		if room >= 1024 {
+			maxTokens = min(maxTokens, room)
+		} else {
+			maxTokens = max(128, room)
+		}
+	}
+	return maxTokens, "low"
+}
+
 func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, defs []llm.ToolDef, extras []string) (string, llm.Usage, bool, error) {
 	if ctx.Err() != nil {
 		return "", llm.Usage{}, false, ctx.Err()
@@ -350,8 +374,14 @@ func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, de
 			return "", llm.Usage{}, false, nil
 		}
 	}
+	inTokens := max(estimatePromptTokens(forkView, defs), c.contextTokens(forkView, defs))
+	maxTokens, effort := c.summaryOutputBudget(inTokens)
+	if maxTokens < 1024 {
+		return "", llm.Usage{}, false, nil
+	}
+	summaryCtx := llm.WithGenerationOverrides(ctx, maxTokens, effort)
 	var msg llm.Message
-	attempts, spent, err := c.streamStep(ctx, "Compaction", 0, forkView, defs, nil, func(m llm.Message, u llm.Usage) {
+	attempts, spent, err := c.streamStep(summaryCtx, "Compaction", 0, forkView, defs, nil, func(m llm.Message, u llm.Usage) {
 		msg = m
 	}, nil, nil)
 	if err != nil {
@@ -366,7 +396,7 @@ func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, de
 	if len(msg.ToolCalls) > 0 || strings.TrimSpace(msg.Content) == "" {
 		return "", spent, false, nil
 	}
-	summary, retried, err := c.requireSummaryTags(ctx, c.Client, forkView, defs, msg.Content)
+	summary, retried, err := c.requireSummaryTags(summaryCtx, c.Client, forkView, defs, msg.Content)
 	spent.Add(retried)
 	if err != nil {
 		return "", spent, false, err
@@ -404,14 +434,13 @@ func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extra
 	if estimatePromptTokens(msgs, nil) > budget {
 		return "", llm.Usage{}, &summaryInputError{fmt.Errorf("summary request exceeds context input budget")}
 	}
-	var msg llm.Message
-	client := c.Client
-	if client != nil && (client.Effort == "high" || client.Effort == "medium") {
-		flat := client.Clone()
-		flat.Effort = "low"
-		client = flat
+	maxTokens, effort := c.summaryOutputBudget(estimatePromptTokens(msgs, nil))
+	if maxTokens < 1024 {
+		return "", llm.Usage{}, &summaryInputError{fmt.Errorf("no summary output budget remains")}
 	}
-	attempts, spent, err := c.streamStepWithClient(ctx, client, "Compaction", 0, msgs, nil, nil, func(m llm.Message, u llm.Usage) {
+	summaryCtx := llm.WithGenerationOverrides(ctx, maxTokens, effort)
+	var msg llm.Message
+	attempts, spent, err := c.streamStep(summaryCtx, "Compaction", 0, msgs, nil, nil, func(m llm.Message, u llm.Usage) {
 		msg = m
 	}, nil, nil)
 	if err != nil {
@@ -426,7 +455,7 @@ func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extra
 	if strings.TrimSpace(msg.Content) == "" {
 		return "", spent, nil
 	}
-	summary, retried, err := c.requireSummaryTags(ctx, client, msgs, nil, msg.Content)
+	summary, retried, err := c.requireSummaryTags(summaryCtx, c.Client, msgs, nil, msg.Content)
 	spent.Add(retried)
 	return summary, spent, err
 }

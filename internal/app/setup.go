@@ -452,6 +452,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		ContextLimit:          contextLimit,
 	}
 	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
+	a.Cfg.SetSessionEffort("")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme
 	}

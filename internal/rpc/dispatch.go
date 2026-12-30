@@ -122,6 +122,7 @@ func (s *Server) handleQuery(req Request) {
 			Turns: st.turns, TotalTokens: st.sessionUsage.TotalTokens,
 			ContextWindow: st.contextWindow, MaxTokens: st.maxTokens,
 			MaxSteps: st.maxSteps, UndoTurns: undoTurns,
+			Effort: st.effort, SessionEffort: st.sessionEffort, ModelDefaultEffort: st.modelDefaultEffort,
 		}, nil)
 	case "status":
 		status := st.status
@@ -437,11 +438,14 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 			Files []textAttachmentRow `json:"files"`
 		}{Files: files}, false, nil
 	case "set_model":
-		provName, modelID, api, err := s.app.SwitchModel(req.Provider, req.Model)
+		result, err := s.app.SwitchModelWithEffort(req.Provider, req.Model, req.Effort)
 		if err != nil {
 			return nil, false, err
 		}
-		return setModelResponse{Provider: provName, Model: modelID, API: api}, true, nil
+		return setModelResponse{
+			Provider: result.Provider, Model: result.Model, API: result.API,
+			Effort: result.Effort, EffortFallback: result.EffortFallback, ModelDefaultEffort: result.ModelDefaultEffort,
+		}, true, nil
 	case "rename_session":
 		if req.Name == "" || req.New == "" {
 			return nil, false, fmt.Errorf(`rename_session needs {"name": old, "new": new}`)

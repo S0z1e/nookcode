@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 
@@ -114,6 +115,14 @@ func Validate(f *File) error {
 	for _, name := range f.ProviderNames() {
 		if err := validateProvider(name, f.Providers[name]); err != nil {
 			return err
+		}
+		provider := f.Providers[name]
+		for i := range provider.Models {
+			efforts, err := NormalizeEfforts(provider.Models[i].Efforts)
+			if err != nil {
+				return fmt.Errorf("provider %q model %q: %w", name, provider.Models[i].ID, err)
+			}
+			provider.Models[i].Efforts = efforts
 		}
 	}
 	if err := validateProvider("default", Provider{BaseURL: f.BaseURL, API: f.API, Model: f.Model}); err != nil {
@@ -257,6 +266,9 @@ func validateModel(provider string, m Model) error {
 	if _, err := normalizeEffort(m.Effort); err != nil {
 		return fmt.Errorf("%s%w", prefix, err)
 	}
+	if _, err := NormalizeEfforts(m.Efforts); err != nil {
+		return fmt.Errorf("%s%w", prefix, err)
+	}
 	if m.PromptCacheRetention != "" {
 		if _, err := NormalizePromptCacheRetention(m.PromptCacheRetention); err != nil {
 			return fmt.Errorf("%s%w", prefix, err)
@@ -295,4 +307,27 @@ func validateAPIKeyForm(ref string) error {
 		return fmt.Errorf(`apiKey must be a literal key or a valid "$NAME" / "${NAME}" environment reference; "!command" is not supported`)
 	}
 	return nil
+}
+
+// NormalizeEfforts validates a model's explicit effort list, removes duplicates,
+// and returns it ordered low, medium, high. An empty list means any valid effort.
+func NormalizeEfforts(efforts []string) ([]string, error) {
+	if len(efforts) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(efforts))
+	normalized := make([]string, 0, len(efforts))
+	for _, value := range efforts {
+		effort, err := normalizeEffort(value)
+		if err != nil || effort == "" {
+			return nil, fmt.Errorf("efforts %q: use low, medium, or high", value)
+		}
+		if !seen[effort] {
+			seen[effort] = true
+			normalized = append(normalized, effort)
+		}
+	}
+	rank := map[string]int{"low": 0, "medium": 1, "high": 2}
+	slices.SortFunc(normalized, func(a, b string) int { return rank[a] - rank[b] })
+	return normalized, nil
 }

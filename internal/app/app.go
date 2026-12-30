@@ -79,6 +79,7 @@ type App struct {
 	orphansMu      sync.Mutex
 	// imageCache memoizes immutable hydrated image blobs by (Path, Digest) for the active session.
 	imageCache map[imageCacheKey]cachedImage
+	configMu   sync.RWMutex
 }
 
 // EffectiveMaxSteps returns the active per-turn step limit and whether a cap is active.
@@ -142,6 +143,11 @@ func (a *App) FindModel(modelID string) (string, bool) {
 
 // SwitchModel rebuilds the client for another provider/model mid-session (/model).
 func (a *App) SwitchModel(provider, model string) (provName, modelID, api string, err error) {
+	result, err := a.SwitchModelWithEffort(provider, model, nil)
+	return result.Provider, result.Model, result.API, err
+}
+
+func (a *App) switchModel(provider, model string) (provName, modelID, api string, err error) {
 	if a.Config == nil || a.Cfg == nil {
 		return "", "", "", fmt.Errorf("no config loaded")
 	}
@@ -357,6 +363,7 @@ func (a *App) activateSession(old, store *session.Store, history []llm.Message, 
 	a.ResumedMessage = resumedMsg
 	a.resetToolMode()
 	if a.Cfg != nil {
+		a.Cfg.SetSessionEffort("")
 		a.Cfg.Session = store
 		a.Cfg.ResetSessionState()
 		if a.Cfg.Client != nil {
