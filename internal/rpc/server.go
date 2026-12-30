@@ -307,7 +307,7 @@ func (s *Server) handleLine(line string) {
 			return
 		}
 		s.enqueue(req, workControl)
-	case "clear", "new_session", "skill", "quit", "attach_image", "list_pending_images", "attach_file", "list_pending_files", "set_model", "rename_session", "resume_session", "delete_session", "restore_trash", "purge_trash", "purge_expired_trash", "set_tool_mode", "set_team_mode", "undo", "rollback", "prune_artifacts", "stop_job", "export", "command", "reload_plugins":
+	case "clear", "new_session", "skill", "quit", "attach_image", "list_pending_images", "attach_file", "list_pending_files", "attach_document", "list_pending_documents", "set_model", "rename_session", "resume_session", "delete_session", "restore_trash", "purge_trash", "purge_expired_trash", "set_tool_mode", "set_team_mode", "undo", "rollback", "prune_artifacts", "stop_job", "export", "command", "reload_plugins":
 		s.enqueue(req, workControl)
 	default:
 		s.respond(req, nil, fmt.Errorf("unknown request type %q", req.Type))

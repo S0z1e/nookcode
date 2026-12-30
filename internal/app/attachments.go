@@ -2,7 +2,9 @@ package app
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"nook/internal/llm"
 	"nook/internal/session"
@@ -63,10 +65,90 @@ func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
 }
 
 func (a *App) checkAttachmentContext(task llm.Message) error {
-	if len(task.Files) > 0 && !a.Cfg.FreshTurnFits(task, a.turnContext("")) {
-		return fmt.Errorf("text attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
+	hasFiles := len(task.Files) > 0
+	hasDocs := len(task.Documents) > 0
+	if (!hasFiles && !hasDocs) || a.Cfg == nil || a.Cfg.ContextLimit <= 0 {
+		return nil
 	}
-	return nil
+	if hasDocs {
+		// Fold document prompt text into Content on a copy (and clear Documents
+		// on that copy) so document text is counted once in the wire body shape.
+		estimate := task
+		estimate.Documents = nil
+		parts := make([]string, 0, len(task.Documents)+1)
+		if estimate.Content != "" {
+			parts = append(parts, estimate.Content)
+		}
+		for _, doc := range task.Documents {
+			parts = append(parts, doc.PromptText())
+		}
+		estimate.Content = strings.Join(parts, "\n\n")
+		task = estimate
+	}
+	if a.Cfg.FreshTurnFits(task, a.turnContext("")) {
+		return nil
+	}
+	if hasDocs {
+		return fmt.Errorf("documents exceed the model's input budget; attach fewer or smaller documents or select a larger context window")
+	}
+	return fmt.Errorf("text attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
+}
+
+type PendingDocumentInfo struct {
+	Path           string
+	Name           string
+	MediaType      string
+	Size           int64
+	Extraction     string
+	ExtractedBytes int
+	Truncated      bool
+}
+
+// AttachDocument extracts text when possible and appends one pending document.
+func (a *App) AttachDocument(path string) (llm.DocumentAttachment, error) {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if len(a.PendingDocuments) >= llm.MaxDocumentsPerMessage {
+		return llm.DocumentAttachment{}, fmt.Errorf("at most %d documents per message", llm.MaxDocumentsPerMessage)
+	}
+	if a.Root != "" && !filepath.IsAbs(path) {
+		path = filepath.Join(a.Root, path)
+	}
+	doc, err := llm.LoadDocument(path)
+	if err != nil {
+		return llm.DocumentAttachment{}, err
+	}
+	used := 0
+	for _, pending := range a.PendingDocuments {
+		used += len(pending.Text)
+	}
+	doc = llm.FitDocumentText(doc, llm.MaxMessageDocumentTextBytes-used)
+	candidate := make([]llm.DocumentAttachment, 0, len(a.PendingDocuments)+1)
+	candidate = append(candidate, a.PendingDocuments...)
+	candidate = append(candidate, doc)
+	if err := a.checkAttachmentContext(llm.Message{
+		Role: "user", Kind: "task",
+		Images: a.PendingImages, Files: a.PendingFiles,
+		Documents: candidate,
+	}); err != nil {
+		return llm.DocumentAttachment{}, err
+	}
+	a.PendingDocuments = candidate
+	return doc, nil
+}
+
+// PendingDocumentsInfo returns a snapshot without extracted document text.
+func (a *App) PendingDocumentsInfo() []PendingDocumentInfo {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	infos := make([]PendingDocumentInfo, 0, len(a.PendingDocuments))
+	for _, doc := range a.PendingDocuments {
+		infos = append(infos, PendingDocumentInfo{
+			Path: doc.Path, Name: filepath.Base(doc.Path), MediaType: doc.MediaType,
+			Size: doc.Size, Extraction: doc.Kind, ExtractedBytes: len(doc.Text), Truncated: doc.Truncated,
+		})
+	}
+	return infos
 }
 
 func (a *App) clearImageCache() {

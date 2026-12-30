@@ -55,13 +55,16 @@ type chatWireMessage struct {
 func toChatWireMessage(m Message) chatWireMessage {
 	if len(m.Images) == 0 {
 		content := m.Content
-		if m.Role == "user" && len(m.Files) > 0 {
+		if m.Role == "user" && (len(m.Files) > 0 || len(m.Documents) > 0) {
 			var texts []string
 			if content != "" {
 				texts = append(texts, content)
 			}
 			for _, file := range m.Files {
 				texts = append(texts, file.PromptText())
+			}
+			for _, doc := range m.Documents {
+				texts = append(texts, doc.PromptText())
 			}
 			content = strings.Join(texts, "\n\n")
 		}
@@ -74,6 +77,9 @@ func toChatWireMessage(m Message) chatWireMessage {
 	if m.Role == "user" {
 		for _, f := range m.Files {
 			parts = append(parts, map[string]any{"type": "text", "text": f.PromptText()})
+		}
+		for _, doc := range m.Documents {
+			parts = append(parts, map[string]any{"type": "text", "text": doc.PromptText()})
 		}
 	}
 	for _, img := range m.Images {

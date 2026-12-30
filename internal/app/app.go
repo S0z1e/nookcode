@@ -49,8 +49,10 @@ type App struct {
 	TUITheme string
 	// PendingImages are images attached for the next turn (/image,
 	// -image, RPC attach_image).
-	PendingImages []llm.Image
-	PendingFiles  []llm.TextAttachment
+	PendingImages    []llm.Image
+	PendingFiles     []llm.TextAttachment
+	PendingDocuments []llm.DocumentAttachment
+	pendingMu        sync.Mutex
 	// Plugins is the loaded plugin registry (nil = none loaded).
 	Plugins *plugins.Registry
 	// Hooks runs optional declarative shell hooks configured in config.json.
@@ -354,6 +356,7 @@ func (a *App) activateSession(old, store *session.Store, history []llm.Message, 
 	a.History = history
 	a.PendingImages = nil
 	a.PendingFiles = nil
+	a.PendingDocuments = nil
 	a.ResumedMessage = resumedMsg
 	a.resetToolMode()
 	if a.Cfg != nil {

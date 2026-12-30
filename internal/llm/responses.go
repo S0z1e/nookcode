@@ -158,6 +158,9 @@ func toResponsesInput(messages []Message) (string, []any) {
 			for _, f := range m.Files {
 				parts = append(parts, responsesInputTextPart{Type: "input_text", Text: f.PromptText()})
 			}
+			for _, doc := range m.Documents {
+				parts = append(parts, responsesInputTextPart{Type: "input_text", Text: doc.PromptText()})
+			}
 			if text := unavailableImageText(m); text != "" {
 				parts = append(parts, responsesInputTextPart{Type: "input_text", Text: text})
 			}
