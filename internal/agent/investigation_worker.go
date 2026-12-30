@@ -31,6 +31,7 @@ type investigationSpec struct {
 	Writable                               bool   `json:",omitempty"`
 	Profile                                string `json:",omitempty"`
 	Member                                 string `json:",omitempty"` // team member name; enables member mailbox tools
+	TaskID                                 string `json:",omitempty"` // claimed team task; asks for a status line
 	WorktreeRoot                           string `json:",omitempty"`
 	SandboxBin                             string `json:",omitempty"`
 	Untrusted, Sandbox, ImageInput         bool
@@ -427,8 +428,8 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools, c.remainingSubtaskDepth() > 0, subtaskWorktreeSettingEnabled(s.SubtaskWorktree))
 	if s.Member != "" {
 		defs = append(defs, tools.TeamMemberToolDefs()...)
-		prompt += fmt.Sprintf("\nYou are team member %q. Use team_send to message the lead (to \"lead\") or another teammate, and team_mailbox to read messages sent to you.", s.Member)
 	}
+	prompt += teamChildPrompt(s.Member, s.TaskID)
 	c.Tools, c.System = defs, prompt
 	if s.HasContinuation {
 		c.ConfirmContinuation = func(req ContinuationRequest) (ContinuationDecision, error) {

@@ -36,6 +36,9 @@ func subtaskContextText(m llm.Message, newest bool) string {
 		report.Transcript = m.Observation.OutputFile
 	}
 	limit := 0
+	if !newest {
+		report.TeamHint = "" // a hint describes the board only at its delivery
+	}
 	if newest {
 		limit = session.MaxSubtaskResultBytes
 	}
