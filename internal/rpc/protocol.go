@@ -26,7 +26,7 @@ type Request struct {
 	// question_response, abort, clear_queue, steer_prompt, get_state, help,
 	// status, export, new_session, clear, compact, usage, jobs, skill, quit,
 	// attach_image, list_pending_images, attach_file, list_pending_files,
-	// set_model, list_sessions, search_sessions, rename_session,
+	// set_model, set_effort, list_sessions, search_sessions, rename_session,
 	// resume_session, delete_session, set_tool_mode, set_approval_mode,
 	// undo, rollback, prune_artifacts, stop_job, list_plugins, list_models,
 	// list_skills, history, subtasks, cancel_subtask, steer_subtask, command.
@@ -50,6 +50,9 @@ type Request struct {
 	// current provider first, then the rest.
 	Model    string `json:"model,omitempty"`
 	Provider string `json:"provider,omitempty"`
+	// Effort is the optional effort override for set_model and the required
+	// value for set_effort ("" clears the session override).
+	Effort *string `json:"effort,omitempty"`
 	// Session is the session id for resume_session, delete_session, and history.
 	Session string `json:"session,omitempty"`
 	// New is the new id for rename_session (Name holds the old one).
@@ -274,9 +277,12 @@ type (
 		Bytes  int  `json:"bytes"`
 	}
 	setModelResponse struct {
-		Provider string `json:"provider"`
-		Model    string `json:"model"`
-		API      string `json:"api"`
+		Provider           string `json:"provider"`
+		Model              string `json:"model"`
+		API                string `json:"api"`
+		Effort             string `json:"effort"`
+		EffortFallback     bool   `json:"effort_fallback"`
+		ModelDefaultEffort string `json:"model_default_effort"`
 	}
 	renameResponse struct {
 		Renamed bool   `json:"renamed"`
@@ -337,22 +343,25 @@ type rollbackResultResponse struct {
 }
 
 type stateResponse struct {
-	Session          string `json:"session"`
-	Model            string `json:"model"`
-	API              string `json:"api"`
-	Mode             string `json:"mode"`
-	ToolMode         string `json:"tool_mode"`
-	Root             string `json:"root"`
-	Streaming        bool   `json:"streaming"`
-	WorkspaceTrusted bool   `json:"workspace_trusted"`
-	Queued           int    `json:"queued"`
-	Messages         int    `json:"messages"`
-	Turns            int    `json:"turns"`
-	TotalTokens      int    `json:"total_tokens"`
-	ContextWindow    int    `json:"context_window"`
-	MaxTokens        int    `json:"max_tokens"`
-	MaxSteps         int    `json:"max_steps"`
-	UndoTurns        int    `json:"undo_turns"`
+	Session            string `json:"session"`
+	Model              string `json:"model"`
+	API                string `json:"api"`
+	Mode               string `json:"mode"`
+	ToolMode           string `json:"tool_mode"`
+	Root               string `json:"root"`
+	Streaming          bool   `json:"streaming"`
+	WorkspaceTrusted   bool   `json:"workspace_trusted"`
+	Queued             int    `json:"queued"`
+	Messages           int    `json:"messages"`
+	Turns              int    `json:"turns"`
+	TotalTokens        int    `json:"total_tokens"`
+	ContextWindow      int    `json:"context_window"`
+	MaxTokens          int    `json:"max_tokens"`
+	MaxSteps           int    `json:"max_steps"`
+	UndoTurns          int    `json:"undo_turns"`
+	Effort             string `json:"effort"`
+	SessionEffort      string `json:"session_effort"`
+	ModelDefaultEffort string `json:"model_default_effort"`
 }
 
 type usageResponse struct {

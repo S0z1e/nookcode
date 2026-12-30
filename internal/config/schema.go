@@ -80,6 +80,8 @@ type Model struct {
 	Effort        string `json:"effort"`
 	ContextWindow *int   `json:"contextWindow"`
 	MaxTokens     *int   `json:"maxTokens"`
+	// Efforts is the optional subset of reasoning effort levels this model supports.
+	Efforts []string `json:"efforts,omitempty"`
 	// TimeoutSeconds is the total per-request cap in seconds (nil =
 	// 600): a backstop for a request that never finishes at all.
 	// IdleTimeoutSeconds is the silence cap in seconds while

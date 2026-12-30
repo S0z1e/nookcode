@@ -189,6 +189,7 @@ func cloneModel(m Model) Model {
 	m.SamplingParams = cloneAnyMap(m.SamplingParams)
 	m.Headers = maps.Clone(m.Headers)
 	m.Input = slices.Clone(m.Input)
+	m.Efforts = slices.Clone(m.Efforts)
 	return m
 }
 

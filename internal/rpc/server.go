@@ -70,6 +70,9 @@ type serverState struct {
 	plugins                  *plugins.Registry
 	store                    *session.Store
 	status                   app.StatusSnapshot
+	effort                   string
+	sessionEffort            string
+	modelDefaultEffort       string
 }
 
 // Server owns one harness process's RPC conversation.
@@ -307,6 +310,8 @@ func (s *Server) handleLine(line string) {
 			return
 		}
 		s.enqueue(req, workControl)
+	case "set_effort":
+		s.setEffort(req)
 	case "clear", "new_session", "skill", "quit", "attach_image", "list_pending_images", "attach_file", "list_pending_files", "set_model", "rename_session", "resume_session", "delete_session", "restore_trash", "purge_trash", "purge_expired_trash", "set_tool_mode", "set_team_mode", "undo", "rollback", "prune_artifacts", "stop_job", "export", "command", "reload_plugins":
 		s.enqueue(req, workControl)
 	default:
@@ -394,7 +399,11 @@ func (s *Server) refreshState() {
 	if s.app.Store != nil {
 		sid = s.app.Store.ID
 	}
+	effort, sessionEffort, modelDefaultEffort := s.app.EffortState()
 	s.mu.Lock()
+	s.state.effort = effort
+	s.state.sessionEffort = sessionEffort
+	s.state.modelDefaultEffort = modelDefaultEffort
 	s.state.messages = len(s.app.History)
 	s.state.sessionID = sid
 	s.state.store = s.app.Store

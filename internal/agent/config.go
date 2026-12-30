@@ -72,6 +72,7 @@ type Config struct {
 	providerRelays providerRelaySlots
 	eventMu        sync.Mutex
 	Client         *llm.Client
+	sessionEffort  *sessionEffortState
 	// ProviderName is the Select key of the provider this client is using.
 	// Empty means the top-level shorthand from startup: delegation keeps the
 	// parent model and does not follow a provider added later. A non-empty

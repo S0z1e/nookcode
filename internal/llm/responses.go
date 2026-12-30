@@ -243,11 +243,12 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 			Parameters:  t.Function.Parameters,
 		})
 	}
+	maxTokens, effort := c.generationFor(ctx)
 	resp, cancel, err := c.postStreamRequest(ctx, responsesRequest{
 		Model: c.Model, Instructions: instructions, Input: input,
 		Tools: rtools, Stream: true, Store: false,
-		MaxOutputTokens:      maxOutputTokensPtr(c.MaxTokens),
-		Reasoning:            reasoningForEffort(c.Effort),
+		MaxOutputTokens:      maxOutputTokensPtr(maxTokens),
+		Reasoning:            reasoningForEffort(effort),
 		PromptCacheKey:       c.PromptCacheKey,
 		PromptCacheRetention: c.PromptCacheRetention,
 	})

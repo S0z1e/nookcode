@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"nook/internal/llm"
@@ -11,6 +12,34 @@ import (
 )
 
 const notExecutedKind = "not_executed"
+
+type sessionEffortState struct {
+	value atomic.Pointer[string]
+}
+
+// SetSessionEffort changes the request-level effort override. The state is
+// shared with delegated configs, and is read again for every LLM request.
+func (c *Config) SetSessionEffort(effort string) {
+	if c.sessionEffort == nil {
+		c.sessionEffort = &sessionEffortState{}
+	}
+	if effort == "" {
+		c.sessionEffort.value.Store(nil)
+		return
+	}
+	c.sessionEffort.value.Store(&effort)
+}
+
+// SessionEffort returns the session override, or empty for the model default.
+func (c *Config) SessionEffort() string {
+	if c == nil || c.sessionEffort == nil {
+		return ""
+	}
+	if effort := c.sessionEffort.value.Load(); effort != nil {
+		return *effort
+	}
+	return ""
+}
 
 func (c *Config) addObservedUsage(dst *llm.Usage, u llm.Usage) {
 	if dst == nil || !u.Valid() {
@@ -46,6 +75,9 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 		ctx = llm.WithRequestAbort(ctx, func(id string) {
 			c.worker.call(investigationRequest{Kind: "undispatched", ID: id})
 		})
+	}
+	if effort := c.SessionEffort(); effort != "" {
+		ctx = llm.WithGenerationOverrides(ctx, 0, effort)
 	}
 	return llm.WithRequestObserver(ctx, func(tr llm.RequestTrace) {
 		if tr.Usage != nil && tr.Usage.Valid() {
