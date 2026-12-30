@@ -66,7 +66,7 @@ Each `models` entry's only required field is `id`. The rest is
 optional, with defaults: `contextWindow` 128000 (drives the
 compact trigger), `maxTokens` 16384, `reasoning` false,
 `input` `["text"]`. The rest has no default: `name`, `api` and
-`baseUrl` (override the provider's), `effort`, `samplingParams`, `headers`.
+`baseUrl` (override the provider's), `effort`, `efforts`, `samplingParams`, `headers`.
 `api` accepts the long spellings and the short names:
 `openai-completions` = `chat`, `openai-responses` = `responses`,
 `anthropic-messages` = `anthropic`, and `google-generative-ai` = `gemini`.
@@ -113,7 +113,21 @@ or 8192). A model that does not reason ignores it. `effort` is
 per-model, so switching models with `/model` (or RPC `set_model`)
 carries each model's own effort. `maxTokens` is sent by
 all three modes (chat: `max_tokens`, responses: `max_output_tokens`,
-anthropic: `max_tokens`). `cost` (USD per million tokens, all four
+anthropic: `max_tokens`). `efforts` (optional `models[]` list) restricts which reasoning effort levels
+callers may select for this model in a session, for example
+`["low", "high"]`. Entries must be `low`, `medium`, or `high`
+(case-insensitive); config validation normalizes them to lowercase,
+removes duplicates, and sorts them in `low`, `medium`, `high` order. An
+omitted or empty list allows any valid effort level for a model with
+`reasoning: true`. `effort` remains the model's configured default
+(reported as `model_default_effort`) and is independent of `efforts`; a
+non-empty `efforts` list constrains session-level overrides set via RPC
+`set_effort` or `set_model` (unsupported levels return an error naming
+the available levels). Session overrides live only in memory, apply to
+the next LLM request (including mid-turn), and reset to the model
+default on `set_effort` with `""` or on new/resumed sessions.
+
+`cost` (USD per million tokens, all four
 rates required when present, plus optional `tiers`) is the model's
 price schedule. Estimates and `turnBudget` dollar caps use it.
 `OPENAI_PRICE_*` overrides the matching model rate and still requires
