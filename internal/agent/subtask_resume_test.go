@@ -68,7 +68,7 @@ func TestDelegateResumeCarriesPriorHistory(t *testing.T) {
 	if ans != "All done." {
 		t.Fatalf("unexpected answer: %q", ans)
 	}
-	for _, want := range []string{"initial lookup", "Found symbol Foo in foo.go.", "follow up on Foo"} {
+	for _, want := range []string{"initial lookup", "Found symbol Foo in foo.go.", "follow up on Foo", "[resume] The conversation before this task", "are not assignments to you"} {
 		if !strings.Contains(secondChildBody, want) {
 			t.Fatalf("resumed child request missing %q:\n%s", want, secondChildBody)
 		}
