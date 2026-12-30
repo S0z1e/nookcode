@@ -142,33 +142,6 @@ func lastCheckpointIndex(msgs []llm.Message) int {
 	return -1
 }
 
-// turnLocalNotice reports whether m is a harness notice that only applies to
-// the turn that injected it: step-budget reminders and wrap-up instructions,
-// grace closing instructions, and empty-reply re-prompts. Once a later user
-// turn starts, the counters those notices describe have been reset, so stale
-// copies are left out of prompts while the transcript keeps them.
-func turnLocalNotice(m *llm.Message) bool {
-	if m.Role != "user" {
-		return false
-	}
-	switch m.Kind {
-	case "step_reminder", "step_extend", "early_finish_verify", "grace", "empty_reply_retry":
-		return true
-	}
-	return false
-}
-
-// lastTurnStartIndex returns the index of the latest user turn start in msgs,
-// or -1 when the slice contains none (for example a mid-turn incremental tail).
-func lastTurnStartIndex(msgs []llm.Message) int {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if session.IsTurnStart(msgs[i]) {
-			return i
-		}
-	}
-	return -1
-}
-
 // estimateRepairedPromptStats computes the exact estimatePromptStats of
 // c.promptViewRepaired(repaired) without allocating a copy when repaired has
 // no anchored stopped-job displays.
@@ -178,10 +151,7 @@ func estimateRepairedPromptStats(repaired []llm.Message, defs []llm.ToolDef, gui
 	turnStart := lastTurnStartIndex(repaired)
 	for i := range repaired {
 		m := &repaired[i]
-		if m.Kind == "checkpoint" && i < lastCP {
-			continue
-		}
-		if i < turnStart && turnLocalNotice(m) {
+		if omitFromPrompt(repaired, i, lastCP, turnStart) {
 			continue
 		}
 		contentLen := len(m.Content)
@@ -232,27 +202,10 @@ func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
 	guidanceEnabled := c.Exec.GuidanceEnabled()
 	lastCP := lastCheckpointIndex(out)
 	turnStart := lastTurnStartIndex(out)
-	hasSuperseded := false
-	for i := 0; i < lastCP; i++ {
-		if out[i].Kind == "checkpoint" {
-			hasSuperseded = true
-			break
-		}
-	}
-	hasStaleNotice := false
-	for i := 0; i < turnStart; i++ {
-		if turnLocalNotice(&out[i]) {
-			hasStaleNotice = true
-			break
-		}
-	}
-	if hasSuperseded || hasStaleNotice {
+	if promptViewNeedsFiltering(out, lastCP, turnStart) {
 		filtered := make([]llm.Message, 0, len(out))
 		for i := range out {
-			if out[i].Kind == "checkpoint" && i < lastCP {
-				continue
-			}
-			if i < turnStart && turnLocalNotice(&out[i]) {
+			if omitFromPrompt(out, i, lastCP, turnStart) {
 				continue
 			}
 			m := out[i]

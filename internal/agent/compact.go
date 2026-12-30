@@ -931,28 +931,8 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	}
 	// A single consolidated state goes to the summarizer. The rollback baseline
 	// and all previous snapshots are already included in this validated state.
-	turnStart := lastTurnStartIndex(history)
-	liveHistory := history
-	if turnStart > 0 {
-		stale := false
-		for i := 0; i < turnStart; i++ {
-			if turnLocalNotice(&history[i]) {
-				stale = true
-				break
-			}
-		}
-		if stale {
-			liveHistory = make([]llm.Message, 0, len(history))
-			for i := range history {
-				if i < turnStart && turnLocalNotice(&history[i]) {
-					continue
-				}
-				liveHistory = append(liveHistory, history[i])
-			}
-		}
-	}
 	var summaryHistory []llm.Message
-	for _, m := range WithoutHistoricalGuidance(liveHistory) {
+	for _, m := range WithoutHistoricalGuidance(stripStaleTurnNotices(history)) {
 		// Receipt text and references already appear in the consolidated facts.
 		if m.Kind != "checkpoint" && m.Kind != session.SubtaskResultKind {
 			summaryHistory = append(summaryHistory, m)
@@ -967,7 +947,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		} else {
 			livePrefix = append(livePrefix, llm.Message{Role: "system", Content: c.System + verificationInstructions(c.Verification)})
 		}
-		livePrefix = append(livePrefix, liveHistory...)
+		livePrefix = append(livePrefix, stripStaleTurnNotices(history)...)
 		if !keepTask {
 			if g := c.newGuidanceTurn(); g != nil {
 				livePrefix = g.restoreHistory(livePrefix)
