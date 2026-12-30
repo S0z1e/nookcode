@@ -136,13 +136,15 @@ default token caps and what they mean in illustrative dollars.
 
 `investigationModel` on a provider selects the model for a `delegate`
 subtask (read-only or writable, foreground or background). Omit the field to
-keep the active parent model.
+keep the active parent model. A `delegate` call's `model` argument, or an
+agent type's `model`, replaces it for that call; naming the parent's own
+model keeps the parent model.
 The ID must be that provider's `model` or one of its `models` entries,
 and it must resolve to the parent's effective base URL, with the usual
 endpoint-bound credential check.
 The child uses the selected model's API, supported inputs, context
 window and output limit; the parent's client stays as it was.
-An unknown or ineligible ID fails that investigation with
+The same checks apply to a requested model. An unknown or ineligible ID fails that investigation with
 `model_unavailable` and does not contact the provider. When a positive
 turn or session dollar cap is set and the selected model has no usable
 rates, the investigation fails with `pricing_unavailable` before
@@ -175,9 +177,26 @@ disables backgrounding), `backgroundMaxLifetimeSeconds` (default 7200 / 2 hours;
 `0` disables the lifetime cap; `OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS` and
 `-bg-max-lifetime` override), `denyInsteadOfPrompt`, `contextLimit`,
 `anthropicMaxTokens`, `tuiTheme`
-(`default|terminal|catppuccin-mocha`). Precedence is flag >
+(`default|terminal|catppuccin-mocha`), and the
+[delegated subtask limits](#delegated-subtask-limits). Precedence is flag >
 environment variable > model value > project file > global file > the
 default, so existing flag/env usage keeps working unchanged.
+
+### Delegated subtask limits
+
+`maxBackgroundSubtasks` sets how many `background:true` children may run
+at once (`0`–`16`; `0` or unset uses 2). `subtaskMaxSteps` sets each
+`delegate` profile's step cap, `{"explore": 8, "reviewer": 12, "coder": 20}`
+by default; each field is `1`–`500`, and an omitted field keeps its default.
+A project file overrides the global file field by field. An agent type's
+`maxSteps` replaces its profile's cap, and the parent's own step limit still
+bounds every child. `subtaskTimeoutSeconds` bounds each child's active run
+time (`30` up to the duration maximum; unset uses 300). Approval and
+continuation waits do not count against it.
+
+```json
+{ "subtaskMaxSteps": { "coder": 60 }, "subtaskTimeoutSeconds": 900 }
+```
 
 `bashEnv` replaces the list of environment variables inherited by Bash,
 including background and sandboxed jobs and Bash run by a `delegate` child. Omit it for OS basics: `PATH`,

@@ -127,6 +127,18 @@ type Provider struct {
 	Models               []Model           `json:"models"`
 }
 
+// SubtaskMaxSteps overrides the per-profile step caps of delegated
+// subtasks. A nil field keeps that profile's default (explore 8,
+// reviewer 12, coder 20). The parent's own step cap still bounds them.
+type SubtaskMaxSteps struct {
+	Explore  *int `json:"explore,omitempty"`
+	Reviewer *int `json:"reviewer,omitempty"`
+	Coder    *int `json:"coder,omitempty"`
+}
+
+// MaxSubtaskSteps is the largest per-profile subtask step cap.
+const MaxSubtaskSteps = 500
+
 // File is the on-disk shape. Pointer fields distinguish "not set"
 // (inherit from the other file, the environment, or the default)
 // from an explicitly set value, including 0 and false.
@@ -148,6 +160,8 @@ type File struct {
 	Mode                         string               `json:"mode"`
 	MaxSteps                     *int                 `json:"maxSteps"`
 	MaxBackgroundSubtasks        *int                 `json:"maxBackgroundSubtasks,omitempty"`
+	SubtaskMaxSteps              *SubtaskMaxSteps     `json:"subtaskMaxSteps,omitempty"`
+	SubtaskTimeoutSeconds        *int                 `json:"subtaskTimeoutSeconds,omitempty"`
 	MaxFailedFixAttempts         *int                 `json:"maxFailedFixAttempts"`
 	BashTimeoutSeconds           *int                 `json:"bashTimeoutSeconds"`
 	BashOutputInlineMaxBytes     *int                 `json:"bashOutputInlineMaxBytes,omitempty"`

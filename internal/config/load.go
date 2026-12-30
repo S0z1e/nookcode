@@ -219,6 +219,18 @@ func Merge(dst, src *File) {
 
 	overridePtrClone(&dst.MaxSteps, src.MaxSteps)
 	overridePtrClone(&dst.MaxBackgroundSubtasks, src.MaxBackgroundSubtasks)
+	overridePtrClone(&dst.SubtaskTimeoutSeconds, src.SubtaskTimeoutSeconds)
+	if src.SubtaskMaxSteps != nil {
+		// Per-profile fields merge individually, like other pointer settings.
+		merged := SubtaskMaxSteps{}
+		if dst.SubtaskMaxSteps != nil {
+			merged = SubtaskMaxSteps{Explore: clonePtr(dst.SubtaskMaxSteps.Explore), Reviewer: clonePtr(dst.SubtaskMaxSteps.Reviewer), Coder: clonePtr(dst.SubtaskMaxSteps.Coder)}
+		}
+		overridePtrClone(&merged.Explore, src.SubtaskMaxSteps.Explore)
+		overridePtrClone(&merged.Reviewer, src.SubtaskMaxSteps.Reviewer)
+		overridePtrClone(&merged.Coder, src.SubtaskMaxSteps.Coder)
+		dst.SubtaskMaxSteps = &merged
+	}
 	overridePtrClone(&dst.MaxFailedFixAttempts, src.MaxFailedFixAttempts)
 	overridePtrClone(&dst.BashTimeoutSeconds, src.BashTimeoutSeconds)
 	overridePtrClone(&dst.BashOutputInlineMaxBytes, src.BashOutputInlineMaxBytes)

@@ -126,6 +126,7 @@ func Validate(f *File) error {
 	if err := validateIntBounds("", []intBound{
 		{"maxSteps", f.MaxSteps, 0, 0, " (0 disables the step cap)"},
 		{"maxBackgroundSubtasks", f.MaxBackgroundSubtasks, 0, 16, " (0 uses the default of 2)"},
+		{"subtaskTimeoutSeconds", f.SubtaskTimeoutSeconds, 30, MaxDurationSeconds, ""},
 		{"maxFailedFixAttempts", f.MaxFailedFixAttempts, 1, 0, ""},
 		{"bashTimeoutSeconds", f.BashTimeoutSeconds, 1, MaxDurationSeconds, ""},
 		{"bashOutputInlineMaxBytes", f.BashOutputInlineMaxBytes, 1024, 65536, ""},
@@ -139,6 +140,15 @@ func Validate(f *File) error {
 		{"mcpIdleMinutes", f.MCPIdleMinutes, 0, MaxDurationSeconds / 60, " (0 disables idle unloading)"},
 	}); err != nil {
 		return err
+	}
+	if steps := f.SubtaskMaxSteps; steps != nil {
+		if err := validateIntBounds("subtaskMaxSteps.", []intBound{
+			{"explore", steps.Explore, 1, MaxSubtaskSteps, ""},
+			{"reviewer", steps.Reviewer, 1, MaxSubtaskSteps, ""},
+			{"coder", steps.Coder, 1, MaxSubtaskSteps, ""},
+		}); err != nil {
+			return err
+		}
 	}
 	if err := f.Verification.Validate(); err != nil {
 		return err

@@ -31,6 +31,8 @@ type investigationSpec struct {
 	Profile                                string `json:",omitempty"`
 	Member                                 string `json:",omitempty"` // team member name; enables member mailbox tools
 	TaskID                                 string `json:",omitempty"` // claimed team task; asks for a status line
+	AgentType                              string `json:",omitempty"` // named delegate agent type
+	AgentPrompt                            string `json:",omitempty"` // that type's standing instructions
 	WorktreeRoot                           string `json:",omitempty"`
 	SandboxBin                             string `json:",omitempty"`
 	Untrusted, Sandbox, ImageInput         bool
@@ -262,6 +264,9 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools)
 	if s.Member != "" {
 		defs = append(defs, tools.TeamMemberToolDefs()...)
+	}
+	if s.AgentPrompt != "" {
+		prompt += fmt.Sprintf("\n\nInstructions for agent type %q:\n%s", s.AgentType, s.AgentPrompt)
 	}
 	prompt += teamChildPrompt(s.Member, s.TaskID)
 	c := &Config{

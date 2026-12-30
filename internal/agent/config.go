@@ -11,6 +11,7 @@ import (
 
 	"nook/internal/llm"
 	"nook/internal/session"
+	"nook/internal/subagents"
 	"nook/internal/textutil"
 	"nook/internal/tools"
 	"nook/internal/verification"
@@ -77,9 +78,17 @@ type Config struct {
 	// MaxBackgroundSubtasks bounds concurrent background delegate slots.
 	// 0 or negative uses the default (maxBackgroundSubtasks = 2).
 	MaxBackgroundSubtasks int
-	Session               *session.Store
-	Verification          *verification.Policy
-	verifier              *verificationRun
+	// SubtaskMaxSteps overrides per-profile delegate step caps; a zero field
+	// keeps that profile's default. The parent's step cap still applies.
+	SubtaskMaxSteps SubtaskSteps
+	// SubtaskTimeout bounds each delegated child's active run time; zero or
+	// negative uses the default (5 minutes).
+	SubtaskTimeout time.Duration
+	// SubagentTypes are the named delegate agent types (delegate agent=<name>).
+	SubagentTypes []subagents.Type
+	Session       *session.Store
+	Verification  *verification.Policy
+	verifier      *verificationRun
 	// OnEvent receives every loop event; the caller renders them.
 	// (There is no OnText: streamed text arrives as TextDelta events.)
 	OnEvent func(Event)

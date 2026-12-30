@@ -12,116 +12,9 @@ import (
 	"nook/internal/llm"
 	"nook/internal/plugins"
 	"nook/internal/session"
+	"nook/internal/subagents"
 	"nook/internal/tools"
 )
-
-var (
-	maxSubtaskSteps         = 8
-	maxReviewerSubtaskSteps = 12
-	maxWritableSubtaskSteps = 20
-	subtaskTimeout          = 5 * time.Minute
-)
-
-const (
-	delegateProfileExplore  = "explore"
-	delegateProfileReviewer = "reviewer"
-	delegateProfileCoder    = "coder"
-)
-
-func resolveDelegateProfile(profile string, writable bool) (string, error) {
-	profile = strings.TrimSpace(profile)
-	if profile == "" {
-		if writable {
-			return delegateProfileCoder, nil
-		}
-		return delegateProfileExplore, nil
-	}
-	switch profile {
-	case delegateProfileExplore, delegateProfileReviewer:
-		if writable {
-			return "", fmt.Errorf("profile %q is read-only and cannot be used with writable=true", profile)
-		}
-		return profile, nil
-	case delegateProfileCoder:
-		if !writable {
-			return "", fmt.Errorf("profile %q requires writable=true", profile)
-		}
-		return profile, nil
-	default:
-		return "", fmt.Errorf("unknown delegate profile %q", profile)
-	}
-}
-
-var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
-
-func formatSubtaskPrompt(scope string, defs []llm.ToolDef) string {
-	if len(defs) == 0 {
-		return scope + "\nNo tools are available. Answer from the supplied context."
-	}
-	names := make([]string, len(defs))
-	for i, def := range defs {
-		names[i] = def.Function.Name
-	}
-	return scope + "\nThe available tools are " + strings.Join(names, ", ") + "."
-}
-
-func investigationPrompt(defs []llm.ToolDef) string {
-	return formatSubtaskPrompt("Conduct a read-only investigation within the parent's workspace. Follow applicable project guidance and approval requirements. Return concise findings to the parent, separating confirmed facts (with file paths and symbols), unconfirmed items, and any suggested edits (do not modify files).", defs)
-}
-
-func investigationTools(offered []llm.ToolDef) []llm.ToolDef {
-	var defs []llm.ToolDef
-	for _, def := range offered {
-		switch def.Function.Name {
-		case "read", "grep", "glob", tools.GuidanceTool, tools.GitStatusTool:
-			defs = append(defs, def)
-		}
-	}
-	return defs
-}
-
-func writableSubtaskPrompt(defs []llm.ToolDef) string {
-	return formatSubtaskPrompt("Complete the delegated coding task inside an isolated temporary git worktree. You may read, write, edit files, and run shell commands to verify your changes. The parent working tree is untouched; changed files and diff are summarized back to the parent automatically. End with a concise report covering: (1) changes made (files and behavior), (2) verification run (exact commands and results), (3) what was not verified and why, and (4) remaining risks or open items.", defs)
-}
-
-func writableSubtaskTools(offered []llm.ToolDef) []llm.ToolDef {
-	var defs []llm.ToolDef
-	for _, def := range offered {
-		switch def.Function.Name {
-		case "read", "write", "edit", "apply_patch", "bash", "grep", "glob", "lsp", "memory", tools.GuidanceTool, tools.GitStatusTool:
-			defs = append(defs, def)
-		}
-	}
-	return defs
-}
-
-func reviewerPrompt(defs []llm.ToolDef) string {
-	return formatSubtaskPrompt("Conduct a read-only code review within the parent's workspace. Follow applicable project guidance and approval requirements. Focus on concrete bugs, regressions, edge cases, and missing tests. Cite exact file paths, line numbers, and symbols. Do not modify files; separate confirmed issues from open questions.", defs)
-}
-
-func reviewerTools(offered []llm.ToolDef) []llm.ToolDef {
-	var defs []llm.ToolDef
-	for _, def := range offered {
-		switch def.Function.Name {
-		case "read", "grep", "glob", "lsp", tools.GuidanceTool, tools.GitStatusTool:
-			defs = append(defs, def)
-		}
-	}
-	return defs
-}
-
-func subtaskToolsAndPrompt(profile string, writable bool, offered []llm.ToolDef) ([]llm.ToolDef, string, int) {
-	if writable || profile == delegateProfileCoder {
-		defs := writableSubtaskTools(offered)
-		return defs, writableSubtaskPrompt(defs), maxWritableSubtaskSteps
-	}
-	if profile == delegateProfileReviewer {
-		defs := reviewerTools(offered)
-		return defs, reviewerPrompt(defs), maxReviewerSubtaskSteps
-	}
-	defs := investigationTools(offered)
-	return defs, investigationPrompt(defs), maxSubtaskSteps
-}
 
 func subtaskCacheKey(parentKey, childID string) string {
 	parentKey = strings.TrimSpace(parentKey)
@@ -135,7 +28,7 @@ func subtaskCacheKey(parentKey, childID string) string {
 	return parentKey + ":" + childID
 }
 
-func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation, history []llm.Message, intent approvalIntent, wt *worktreeHandle, profile string, pluginHooks plugins.InvestigationHooks, hooksErr error) (*investigationSpec, error) {
+func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation, history []llm.Message, intent approvalIntent, wt *worktreeHandle, profile string, agentType *subagents.Type, pluginHooks plugins.InvestigationHooks, hooksErr error) (*investigationSpec, error) {
 	if c.Session == nil {
 		return nil, errors.New("investigation requires a parent session")
 	}
@@ -144,6 +37,18 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 	}
 	writable := wt != nil
 	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.Tools)
+	steps = c.SubtaskMaxSteps.stepsFor(profile, writable, steps)
+	var agentName, agentPrompt string
+	if agentType != nil {
+		var err error
+		if offeredTools, err = narrowAgentTools(offeredTools, profile, writable, agentType.Tools); err != nil {
+			return nil, err
+		}
+		if agentType.MaxSteps > 0 {
+			steps = agentType.MaxSteps
+		}
+		agentName, agentPrompt = agentType.Name, agentType.Prompt
+	}
 	if limit, limited := c.EffectiveMaxSteps(); limited {
 		steps = min(steps, limit)
 	}
@@ -155,6 +60,7 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		Sandbox: c.Exec.Sandbox, Untrusted: c.Exec.UntrustedWorkspace, ImageInput: c.Exec.ImageInput,
 		Client: childClient, Reviewer: reviewerClient, Tools: offeredTools, History: history, Invocation: inv, Intent: intent,
 		MaxSteps: steps, ContextLimit: c.ContextLimit, Attempts: c.MaxLLMAttempts,
+		AgentType: agentName, AgentPrompt: agentPrompt,
 		Trace:    c.TraceRequests,
 		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
 		HasContinuation: c.ConfirmContinuation != nil,
@@ -253,6 +159,8 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		Resume       string `json:"resume"`
 		TaskID       string `json:"task_id"`
 		Member       string `json:"member"`
+		Agent        string `json:"agent"`
+		Model        string `json:"model"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return res, nil, false, nil, err
@@ -260,9 +168,17 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if strings.TrimSpace(args.Task) == "" {
 		return res, nil, false, nil, errors.New("delegate requires a non-empty task")
 	}
-	profile, err := resolveDelegateProfile(args.Profile, args.Writable)
+	agentType, profileArg, err := c.delegateAgentType(args.Agent, args.Profile, args.Writable)
 	if err != nil {
 		return res, nil, false, nil, err
+	}
+	profile, err := resolveDelegateProfile(profileArg, args.Writable)
+	if err != nil {
+		return res, nil, false, nil, err
+	}
+	requestedModel := strings.TrimSpace(args.Model)
+	if requestedModel == "" && agentType != nil {
+		requestedModel = agentType.Model
 	}
 	member := strings.TrimSpace(args.Member)
 	if member != "" {
@@ -306,7 +222,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		}
 		history = append(history, prior...)
 	}
-	choice, resolveErr := c.resolveInvestigation()
+	choice, resolveErr := c.resolveInvestigationModel(requestedModel)
 	unavailable := resolveErr != nil || choice.reason != ""
 	pluginHooks, hooksErr := c.investigationPluginHooks()
 	taskID := strings.TrimSpace(args.TaskID)
@@ -396,7 +312,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		res, stop, toolErr := c.finishUnavailable(ctx, store, inv, argsJSON, choice, resolveErr)
 		return res, nil, false, stop, toolErr
 	}
-	spec, specErr := c.investigationSpec(store, inv, history, intent, wt, profile, pluginHooks, hooksErr)
+	spec, specErr := c.investigationSpec(store, inv, history, intent, wt, profile, agentType, pluginHooks, hooksErr)
 	if spec != nil {
 		// Both require team mode, which was checked above.
 		spec.Member, spec.TaskID = member, taskID
@@ -473,7 +389,7 @@ func (d *delegation) run() subtaskCompletion {
 		model:     model,
 		posts:     d.posts,
 		nextPosts: &d.nextPosts,
-		timeout:   subtaskTimeout,
+		timeout:   d.parent.subtaskTimeout(),
 		invID:     inv.ID,
 		steer:     d.parent.activeSubtasks.steerChannel(inv.ID),
 	}
