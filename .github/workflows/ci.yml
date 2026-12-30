@@ -23,12 +23,31 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Detect code changes
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" || true)"
+          if [ -z "$changed" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if echo "$changed" | grep -vqE '^docs/|\.md$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Docs-only PR detected; skipping Go checks."
+          fi
       - uses: actions/setup-go@v7
+        if: steps.changes.outputs.run == 'true'
         with:
           go-version: '1.27'
           cache: true
       - name: Install Linux integration dependencies
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap ripgrep
@@ -36,7 +55,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Check formatting
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -45,29 +64,30 @@ jobs:
             exit 1
           fi
       - name: Check Go file line limit
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && github.event_name == 'pull_request' && runner.os == 'Linux'
         run: ./.githooks/pre-commit --range "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
       - name: Vet
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: go vet ./...
       - name: Cross-compile Windows
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: GOOS=windows go build ./...
       - name: Cross-compile and vet macOS
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: |
           GOOS=darwin go build ./...
           GOOS=darwin go vet ./...
       - name: Full native race suite
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: go test -race ./... -timeout=10m
       - name: Full native test suite
-        if: runner.os != 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os != 'Linux'
         run: go test ./... -timeout=10m
       - name: Fixed scenario baseline
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         run: go run ./cmd/nook-eval > "$RUNNER_TEMP/scenario-baseline.json"
       - name: Build and launch native archive
+        if: steps.changes.outputs.run == 'true'
         run: |
           go run ./cmd/nook-package -targets "$(go env GOOS)/$(go env GOARCH)" -version ci -out "$RUNNER_TEMP/release"
           mkdir -p "$RUNNER_TEMP/extracted"
@@ -75,7 +95,7 @@ jobs:
           NOOK_PACKAGED_DIR="$RUNNER_TEMP/extracted" go test ./cmd/nookcode -run '^TestPackagedRelease$' -count=1 -timeout=60s
       - name: Upload scenario baseline
         uses: actions/upload-artifact@v7
-        if: always() && runner.os == 'Linux'
+        if: always() && steps.changes.outputs.run == 'true' && runner.os == 'Linux'
         with:
           name: scenario-${{ runner.os }}
           path: ${{ runner.temp }}/scenario-baseline.json
@@ -84,15 +104,39 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Detect code changes
+        id: changes
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" || true)"
+          if [ -z "$changed" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if echo "$changed" | grep -vqE '^docs/|\.md$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Docs-only PR detected; skipping Windows checks."
+          fi
       - uses: actions/setup-go@v7
+        if: steps.changes.outputs.run == 'true'
         with:
           go-version: '1.27'
           cache: true
       # Shell/process integration is covered by Linux/macOS. Windows supports
       # native file/session/provider paths; bash requires a separate installation.
       - name: Portable native test suite
+        if: steps.changes.outputs.run == 'true'
         run: go test ./internal/checkpoint ./internal/config ./internal/endpoint ./internal/failureguard ./internal/filelock ./internal/input ./internal/llm ./internal/memory ./internal/release ./internal/session ./internal/textutil ./internal/toolargs -timeout=180s
       - name: Build and launch native archive
+        if: steps.changes.outputs.run == 'true'
         shell: pwsh
         run: |
           go run ./cmd/nook-package -targets windows/amd64 -version ci -out "$env:RUNNER_TEMP/release"
