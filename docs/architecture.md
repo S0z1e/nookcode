@@ -21,8 +21,11 @@ internal/agent/               // agent loop, task runner, compaction, approvals,
   deferred.go                 // deferred tool registry, tool_search & tool_call proxy (unwrapToolCallProxy)
   approval.go, approval_review.go, doomloop.go, breaker.go, active_deadline.go  // safety & loop guards
   subtask.go, subtask_context.go, background_subtask.go, worktree.go  // delegation & worktree snapshots
+  subtask_agent.go, subtask_mcp.go  // user-defined subagent types & MCP relay to the parent
   investigation_{host,http,model,worker}.go  // isolated child-model delegation relay
+  subagent_tool.go            // model-facing list/kill/send for background children
   team.go, team_monitor.go    // opt-in team task board, mailbox relay & deterministic deadlock/orphan checks
+  team_inbox.go, subtask_steer.go, task_settle.go  // lead inbox, acknowledged follow-ups & turn completion
   prompts/                    // embedded lightweight system prompt (system.md)
 internal/app/                 // startup, config/trust wiring, REPL runner, Slash registry, ReloadPlugins, close
 internal/rpc/                 // --rpc JSONL stdio server, protocol, dispatch, dialogs, steering, output hold
@@ -60,6 +63,7 @@ internal/config/              // JSON config schema, credentials, load, resolve 
 internal/memory/              // persistent cross-session project/global markdown notes
 internal/guidance/            // scoped project guidance discovery & ancestry resolution
 internal/skills/              // .agents/skills/*/SKILL.md discovery & reference loader
+internal/agentdef/            // .agents/agents/*.md & ~/.nook/agents/*.md subagent types
 ```
 
 ## Extensibility & protocols

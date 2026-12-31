@@ -194,22 +194,6 @@ func assertReceiptSurvivesReopen(t *testing.T, c *Config, want session.SubtaskRe
 	}
 }
 
-func TestDelegateSchemaHasNoModelArgument(t *testing.T) {
-	var schema string
-	for _, def := range ToolDefs() {
-		if def.Function.Name == tools.DelegateTool {
-			schema = string(def.Function.Parameters)
-		}
-	}
-	if schema == "" || strings.Contains(schema, `"model"`) || !strings.Contains(schema, `"additionalProperties":false`) {
-		t.Fatalf("delegate schema = %s", schema)
-	}
-	c := &Config{Tools: ToolDefs()}
-	if err := c.validateArgs(tools.DelegateTool, `{"task":"trace","context":"","model":"reader-small"}`); err == nil {
-		t.Fatal("accepted a model argument")
-	}
-}
-
 func TestInvestigationModelRoutesSelectedChild(t *testing.T) {
 	const childModel = `{"id":"reader-small","api":"anthropic-messages","maxTokens":40,"contextWindow":4096,"input":["text"]}`
 	const parentModel = `{"id":"reasoner","maxTokens":100,"contextWindow":8000,"input":["text","image"]}`
@@ -235,7 +219,7 @@ func TestInvestigationModelRoutesSelectedChild(t *testing.T) {
 	c := prepareParent(t, srv.URL)
 	parentClient := c.Client
 	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", parentModel+","+childModel), ""), "")
-	choice, err := c.resolveInvestigation()
+	choice, err := c.resolveInvestigation("")
 	if err != nil || choice.inherit || choice.client.Model != "reader-small" || choice.client.API != "anthropic" || choice.client.MaxTokens != 40 ||
 		choice.contextLimit != 4096 || choice.imageInput || choice.client == parentClient {
 		t.Fatalf("choice=%+v client=%+v err=%v", choice, choice.client, err)

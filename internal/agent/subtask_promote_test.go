@@ -51,7 +51,7 @@ func TestPromoteRunningSubtaskOnPendingSteering(t *testing.T) {
 					return
 				default:
 				}
-				if cfg.promoteRunningSubtask(d, doneCh) {
+				if cfg.promoteRunningSubtask(d, doneCh, "test") {
 					promoted <- true
 					return
 				}
@@ -115,7 +115,7 @@ func TestPromoteRefusedWhenBackgroundSlotsFull(t *testing.T) {
 	defer cfg.activeSubtasks.finish(inv.ID)
 
 	doneCh := make(chan subtaskCompletion, 1)
-	if cfg.promoteRunningSubtask(&delegation{parent: &cfg, inv: inv}, doneCh) {
+	if cfg.promoteRunningSubtask(&delegation{parent: &cfg, inv: inv}, doneCh, "test") {
 		t.Fatal("expected promoteRunningSubtask to refuse when background slots are full")
 	}
 	st := cfg.Subtasks()
@@ -136,7 +136,7 @@ func TestPromoteRefusedWhenAlreadyFinished(t *testing.T) {
 	cfg.activeSubtasks.finish(inv.ID)
 
 	doneCh := make(chan subtaskCompletion, 1)
-	if cfg.promoteRunningSubtask(&delegation{parent: &cfg, inv: inv}, doneCh) {
+	if cfg.promoteRunningSubtask(&delegation{parent: &cfg, inv: inv}, doneCh, "test") {
 		t.Fatal("expected promoteRunningSubtask to refuse after finish")
 	}
 }

@@ -1,6 +1,8 @@
 # Model and tool choices for delegated investigations
 
 > **Status note:** Partially superseded. `delegate` now also supports static profiles (`explore`, `reviewer`, `coder`), `writable=true` in isolated temporary git worktrees, `resume` continuation, and opt-in Team Mode (`task_id`, `member`, `team_task`, `team_send`, `team_mailbox`, `team_status`). See [usage](../usage.md) for current behavior.
+>
+> Model selection has also changed: `delegate` accepts a per-call `model`, and agent definitions may name one. Both are limited to models configured on the active provider with the parent's endpoint. The "Model override" row and the statement that background delegation keeps the parent model no longer apply. Turn budgets, dollar caps and pricing have since been removed, so the budget and pricing statements below are historical.
 
 Keep one child profile, the read-only investigation. A foreground `delegate(task, context)` call uses the active parent model unless the active provider sets `investigationModel`. That setting assigns a smaller model to the same investigation while the parent handles the rest of the task. A general-purpose child is deferred. The model choice alone needs no additional tools or workspace permissions. [Decision #98](https://github.com/S0z1e/gmh/issues/98) · [Current usage](../usage.md)
 

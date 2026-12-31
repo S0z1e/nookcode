@@ -53,6 +53,10 @@ type investigationSpec struct {
 	History                        []llm.Message
 	Intent                         approvalIntent
 	Invocation                     llm.ToolInvocation
+	// AgentPrompt is set for a user-defined subagent type.
+	AgentPrompt string `json:",omitempty"`
+	// MCPTools are the MCP tools granted to a user-defined type.
+	MCPTools []llm.ToolDef `json:",omitempty"`
 }
 
 type investigationRequest struct {
@@ -67,6 +71,7 @@ type investigationRequest struct {
 	Result              *investigationResult `json:",omitempty"`
 	Post                *providerPost        `json:",omitempty"`
 	Team                *teamRelay           `json:",omitempty"`
+	MCP                 *mcpCall             `json:",omitempty"`
 }
 
 // teamRelay carries a member's team_send or team_mailbox call to the
@@ -78,11 +83,15 @@ type teamRelay struct {
 type investigationResult struct {
 	Report       session.SubtaskResult
 	StorageError string
+	// Unfinished records a [partial] or [blocked] status line, read before
+	// result hooks can rewrite the answer.
+	Unfinished bool `json:",omitempty"`
 }
 
 type investigationReply struct {
-	Cancel              bool   // asynchronous, never consumes the reply to a request
-	Steer               string `json:",omitempty"` // asynchronous follow-up delivered at child step boundaries
+	Cancel              bool           // asynchronous, never consumes the reply to a request
+	Steer               *steerMessage  `json:",omitempty"` // asynchronous follow-up delivered at child step boundaries
+	Steers              []steerMessage `json:",omitempty"` // not yet forwarded when the child asked to close intake
 	Mode                string
 	Approved            bool
 	Decision            ContinuationDecision
@@ -106,7 +115,7 @@ func (r investigationReply) err() error {
 
 const (
 	maxWorkerPendingSteers     = subtaskSteerQueueSize
-	maxWorkerPendingSteerBytes = 256 * 1024
+	maxWorkerPendingSteerBytes = maxSteerBacklogBytes
 )
 
 type investigationPeer struct {
@@ -114,23 +123,23 @@ type investigationPeer struct {
 	out               *json.Encoder
 	writeMu           sync.Mutex
 	steerMu           sync.Mutex
-	pendingSteers     []string
+	pendingSteers     []steerMessage
 	pendingSteerBytes int
 	exchanges         sync.Map // attempt ID to *providerExchange
 	replies           <-chan investigationReply
 }
 
-func (p *investigationPeer) queueSteer(text string) {
+func (p *investigationPeer) queueSteer(msg steerMessage) {
 	p.steerMu.Lock()
 	defer p.steerMu.Unlock()
-	if len(p.pendingSteers) >= maxWorkerPendingSteers || p.pendingSteerBytes+len(text) > maxWorkerPendingSteerBytes {
+	if len(p.pendingSteers) >= maxWorkerPendingSteers || p.pendingSteerBytes+len(msg.Text) > maxWorkerPendingSteerBytes {
 		return
 	}
-	p.pendingSteers = append(p.pendingSteers, text)
-	p.pendingSteerBytes += len(text)
+	p.pendingSteers = append(p.pendingSteers, msg)
+	p.pendingSteerBytes += len(msg.Text)
 }
 
-func (p *investigationPeer) takeSteers() []string {
+func (p *investigationPeer) takeSteers() []steerMessage {
 	p.steerMu.Lock()
 	defer p.steerMu.Unlock()
 	if len(p.pendingSteers) == 0 {
@@ -140,6 +149,31 @@ func (p *investigationPeer) takeSteers() []string {
 	p.pendingSteers = nil
 	p.pendingSteerBytes = 0
 	return out
+}
+
+// receiveSteers delivers the supervisor's follow-ups into the child loop and
+// acknowledges the ones that were saved. Before finishing it asks the
+// supervisor for anything still queued, so an accepted message is not dropped.
+func (p *investigationPeer) receiveSteers(c *Config) func(bool, func(string) bool) {
+	return func(finishing bool, deliver func(string) bool) {
+		var late []steerMessage
+		if finishing {
+			late = p.call(investigationRequest{Kind: "steer_close"}).Steers
+		}
+		// Frames sent before the reply are already queued, so they come first.
+		saved := 0
+		for _, m := range append(p.takeSteers(), late...) {
+			c.relayedSteer = !m.User
+			if !deliver(m.Text) {
+				break
+			}
+			saved++
+		}
+		c.relayedSteer = false
+		if saved > 0 {
+			p.call(investigationRequest{Kind: "steer_ack", Count: int64(saved)})
+		}
+	}
 }
 
 // The serial child loop has at most one request outstanding. Losing the
@@ -185,8 +219,8 @@ func serveInvestigation() int {
 			}
 			if r.Cancel {
 				cancel()
-			} else if r.Steer != "" {
-				peer.queueSteer(r.Steer)
+			} else if r.Steer != nil {
+				peer.queueSteer(*r.Steer)
 			} else if r.Provider != nil {
 				peer.receiveProviderFrame(r.Provider)
 			} else {
@@ -227,6 +261,9 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		BashEnv: s.BashEnv, BashTimeout: s.BashTimeout,
 		BashOutputInlineMaxBytes: s.BashInline, BashOutputHeadLines: s.BashHead, BashOutputTailLines: s.BashTail}
 	executor.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
+	if len(s.MCPTools) != 0 {
+		executor.MCP = mcpRelay{peer: p, names: toolNames(s.MCPTools)}
+	}
 	if len(s.ShellHooks) != 0 {
 		runner, err := hooks.NewRunner(execRoot, s.ShellHooks)
 		if err != nil {
@@ -259,7 +296,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	} else {
 		p.reviewer = s.Client.CloneWithCacheKey(approvalReviewCacheKey(s.Client.PromptCacheKey))
 	}
-	defs, prompt, _ := subtaskToolsAndPrompt(s.Profile, s.Writable, s.Tools)
+	defs, prompt := s.childToolsAndPrompt()
 	if s.Member != "" {
 		defs = append(defs, tools.TeamMemberToolDefs()...)
 	}
@@ -270,17 +307,6 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		MaxSteps: s.MaxSteps, ContextLimit: s.ContextLimit, MaxLLMAttempts: s.Attempts,
 		Headless: s.Headless, DenyInsteadOfPrompt: s.Deny, DoomLoopThreshold: s.Doom,
 		TraceRequests: s.Trace,
-		ReceiveSteering: func(finishing bool, deliver func(string) bool) {
-			if finishing {
-				p.takeSteers()
-				return
-			}
-			for _, text := range p.takeSteers() {
-				if !deliver(text) {
-					return
-				}
-			}
-		},
 		OnEvent: func(e Event) {
 			switch e.Kind {
 			case EventStepUsage, EventLLMRequest, EventApproval, EventApprovalReview:
@@ -310,6 +336,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 			return reply.Approved, reply.err()
 		},
 	}
+	c.ReceiveSteering = p.receiveSteers(c)
 	if s.HasContinuation {
 		c.ConfirmContinuation = func(req ContinuationRequest) (ContinuationDecision, error) {
 			req.SubtaskID = s.Invocation.ID
@@ -337,6 +364,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 			answer = runErr.Error()
 		}
 	}
+	result.Unfinished = unfinishedReport(answer)
 	if executor.Plugins != nil && ctx.Err() == nil {
 		answer = executor.Plugins.RunToolResultHooks(ctx, s.Invocation.ToolName, s.Invocation.Arguments, answer, runErr)
 	}

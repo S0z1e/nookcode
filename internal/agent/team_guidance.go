@@ -28,7 +28,7 @@ func teamChildPrompt(member, taskID string) string {
 		b.WriteString("\n- Keep messages short and point to file paths and symbols instead of pasting code. Do not poll team_mailbox; messages that arrive while you run are delivered to you.")
 	}
 	if taskID != "" {
-		fmt.Fprintf(&b, "\nYou are working on team task %q. Any run that ends normally marks it completed on the board, so the lead relies on your status line.", taskID)
+		fmt.Fprintf(&b, "\nYou are working on team task %q. A run that ends normally marks it completed on the board unless your status line says the work is unfinished, so report honestly.", taskID)
 	}
 	return b.String()
 }
@@ -117,4 +117,12 @@ func joinTeamIDs(ids []string) string {
 		return strings.Join(ids, ", ")
 	}
 	return strings.Join(ids[:teamHintMaxIDs], ", ") + fmt.Sprintf(" and %d more", len(ids)-teamHintMaxIDs)
+}
+
+// unfinishedReport reports whether a child's status line says the task is not
+// done. A report without a status line counts as done.
+func unfinishedReport(report string) bool {
+	line, _, _ := strings.Cut(strings.TrimSpace(report), "\n")
+	line = strings.ToLower(strings.TrimLeft(line, "*_#>` "))
+	return strings.HasPrefix(line, "[partial]") || strings.HasPrefix(line, "[blocked]")
 }

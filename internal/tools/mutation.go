@@ -36,7 +36,7 @@ func protectedTarget(root string, target *fileguard.Target) bool {
 			return true
 		}
 	}
-	return protectedSpelling(root, target.Path) || target.Touches(".nook.json", false) || target.Touches(".git", true) || target.Touches(".agents/plugins", true)
+	return protectedSpelling(root, target.Path) || target.Touches(".nook.json", false) || target.Touches(".git", true) || target.Touches(".agents/plugins", true) || target.Touches(".agents/agents", true)
 }
 
 func (m *Mutation) Close() error { return m.target.Close() }
@@ -106,7 +106,8 @@ func isProtectedRel(rel string) bool {
 	}
 	return rel == ".nook.json" ||
 		rel == ".git" || strings.HasPrefix(rel, ".git/") ||
-		rel == ".agents/plugins" || strings.HasPrefix(rel, ".agents/plugins/")
+		rel == ".agents/plugins" || strings.HasPrefix(rel, ".agents/plugins/") ||
+		rel == ".agents/agents" || strings.HasPrefix(rel, ".agents/agents/")
 }
 
 func evalExistingPrefix(p string) string {

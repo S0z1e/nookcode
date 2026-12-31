@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"nook/internal/agentdef"
 	"nook/internal/llm"
 	"nook/internal/session"
 	"nook/internal/textutil"
@@ -68,6 +69,7 @@ type Config struct {
 	worktrees      worktreeRegistry
 	keptWorktrees  worktreeRegistry // keep_worktree without a team task; removed with the session
 	teamRuns       teamRuns
+	inbox          teamInbox
 	background     *backgroundSubtasks
 	providerRelays providerRelaySlots
 	eventMu        sync.Mutex
@@ -78,10 +80,12 @@ type Config struct {
 	// key is looked up again, so a later defaultProvider does not retarget it.
 	// ConfigPath is an explicit config file; empty reloads the trust-filtered
 	// global and project files at delegation time.
-	ProviderName   string
-	ConfigPath     string
-	Exec           *tools.Executor
-	Tools          []llm.ToolDef
+	ProviderName string
+	ConfigPath   string
+	Exec         *tools.Executor
+	Tools        []llm.ToolDef
+	// Agents are the user-defined subagent types delegate accepts.
+	Agents         []agentdef.Definition
 	DeferredTools  []llm.ToolDef
 	System         string
 	modeMu         sync.RWMutex
@@ -108,6 +112,9 @@ type Config struct {
 	// HasPendingSteering reports whether a steering message is queued without
 	// consuming it, allowing foreground delegate calls to promote to background.
 	HasPendingSteering func() bool
+	// relayedSteer is set by a child worker while delivering a message another
+	// agent wrote, so it is not recorded as the user's intent.
+	relayedSteer bool
 	// TraceRequests emits content-free request diagnostics and audits each attempt.
 	TraceRequests bool
 	Ask           func(ApprovalRequest) (bool, error) // nil = use stdin prompt
@@ -289,6 +296,7 @@ func (c *Config) ClearWorktrees() {
 	}
 	c.worktrees.clear()
 	c.keptWorktrees.removeAll()
+	c.inbox.clear()
 }
 
 // ResetSessionState clears guards and token accounting owned by one session.
@@ -296,6 +304,7 @@ func (c *Config) ResetSessionState() {
 	c.doomLoop = nil
 	c.worktrees.clear()
 	c.keptWorktrees.removeAll()
+	c.inbox.clear()
 	c.ResetPromptTokenState()
 	c.LastTerminalReason = ""
 	c.LastTaskOutcome = ""

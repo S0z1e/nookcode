@@ -159,7 +159,7 @@ func TestInvestigationModelPropagatesPromptCacheConfigAndIsolatesKeys(t *testing
 	c.Client.PromptCacheRetention = "24h"
 	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
 
-	choice, err := c.resolveInvestigation()
+	choice, err := c.resolveInvestigation("")
 	if err != nil || choice.inherit || choice.client == nil {
 		t.Fatalf("resolveInvestigation = (%+v, %v)", choice, err)
 	}

@@ -275,7 +275,7 @@ func (c *Config) sendTeamMessage(from, to, body string) (map[string]any, error) 
 	}
 	steered := false
 	if member.InvocationID != "" {
-		steered = c.SteerSubtask(member.InvocationID, fmt.Sprintf("[mailbox from %s]: %s", msg.From, msg.Body))
+		steered = c.steerFromAgent(member.InvocationID, fmt.Sprintf("[mailbox from %s]: %s", msg.From, msg.Body))
 	}
 	return map[string]any{"message": msg, "steered": steered}, nil
 }
@@ -341,8 +341,9 @@ func (c *Config) handleMemberTeam(member, kind string, relay *teamRelay) (string
 	case "team_send":
 		payload, err = c.sendTeamMessage(member, relay.To, relay.Body)
 		if err == nil && strings.TrimSpace(relay.To) == teamLead {
+			c.inbox.push(member, relay.Body)
 			c.publishEvent(Event{Kind: EventNotice, NoticeLevel: "info",
-				Text: fmt.Sprintf("Team message from %s to lead (read it with team_mailbox).", member)})
+				Text: fmt.Sprintf("Team message from %s to lead.", member)})
 		}
 	case "team_mailbox":
 		payload, err = c.readTeamMailbox(member)

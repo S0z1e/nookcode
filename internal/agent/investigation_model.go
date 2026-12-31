@@ -21,6 +21,8 @@ import (
 
 const (
 	reasonModelUnavailable = "model_unavailable"
+	// inheritModel asks for the parent model explicitly.
+	inheritModel = "inherit"
 )
 
 // investigationChoice is the model selected for one investigation.
@@ -33,9 +35,22 @@ type investigationChoice struct {
 	provider, model, reason, detail string
 }
 
-func (c *Config) resolveInvestigation() (investigationChoice, error) {
+// resolveInvestigation picks the child model. requested is a model named by the
+// caller or agent definition; empty falls back to the provider's
+// investigationModel, and inheritModel keeps the parent model.
+func (c *Config) resolveInvestigation(requested string) (investigationChoice, error) {
 	inherit := investigationChoice{inherit: true}
+	requested = strings.TrimSpace(requested)
+	if requested == inheritModel {
+		return inherit, nil
+	}
 	if c == nil || c.Client == nil || c.Exec == nil || c.ProviderName == "" {
+		if requested != "" {
+			return investigationChoice{
+				model: requested, reason: reasonModelUnavailable,
+				detail: fmt.Sprintf("model %q cannot be selected without a configured provider", requested),
+			}, nil
+		}
 		return inherit, nil
 	}
 	var cfg *config.File
@@ -60,14 +75,17 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 			detail:   fmt.Sprintf("provider %q is not in the effective configuration", provName),
 		}, nil
 	}
-	if prov.InvestigationModel == "" {
+	id := requested
+	if id == "" {
+		id = prov.InvestigationModel
+	}
+	if id == "" {
 		return inherit, nil
 	}
-	id := prov.InvestigationModel
 	if !prov.ConfiguredModel(id) {
 		return investigationChoice{
 			provider: provName, model: id, reason: reasonModelUnavailable,
-			detail: fmt.Sprintf("model %q is not configured on provider %q", id, provName),
+			detail: fmt.Sprintf("model %q is not configured on provider %q; configured: %s", id, provName, strings.Join(configuredModels(prov), ", ")),
 		}, nil
 	}
 	mdl, found := prov.ResolveModel(id)
@@ -121,6 +139,20 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 		client: client, contextLimit: contextLimit,
 		imageInput: slices.Contains(mdl.Input, "image"), provider: provName, model: mdl.ID,
 	}, nil
+}
+
+// configuredModels lists the model IDs a child may use on this provider.
+func configuredModels(p config.Provider) []string {
+	var ids []string
+	if p.Model != "" {
+		ids = append(ids, p.Model)
+	}
+	for _, m := range p.Models {
+		if !slices.Contains(ids, m.ID) {
+			ids = append(ids, m.ID)
+		}
+	}
+	return ids
 }
 
 func outputLimit(mdl config.Model, cfg *config.File) int {

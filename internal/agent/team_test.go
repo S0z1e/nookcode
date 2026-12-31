@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"nook/internal/approvalmode"
@@ -397,7 +398,7 @@ func TestDelegateReplacingTaskWorktreeCleansPreviousWorktree(t *testing.T) {
 func TestWorkerPendingSteersBounded(t *testing.T) {
 	p := &investigationPeer{}
 	for i := range maxWorkerPendingSteers + 5 {
-		p.queueSteer("msg")
+		p.queueSteer(steerMessage{Text: "msg"})
 		_ = i
 	}
 	got := p.takeSteers()
@@ -406,7 +407,7 @@ func TestWorkerPendingSteersBounded(t *testing.T) {
 	}
 	// Byte cap rejects oversized payload without exceeding limit.
 	big := make([]byte, maxWorkerPendingSteerBytes+1)
-	p.queueSteer(string(big))
+	p.queueSteer(steerMessage{Text: string(big)})
 	if got := p.takeSteers(); len(got) != 0 {
 		t.Fatalf("expected oversized steer dropped, got %d", len(got))
 	}
@@ -661,23 +662,29 @@ func TestTeamMemberRepliesToLeadThroughSupervisor(t *testing.T) {
 		t.Fatal(err)
 	}
 	var childBody, mailboxBody string
-	srv, _ := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
-		switch i {
-		case 0:
-			return 200, toolCallSSE("del-1", tools.DelegateTool, `{"task":"check api","context":"","member":"backend"}`)
+	var mu sync.Mutex
+	childSteps, leadSteps, leadSaw := 0, 0, false
+	srv, _ := scriptedServer(t, func(_ int, req scriptedRequest) (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !strings.Contains(req.body, "You started fresh") {
+			leadSteps++
+			leadSaw = leadSaw || strings.Contains(req.body, leadMail)
+			if leadSteps == 1 {
+				return 200, toolCallSSE("del-1", tools.DelegateTool, `{"task":"check api","context":"","member":"backend"}`)
+			}
+			return 200, textSSE("Done.")
+		}
+		childSteps++
+		switch childSteps {
 		case 1:
 			childBody = req.body
 			return 200, toolCallSSE("mb-1", tools.TeamMailboxTool, `{}`)
 		case 2:
 			mailboxBody = req.body
 			return 200, toolCallSSE("send-1", tools.TeamSendTool, `{"to":"lead","body":"API returns 200"}`)
-		case 3:
-			return 200, textSSE("Reported to lead.")
-		case 4:
-			return 200, textSSE("Done.")
 		default:
-			t.Fatalf("unexpected request %d", i)
-			return 500, ""
+			return 200, textSSE("Reported to lead.")
 		}
 	})
 	defer srv.Close()
@@ -691,6 +698,9 @@ func TestTeamMemberRepliesToLeadThroughSupervisor(t *testing.T) {
 	}
 	if !strings.Contains(mailboxBody, "earlier note") {
 		t.Fatalf("member mailbox read should return its own messages, request: %s", mailboxBody)
+	}
+	if !leadSaw {
+		t.Fatal("the lead's model never saw the reply")
 	}
 	msgs, _, err := c.Session.ReadTeamMailboxTail("lead")
 	if err != nil || len(msgs) != 1 || msgs[0].From != "backend" || msgs[0].Body != "API returns 200" {

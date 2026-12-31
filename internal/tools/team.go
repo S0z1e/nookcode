@@ -49,7 +49,7 @@ func TeamMemberToolDefs() []llm.ToolDef {
 	return []llm.ToolDef{
 		llm.Tool(
 			TeamSendTool,
-			"Send a mailbox message from you to 'lead' or to another teammate by name. A running teammate receives it in its active loop; the lead reads it with team_mailbox.",
+			"Send a mailbox message from you to 'lead' or to another teammate by name. A running teammate receives it in its active loop; the lead receives it in its conversation.",
 			`{"type":"object","additionalProperties":false,"properties":{"to":{"type":"string","minLength":1,"maxLength":32},"body":{"type":"string","minLength":1,"maxLength":8192}},"required":["to","body"]}`,
 		),
 		llm.Tool(

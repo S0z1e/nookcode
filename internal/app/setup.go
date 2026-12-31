@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"nook/internal/agent"
+	"nook/internal/agentdef"
 	"nook/internal/approvalmode"
 	"nook/internal/config"
 	"nook/internal/guidance"
@@ -303,6 +304,8 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 
 	var (
 		skillList  []skills.Skill
+		agentDefs  []agentdef.Definition
+		agentErrs  []error
 		memStore   *memory.Store
 		memIdx     string
 		pluginReg  *plugins.Registry
@@ -316,6 +319,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	go func() {
 		defer wg.Done()
 		skillList = skills.DiscoverForTrust(absRoot, trusted)
+		agentDefs, agentErrs = agentdef.Discover(absRoot, trusted)
 	}()
 	go func() {
 		defer wg.Done()
@@ -374,6 +378,12 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	system := agent.SystemPrompt
 	if cfg.DisableSkillListing == nil || !*cfg.DisableSkillListing {
 		system += skills.Listing(skillList)
+	}
+	for _, aerr := range agentErrs {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", aerr)
+	}
+	if !agent.IsToolDisabled(tools.DelegateTool, cfg.DisabledTools) {
+		system += agentdef.Listing(agentDefs)
 	}
 	if memIdx != "" {
 		system += "\n\n" + memIdx
@@ -437,6 +447,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		ConfigPath:            p.ConfigPath,
 		Exec:                  executor,
 		Tools:                 a.allTools,
+		Agents:                agentDefs,
 		DeferredTools:         deferredTools,
 		ToolMode:              agent.ToolModeDefault,
 		System:                system,

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -216,37 +217,6 @@ func isWritableDelegateArgs(argsJSON string) bool {
 	return json.Unmarshal([]byte(argsJSON), &args) == nil && args.Writable
 }
 
-var foregroundSteerPoll = 250 * time.Millisecond
-
-func (c *Config) waitForeground(ctx context.Context, d *delegation) (subtaskCompletion, bool) {
-	doneCh := make(chan subtaskCompletion, 1)
-	go func() { doneCh <- d.run() }()
-	if c.HasPendingSteering == nil {
-		return <-doneCh, false
-	}
-	tick := time.NewTicker(foregroundSteerPoll)
-	defer tick.Stop()
-	for {
-		select {
-		case done := <-doneCh:
-			return done, false
-		case <-tick.C:
-			if ctx.Err() != nil || !c.HasPendingSteering() {
-				continue
-			}
-			// Prefer settling directly if the child already finished.
-			select {
-			case done := <-doneCh:
-				return done, false
-			default:
-			}
-			if c.promoteRunningSubtask(d, doneCh) {
-				return subtaskCompletion{}, true
-			}
-		}
-	}
-}
-
 func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON string, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, background *delegation, promoted bool, stopParent, toolErr error) {
 	if c.Session == nil || c.Exec == nil {
 		return res, nil, false, nil, errors.New("delegation requires a workspace and a parent session")
@@ -261,6 +231,8 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		Resume       string `json:"resume"`
 		TaskID       string `json:"task_id"`
 		Member       string `json:"member"`
+		Model        string `json:"model"`
+		Agent        string `json:"agent"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return res, nil, false, nil, err
@@ -268,8 +240,15 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if strings.TrimSpace(args.Task) == "" {
 		return res, nil, false, nil, errors.New("delegate requires a non-empty task")
 	}
-	profile, err := resolveDelegateProfile(args.Profile, args.Writable)
+	def, err := c.resolveAgent(args.Agent, args.Profile, args.Writable)
 	if err != nil {
+		return res, nil, false, nil, err
+	}
+	profile, err := resolveDelegateProfile(args.Profile, args.Writable)
+	if def != nil {
+		profile, args.Model = def.Name, cmp.Or(args.Model, def.Model)
+	}
+	if err != nil && def == nil {
 		return res, nil, false, nil, err
 	}
 	member := strings.TrimSpace(args.Member)
@@ -314,7 +293,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		}
 		history = append(history, prior...)
 	}
-	choice, resolveErr := c.resolveInvestigation()
+	choice, resolveErr := c.resolveInvestigation(args.Model)
 	unavailable := resolveErr != nil || choice.reason != ""
 	pluginHooks, hooksErr := c.investigationPluginHooks()
 	taskID := strings.TrimSpace(args.TaskID)
@@ -408,6 +387,9 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if spec != nil {
 		// Both require team mode, which was checked above.
 		spec.Member, spec.TaskID = member, taskID
+		if def != nil {
+			c.applyAgent(spec, def)
+		}
 	}
 	model := c
 	if spec != nil {
@@ -494,6 +476,7 @@ func (d *delegation) run() subtaskCompletion {
 	} else {
 		result = host.run(d.ctx, d.spec)
 	}
+	undelivered := d.parent.activeSubtasks.undelivered(inv.ID)
 	cancelErr := d.parent.activeSubtasks.finish(inv.ID)
 	report := result.Report
 	report.InvocationID, report.Transcript = inv.ID, d.store.Path
@@ -516,7 +499,7 @@ func (d *delegation) run() subtaskCompletion {
 	}
 	// A completed team task stores the summary that names the kept worktree.
 	taskDone := false
-	if d.taskID != "" && report.Status == "completed" && d.parent != nil && d.parent.Session != nil {
+	if d.taskID != "" && report.Status == "completed" && !result.Unfinished && !unfinishedReport(baseResult) && d.parent != nil && d.parent.Session != nil {
 		report.Result, report.Truncated = withWorktreeSummary()
 		owner := d.member
 		if owner == "" {
@@ -540,6 +523,9 @@ func (d *delegation) run() subtaskCompletion {
 			d.parent.keptWorktrees.register(d.wt)
 		}
 		report.Result, report.Truncated = withWorktreeSummary()
+	}
+	if note, cut := appendUndelivered(report.Result, undelivered); len(undelivered) > 0 {
+		report.Result, report.Truncated = note, report.Truncated || cut
 	}
 	var wtID string
 	if d.wt != nil && d.wt.keep {

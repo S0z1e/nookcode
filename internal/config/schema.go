@@ -114,9 +114,9 @@ type Provider struct {
 	BaseURL     string `json:"baseUrl"`
 	API         string `json:"api"`
 	Model       string `json:"model"`
-	// InvestigationModel is an optional model ID for a foreground read-only
-	// investigation. Empty inherits the active parent model. Background
-	// delegation keeps the parent model.
+	// InvestigationModel is the default model ID for delegated children.
+	// Empty inherits the active parent model. A delegate call or agent
+	// definition may name another configured model.
 	InvestigationModel string `json:"investigationModel,omitempty"`
 	// APIKey is a literal key or a "$NAME" / "${NAME}" environment reference.
 	// "!command" is not supported.
