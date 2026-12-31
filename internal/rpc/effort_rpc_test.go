@@ -179,3 +179,126 @@ func TestSetModelEffortFallback(t *testing.T) {
 	}
 	d.quit(t)
 }
+
+func TestSetEffortRPCSpecErrorMessages(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		usage := map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		_, _ = fmt.Fprint(w, sseChunk(map[string]any{"content": "ok"}, "", nil))
+		_, _ = fmt.Fprint(w, sseChunk(map[string]any{}, "stop", usage))
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	a, runner, _ := setupEffortRPCApp(t, handler)
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+
+	const wantRequires = `set_effort requires effort (low|medium|high, or "" for model default)`
+	for _, tc := range []struct {
+		id   string
+		body map[string]any
+		want string
+	}{
+		{"missing", map[string]any{"id": "missing", "type": "set_effort"}, wantRequires},
+		{"null", map[string]any{"id": "null", "type": "set_effort", "effort": nil}, wantRequires},
+		{"invalid", map[string]any{"id": "invalid", "type": "set_effort", "effort": "ultra"}, wantRequires},
+	} {
+		d.send(tc.body)
+		resp := waitEffortResponse(d, tc.id, 5*time.Second)
+		if resp["type"] != "error" || resp["error"] != tc.want {
+			t.Errorf("set_effort %s response = %v, want error %q", tc.id, resp, tc.want)
+		}
+	}
+
+	// set_model without effort (Effort == nil) keeps its own preserve/fallback semantics.
+	d.send(map[string]any{"id": "m1", "type": "set_model", "provider": "mock", "model": "restricted"})
+	if resp := waitEffortResponse(d, "m1", 5*time.Second); resp["type"] != "response" {
+		t.Fatalf("set_model without effort failed: %v", resp)
+	}
+	d.send(map[string]any{"id": "e4", "type": "set_effort", "effort": "high"})
+	if resp := waitEffortResponse(d, "e4", 5*time.Second); resp["type"] != "error" ||
+		resp["error"] != `model "restricted" does not support effort "high" (available: low)` {
+		t.Errorf("unsupported effort error = %v", resp)
+	}
+
+	d.send(map[string]any{"id": "m2", "type": "set_model", "provider": "mock", "model": "legacy"})
+	if resp := waitEffortResponse(d, "m2", 5*time.Second); resp["type"] != "response" {
+		t.Fatalf("set_model legacy failed: %v", resp)
+	}
+	d.send(map[string]any{"id": "e5", "type": "set_effort", "effort": "high"})
+	if resp := waitEffortResponse(d, "e5", 5*time.Second); resp["type"] != "error" ||
+		resp["error"] != `model "legacy" does not support effort "high" (available: none)` {
+		t.Errorf("non-reasoning effort error = %v", resp)
+	}
+
+	// Failed calls never leak session_effort into state.
+	state := d.query(t, "effort-spec-state", "get_state", nil)
+	if state["session_effort"] != "" {
+		t.Fatalf("session_effort after rejected set_effort = %v, want empty", state["session_effort"])
+	}
+	d.quit(t)
+}
+
+func TestSetEffortResetRestoresDefaultNextRequest(t *testing.T) {
+	efforts := make(chan any, 8)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		efforts <- body["reasoning_effort"]
+		w.Header().Set("Content-Type", "text/event-stream")
+		usage := map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+		_, _ = fmt.Fprint(w, sseChunk(map[string]any{"content": "ok"}, "", nil))
+		_, _ = fmt.Fprint(w, sseChunk(map[string]any{}, "stop", usage))
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	a, runner, _ := setupEffortRPCApp(t, handler)
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+
+	nextRequestEffort := func() string {
+		t.Helper()
+		select {
+		case v := <-efforts:
+			s, _ := v.(string)
+			return s
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for LLM request")
+			return ""
+		}
+	}
+	runTurn := func(id, msg string) string {
+		t.Helper()
+		d.send(map[string]any{"id": id, "type": "prompt", "message": msg})
+		resp := waitEffortResponse(d, id, 5*time.Second)
+		if resp["type"] != "response" {
+			t.Fatalf("prompt %s failed: %v", id, resp)
+		}
+		return nextRequestEffort()
+	}
+	setEffort := func(id string, effort string) map[string]any {
+		t.Helper()
+		d.send(map[string]any{"id": id, "type": "set_effort", "effort": effort})
+		resp := waitEffortResponse(d, id, 5*time.Second)
+		if resp["type"] != "response" {
+			t.Fatalf("set_effort %q failed: %v", effort, resp)
+		}
+		data, _ := resp["data"].(map[string]any)
+		return data
+	}
+
+	if got := runTurn("turn-1", "first"); got != "low" {
+		t.Fatalf("initial request effort = %q, want model default low", got)
+	}
+	if data := setEffort("set-high", "high"); data["effort"] != "high" || data["session_effort"] != "high" || data["model_default_effort"] != "low" {
+		t.Fatalf("set high response = %v", data)
+	}
+	if got := runTurn("turn-2", "second"); got != "high" {
+		t.Fatalf("request effort after high override = %q, want high", got)
+	}
+	if data := setEffort("set-empty", ""); data["effort"] != "low" || data["session_effort"] != "" || data["model_default_effort"] != "low" {
+		t.Fatalf("clear effort response = %v", data)
+	}
+	if got := runTurn("turn-3", "third"); got != "low" {
+		t.Fatalf("request effort after clearing override = %q, want model default low", got)
+	}
+	d.quit(t)
+}
