@@ -55,6 +55,10 @@ Also read the relevant doc when touching its area:
   and `graceCall`, keep project guidance append-only across turns, maintain
   deterministic ordering for memory index / MCP tools / custom servers, and
   isolate prompt cache state for approval review and subagents.
+- **Explicit errors & rate-limit resilience.** Do not swallow outbound HTTP or
+  update/check failures silently; log the underlying cause and surface
+  actionable status text. For unauthenticated GitHub release checks, fall back
+  to the web `/releases/latest` redirect on HTTP `403`/`429`.
 
 ## Feature checklist
 
