@@ -3,6 +3,7 @@ package llm
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -163,13 +165,24 @@ func (w *cappedDocumentWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// pdfExtractTimeout bounds external pdftotext execution; overridable in tests.
+var pdfExtractTimeout = 30 * time.Second
+
 func extractPDFText(data []byte) (string, bool, error) {
-	cmd := exec.Command("pdftotext", "-", "-")
+	ctx, cancel := context.WithTimeout(context.Background(), pdfExtractTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pdftotext", "-", "-")
+	preparePDFCommandCancellation(cmd)
+	// Bound post-kill pipe drain so orphaned pipe holders cannot stall Wait.
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = bytes.NewReader(data)
 	stdout := &cappedDocumentWriter{}
 	cmd.Stdout = stdout
 	cmd.Stderr = &bytes.Buffer{}
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", false, fmt.Errorf("pdftotext timed out after %s: %w", pdfExtractTimeout, err)
+		}
 		return "", false, err
 	}
 	return stdout.buf.String(), stdout.truncated, nil
