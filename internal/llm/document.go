@@ -6,13 +6,14 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"nook/internal/fileguard"
 )
 
 const (
@@ -77,7 +78,7 @@ func FitDocumentText(doc DocumentAttachment, remaining int) DocumentAttachment {
 }
 
 // LoadDocument validates and extracts a supported document. Extraction errors
-// degrade to binary; path, type, and size errors remain actionable errors.
+// degrade to binary; path, non-regular file, type, and size errors remain actionable.
 func LoadDocument(path string) (DocumentAttachment, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	mediaTypes := map[string]string{
@@ -93,18 +94,22 @@ func LoadDocument(path string) (DocumentAttachment, error) {
 	if !ok {
 		return DocumentAttachment{}, fmt.Errorf("attach_document does not support %s", ext)
 	}
-	info, err := os.Stat(path)
+	// Open once via fileguard (rejects non-regular files, non-blocking open) and read
+	// bounded bytes from that single descriptor for every format. PDF pdftotext and
+	// OOXML zip parsing both consume these bytes rather than re-opening by path.
+	f, err := fileguard.OpenRegular(path)
 	if err != nil {
 		return DocumentAttachment{}, err
 	}
-	if info.Size() > MaxDocumentBytes {
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxDocumentBytes+1))
+	if err != nil {
+		return DocumentAttachment{}, err
+	}
+	if int64(len(data)) > MaxDocumentBytes {
 		return DocumentAttachment{}, fmt.Errorf("document %s exceeds 24MiB", filepath.Base(path))
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return DocumentAttachment{}, err
-	}
-	doc := DocumentAttachment{Path: path, MediaType: mediaType, Size: info.Size(), Kind: "binary"}
+	doc := DocumentAttachment{Path: path, MediaType: mediaType, Size: int64(len(data)), Kind: "binary"}
 	var text string
 	switch ext {
 	case ".txt", ".md", ".csv":
