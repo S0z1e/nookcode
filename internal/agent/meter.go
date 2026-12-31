@@ -76,7 +76,10 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 			c.worker.call(investigationRequest{Kind: "undispatched", ID: id})
 		})
 	}
-	if effort := c.SessionEffort(); effort != "" {
+	// Compaction summaries force their own low effort via summaryCtx (including
+	// tag-validation retries, which also pass operation "Compaction"); a session
+	// effort override must not override their reasoning budget.
+	if effort := c.SessionEffort(); effort != "" && operation != "Compaction" {
 		ctx = llm.WithGenerationOverrides(ctx, 0, effort)
 	}
 	return llm.WithRequestObserver(ctx, func(tr llm.RequestTrace) {
