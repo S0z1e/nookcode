@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,25 +18,40 @@ type sessionEffortState struct {
 	value atomic.Pointer[string]
 }
 
-// SetSessionEffort changes the request-level effort override. The state is
-// shared with delegated configs, and is read again for every LLM request.
-func (c *Config) SetSessionEffort(effort string) {
+// sessionEffortInitMu serializes lazy allocation of Config.sessionEffort so
+// concurrent SetSessionEffort/SessionEffort calls cannot race on the pointer
+// field itself. Keeping the mutex at package scope avoids adding a noCopy lock
+// to Config (which would trip go vet copylocks).
+var sessionEffortInitMu sync.Mutex
+
+func (c *Config) getSessionEffortState() *sessionEffortState {
+	sessionEffortInitMu.Lock()
+	defer sessionEffortInitMu.Unlock()
 	if c.sessionEffort == nil {
 		c.sessionEffort = &sessionEffortState{}
 	}
+	return c.sessionEffort
+}
+
+// SetSessionEffort changes the request-level effort override on this Config
+// instance and is read again for every LLM request. The override belongs to the
+// running session on this Config; delegated subagent configs are built fresh and
+// do not inherit it.
+func (c *Config) SetSessionEffort(effort string) {
+	state := c.getSessionEffortState()
 	if effort == "" {
-		c.sessionEffort.value.Store(nil)
+		state.value.Store(nil)
 		return
 	}
-	c.sessionEffort.value.Store(&effort)
+	state.value.Store(&effort)
 }
 
 // SessionEffort returns the session override, or empty for the model default.
 func (c *Config) SessionEffort() string {
-	if c == nil || c.sessionEffort == nil {
+	if c == nil {
 		return ""
 	}
-	if effort := c.sessionEffort.value.Load(); effort != nil {
+	if effort := c.getSessionEffortState().value.Load(); effort != nil {
 		return *effort
 	}
 	return ""
