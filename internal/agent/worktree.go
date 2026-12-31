@@ -49,6 +49,7 @@ type worktreeHandle struct {
 	gitDir   string // administrative Git directory; empty means read worktreeGitDirFile
 	keep     bool
 	patch    string // summary line naming the saved full patch, if any
+	owner    string // subtask ID of the latest run that kept it; continue reuses it
 }
 
 type worktreeRegistry struct {
@@ -76,6 +77,22 @@ func (r *worktreeRegistry) take(id string) (*worktreeHandle, bool) {
 		delete(r.byID, id)
 	}
 	return wt, ok
+}
+
+// takeOwnedBy removes and returns the worktree kept by subtask owner.
+func (r *worktreeRegistry) takeOwnedBy(owner string) (*worktreeHandle, bool) {
+	if owner == "" {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, wt := range r.byID {
+		if wt.owner == owner {
+			delete(r.byID, id)
+			return wt, true
+		}
+	}
+	return nil, false
 }
 
 func (r *worktreeRegistry) list() []string {
@@ -455,6 +472,7 @@ func (w *worktreeHandle) savePatch(ctx context.Context, dir string) {
 	if w == nil || dir == "" {
 		return
 	}
+	w.patch = "" // a continued worktree must not report an earlier run's patch
 	if err := w.stageAll(ctx); err != nil {
 		w.patch = fmt.Sprintf("Full patch: not saved (%v)", err)
 		return

@@ -75,6 +75,8 @@ type SubtaskResult struct {
 	// TeamHint is set by the parent at delivery in team mode when the board
 	// needs the lead; it is not part of the child's finalized receipt.
 	TeamHint string `json:"team_hint,omitempty"`
+	// ReportFile holds the child's full answer when Result is truncated.
+	ReportFile string `json:"report_file,omitempty"`
 }
 
 // OpenSubtaskWriter attaches the worker to the existing transcript. The

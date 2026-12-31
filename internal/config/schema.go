@@ -114,9 +114,9 @@ type Provider struct {
 	BaseURL     string `json:"baseUrl"`
 	API         string `json:"api"`
 	Model       string `json:"model"`
-	// InvestigationModel is an optional model ID for a foreground read-only
-	// investigation. Empty inherits the active parent model. Background
-	// delegation keeps the parent model.
+	// InvestigationModel is the default model ID for delegated children.
+	// Empty inherits the active parent model. A delegate call or agent
+	// definition may name another configured model.
 	InvestigationModel string `json:"investigationModel,omitempty"`
 	// APIKey is a literal key or a "$NAME" / "${NAME}" environment reference.
 	// "!command" is not supported.
@@ -126,6 +126,18 @@ type Provider struct {
 	DisablePromptCache   *bool             `json:"disablePromptCache,omitempty"`
 	Models               []Model           `json:"models"`
 }
+
+// SubtaskMaxSteps overrides the per-profile step caps of delegated
+// subtasks. A nil field keeps that profile's default (explore 8,
+// reviewer 12, coder 20). The parent's own step cap still bounds them.
+type SubtaskMaxSteps struct {
+	Explore  *int `json:"explore,omitempty"`
+	Reviewer *int `json:"reviewer,omitempty"`
+	Coder    *int `json:"coder,omitempty"`
+}
+
+// MaxSubtaskSteps is the largest per-profile subtask step cap.
+const MaxSubtaskSteps = 500
 
 // File is the on-disk shape. Pointer fields distinguish "not set"
 // (inherit from the other file, the environment, or the default)
@@ -148,6 +160,8 @@ type File struct {
 	Mode                         string               `json:"mode"`
 	MaxSteps                     *int                 `json:"maxSteps"`
 	MaxBackgroundSubtasks        *int                 `json:"maxBackgroundSubtasks,omitempty"`
+	SubtaskMaxSteps              *SubtaskMaxSteps     `json:"subtaskMaxSteps,omitempty"`
+	SubtaskTimeoutSeconds        *int                 `json:"subtaskTimeoutSeconds,omitempty"`
 	MaxFailedFixAttempts         *int                 `json:"maxFailedFixAttempts"`
 	BashTimeoutSeconds           *int                 `json:"bashTimeoutSeconds"`
 	BashOutputInlineMaxBytes     *int                 `json:"bashOutputInlineMaxBytes,omitempty"`

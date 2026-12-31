@@ -33,12 +33,17 @@ type investigationHost struct {
 	expired       atomic.Bool
 	invID         string
 	member        string // team member name the child runs as, if any
-	steer         <-chan string
+	messages      int    // message_parent calls served for this run
+	steer         <-chan steerMessage
+	mcpAllowed    map[string]bool
 }
 
 func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) investigationResult {
 	if err := ctx.Err(); err != nil {
 		return failedInvestigation("abort", err)
+	}
+	if spec != nil {
+		h.mcpAllowed = toolNames(spec.MCPTools)
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -153,7 +158,7 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 	}()
 	dialogCtx, cancelDialog := context.WithCancel(ctx)
 	defer cancelDialog()
-	var dialog <-chan investigationReply
+	var dialog, relayed <-chan investigationReply
 	// A configured HTTP client stays in the supervisor. Its stream uses a
 	// separate reply channel so cancellation never waits on a transport call.
 	var frames <-chan *providerFrame
@@ -172,11 +177,16 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 			cancelled = nil
 			steer = nil
 			reply.Cancel = true
-		case text := <-steer:
-			reply.Steer = text
+		case msg := <-steer:
+			reply.Steer = &msg
 		case reply = <-dialog:
 			dialog = nil
 			h.timer.resume()
+		case reply = <-relayed:
+			relayed = nil
+			if h.parent != nil {
+				h.parent.activeSubtasks.touch(h.invID)
+			}
 		case frame := <-frames:
 			if h.parent != nil {
 				h.parent.activeSubtasks.touch(h.invID)
@@ -225,6 +235,12 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 					return failedInvestigation("child_exit", errors.New("incomplete investigation result"))
 				}
 				return *req.Result
+			case "mcp_call":
+				if relayed != nil {
+					return failedInvestigation("child_exit", errors.New("overlapping MCP calls"))
+				}
+				relayed = h.callMCP(dialogCtx, req.MCP)
+				continue
 			case "ask", "continue":
 				h.timer.pause()
 				dialog = h.dialog(dialogCtx, req)
@@ -315,7 +331,23 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 			h.pending = ""
 		}
 	case "team_send", "team_mailbox":
-		r.Text, err = h.parent.handleMemberTeam(h.member, req.Kind, req.Team)
+		r.Text, err = h.parent.handleMemberTeam(h.member, h.invID, req.Kind, req.Team)
+	case "parent_message":
+		switch {
+		case req.Team == nil:
+			err = errors.New("missing message")
+		case h.messages >= maxChildMessagesPerRun:
+			err = fmt.Errorf("message limit (%d) reached for this run; put the rest in your final answer", maxChildMessagesPerRun)
+		default:
+			if err = h.parent.queueChildMessage(h.invID, h.member, req.Team.Body); err == nil {
+				h.messages++
+				r.Text = `{"delivered":true}`
+			}
+		}
+	case "steer_ack":
+		h.parent.activeSubtasks.ackSteers(h.invID, int(req.Count))
+	case "steer_close":
+		r.Steers, _ = h.parent.activeSubtasks.closeSteers(h.invID)
 	case "usage":
 		if req.Trace == nil || h.pending == "" || req.Trace.ID != h.pending {
 			return r, errors.New("usage does not match investigation dispatch")

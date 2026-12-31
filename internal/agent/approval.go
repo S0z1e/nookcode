@@ -102,6 +102,10 @@ func (c *Config) ApprovalRequired(mode string, req ApprovalRequest) bool {
 	case tools.TeamSendTool, tools.TeamMailboxTool, tools.TeamStatusTool:
 		// Local session mailbox and status only; no workspace, network, or plugin effects.
 		return false
+	case tools.SubtaskTool, tools.MessageParentTool:
+		// Lists, messages or stops this session's own children, or messages
+		// the parent; no workspace, network or plugin effects.
+		return false
 	case tools.DelegateTool:
 		var args struct {
 			Writable bool `json:"writable"`

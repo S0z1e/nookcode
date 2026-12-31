@@ -11,6 +11,7 @@ import (
 
 	"nook/internal/llm"
 	"nook/internal/session"
+	"nook/internal/subagents"
 	"nook/internal/textutil"
 	"nook/internal/tools"
 	"nook/internal/verification"
@@ -66,7 +67,8 @@ type Config struct {
 	selectedModel  bool // this child applied investigationModel
 	activeSubtasks activeSubtasks
 	worktrees      worktreeRegistry
-	keptWorktrees  worktreeRegistry // keep_worktree without a team task; removed with the session
+	keptWorktrees  worktreeRegistry  // keep_worktree without a team task; removed with the session
+	childMsgs      childMessageQueue // messages from running children, drained at step boundaries
 	teamRuns       teamRuns
 	background     *backgroundSubtasks
 	providerRelays providerRelaySlots
@@ -96,9 +98,17 @@ type Config struct {
 	// MaxBackgroundSubtasks bounds concurrent background delegate slots.
 	// 0 or negative uses the default (maxBackgroundSubtasks = 2).
 	MaxBackgroundSubtasks int
-	Session               *session.Store
-	Verification          *verification.Policy
-	verifier              *verificationRun
+	// SubtaskMaxSteps overrides per-profile delegate step caps; a zero field
+	// keeps that profile's default. The parent's step cap still applies.
+	SubtaskMaxSteps SubtaskSteps
+	// SubtaskTimeout bounds each delegated child's active run time; zero or
+	// negative uses the default (5 minutes).
+	SubtaskTimeout time.Duration
+	// SubagentTypes are the named delegate agent types (delegate agent=<name>).
+	SubagentTypes []subagents.Type
+	Session       *session.Store
+	Verification  *verification.Policy
+	verifier      *verificationRun
 	// OnEvent receives every loop event; the caller renders them.
 	// (There is no OnText: streamed text arrives as TextDelta events.)
 	OnEvent func(Event)
@@ -108,6 +118,9 @@ type Config struct {
 	// HasPendingSteering reports whether a steering message is queued without
 	// consuming it, allowing foreground delegate calls to promote to background.
 	HasPendingSteering func() bool
+	// relayedSteer is set by a child worker while delivering a message another
+	// agent wrote, so it is not recorded as the user's intent.
+	relayedSteer bool
 	// TraceRequests emits content-free request diagnostics and audits each attempt.
 	TraceRequests bool
 	Ask           func(ApprovalRequest) (bool, error) // nil = use stdin prompt
@@ -289,6 +302,7 @@ func (c *Config) ClearWorktrees() {
 	}
 	c.worktrees.clear()
 	c.keptWorktrees.removeAll()
+	c.childMsgs.drain()
 }
 
 // ResetSessionState clears guards and token accounting owned by one session.
@@ -296,6 +310,7 @@ func (c *Config) ResetSessionState() {
 	c.doomLoop = nil
 	c.worktrees.clear()
 	c.keptWorktrees.removeAll()
+	c.childMsgs.drain()
 	c.ResetPromptTokenState()
 	c.LastTerminalReason = ""
 	c.LastTaskOutcome = ""

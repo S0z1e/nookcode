@@ -194,19 +194,22 @@ func assertReceiptSurvivesReopen(t *testing.T, c *Config, want session.SubtaskRe
 	}
 }
 
-func TestDelegateSchemaHasNoModelArgument(t *testing.T) {
+func TestDelegateSchemaModelArgument(t *testing.T) {
 	var schema string
 	for _, def := range ToolDefs() {
 		if def.Function.Name == tools.DelegateTool {
 			schema = string(def.Function.Parameters)
 		}
 	}
-	if schema == "" || strings.Contains(schema, `"model"`) || !strings.Contains(schema, `"additionalProperties":false`) {
+	if schema == "" || !strings.Contains(schema, `"model":{"type":"string","minLength":1,"maxLength":128}`) || !strings.Contains(schema, `"additionalProperties":false`) {
 		t.Fatalf("delegate schema = %s", schema)
 	}
 	c := &Config{Tools: ToolDefs()}
-	if err := c.validateArgs(tools.DelegateTool, `{"task":"trace","context":"","model":"reader-small"}`); err == nil {
-		t.Fatal("accepted a model argument")
+	if err := c.validateArgs(tools.DelegateTool, `{"task":"trace","context":"","model":"reader-small"}`); err != nil {
+		t.Fatalf("rejected a model argument: %v", err)
+	}
+	if err := c.validateArgs(tools.DelegateTool, `{"task":"trace","context":"","provider":"other"}`); err == nil {
+		t.Fatal("accepted an unknown argument")
 	}
 }
 

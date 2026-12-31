@@ -53,8 +53,8 @@ const (
 
 // builtinTools are the harness's own tool names: a plugin may not register one.
 var builtinTools = map[string]bool{
-	"delegate": true,
-	"read":     true, "write": true, "edit": true, "bash": true,
+	"delegate": true, "subtask": true, "message_parent": true,
+	"read": true, "write": true, "edit": true, "bash": true,
 	"grep": true, "glob": true, "load_skill": true, "webfetch": true, "read_guidance": true, "git_status": true,
 }
 

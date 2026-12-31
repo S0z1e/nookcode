@@ -298,10 +298,14 @@ func TestInvestigationPromptMatchesOfferedTools(t *testing.T) {
 			}
 			child := decodeSubtaskRequest(t, bodies[1])
 			prompt := child.Messages[0].Content
-			if len(child.Tools) != len(tc.want) {
-				t.Errorf("child offered %d tools, want %d", len(child.Tools), len(tc.want))
+			// Every child also gets message_parent, and the prompt names it.
+			if len(child.Tools) != len(tc.want)+1 {
+				t.Errorf("child offered %d tools, want %d", len(child.Tools), len(tc.want)+1)
 			}
 			instructions := words.FindAllString(prompt, -1)
+			if !toolOffered(child.Tools, tools.MessageParentTool) || !slices.Contains(instructions, tools.MessageParentTool) {
+				t.Errorf("message_parent offered=%t, child prompt=%q", toolOffered(child.Tools, tools.MessageParentTool), prompt)
+			}
 			for _, d := range ToolDefs() {
 				name := d.Function.Name
 				offered := toolOffered(child.Tools, name)

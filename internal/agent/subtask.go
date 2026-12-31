@@ -12,124 +12,9 @@ import (
 	"nook/internal/llm"
 	"nook/internal/plugins"
 	"nook/internal/session"
+	"nook/internal/subagents"
 	"nook/internal/tools"
 )
-
-var (
-	maxSubtaskSteps         = 8
-	maxReviewerSubtaskSteps = 12
-	maxWritableSubtaskSteps = 20
-	subtaskTimeout          = 5 * time.Minute
-)
-
-const (
-	delegateProfileExplore  = "explore"
-	delegateProfileReviewer = "reviewer"
-	delegateProfileCoder    = "coder"
-)
-
-func resolveDelegateProfile(profile string, writable bool) (string, error) {
-	profile = strings.TrimSpace(profile)
-	if profile == "" {
-		if writable {
-			return delegateProfileCoder, nil
-		}
-		return delegateProfileExplore, nil
-	}
-	switch profile {
-	case delegateProfileExplore, delegateProfileReviewer:
-		if writable {
-			return "", fmt.Errorf("profile %q is read-only and cannot be used with writable=true", profile)
-		}
-		return profile, nil
-	case delegateProfileCoder:
-		if !writable {
-			return "", fmt.Errorf("profile %q requires writable=true", profile)
-		}
-		return profile, nil
-	default:
-		return "", fmt.Errorf("unknown delegate profile %q", profile)
-	}
-}
-
-var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
-
-// subtaskBasePrompt is shared by every delegate profile. It must not name a
-// tool, because each profile offers a different set.
-const subtaskBasePrompt = "\nYou started fresh: you have not seen the parent's conversation, and the task and context are everything you get. Do only that task." +
-	"\nOnly your final answer reaches the parent. Keep interim text short and put everything the parent needs in the final answer; cite file paths and symbols instead of pasting long code." +
-	"\nStart your final answer with one status line: \"[done]\" when the task is finished and verified, \"[partial]\" when only part of it is, or \"[blocked] <reason>\" when you could not proceed."
-
-func formatSubtaskPrompt(scope string, defs []llm.ToolDef) string {
-	scope += subtaskBasePrompt
-	if len(defs) == 0 {
-		return scope + "\nNo tools are available. Answer from the supplied context."
-	}
-	names := make([]string, len(defs))
-	for i, def := range defs {
-		names[i] = def.Function.Name
-	}
-	return scope + "\nSteps are limited: issue independent tool calls together in one turn." +
-		"\nThe available tools are " + strings.Join(names, ", ") + "."
-}
-
-func investigationPrompt(defs []llm.ToolDef) string {
-	return formatSubtaskPrompt("Conduct a read-only investigation within the parent's workspace. Follow applicable project guidance and approval requirements. Return concise findings to the parent, separating confirmed facts (with file paths and symbols), unconfirmed items, and any suggested edits (do not modify files).", defs)
-}
-
-func investigationTools(offered []llm.ToolDef) []llm.ToolDef {
-	var defs []llm.ToolDef
-	for _, def := range offered {
-		switch def.Function.Name {
-		case "read", "grep", "glob", tools.GuidanceTool, tools.GitStatusTool:
-			defs = append(defs, def)
-		}
-	}
-	return defs
-}
-
-func writableSubtaskPrompt(defs []llm.ToolDef) string {
-	return formatSubtaskPrompt("Complete the delegated coding task inside an isolated temporary git worktree. You may read, write, edit files, and run shell commands to verify your changes. The parent working tree is untouched; changed files and diff are summarized back to the parent automatically. End with a concise report covering: (1) changes made (files and behavior), (2) verification run (exact commands and results), (3) what was not verified and why, and (4) remaining risks or open items.", defs)
-}
-
-func writableSubtaskTools(offered []llm.ToolDef) []llm.ToolDef {
-	var defs []llm.ToolDef
-	for _, def := range offered {
-		switch def.Function.Name {
-		case "read", "write", "edit", "apply_patch", "bash", "grep", "glob", "lsp", "memory", tools.GuidanceTool, tools.GitStatusTool:
-			defs = append(defs, def)
-		}
-	}
-	return defs
-}
-
-func reviewerPrompt(defs []llm.ToolDef) string {
-	return formatSubtaskPrompt("Conduct a read-only code review within the parent's workspace. Follow applicable project guidance and approval requirements. Focus on concrete bugs, regressions, edge cases, and missing tests. Cite exact file paths, line numbers, and symbols. Do not modify files; separate confirmed issues from open questions.", defs)
-}
-
-func reviewerTools(offered []llm.ToolDef) []llm.ToolDef {
-	var defs []llm.ToolDef
-	for _, def := range offered {
-		switch def.Function.Name {
-		case "read", "grep", "glob", "lsp", tools.GuidanceTool, tools.GitStatusTool:
-			defs = append(defs, def)
-		}
-	}
-	return defs
-}
-
-func subtaskToolsAndPrompt(profile string, writable bool, offered []llm.ToolDef) ([]llm.ToolDef, string, int) {
-	if writable || profile == delegateProfileCoder {
-		defs := writableSubtaskTools(offered)
-		return defs, writableSubtaskPrompt(defs), maxWritableSubtaskSteps
-	}
-	if profile == delegateProfileReviewer {
-		defs := reviewerTools(offered)
-		return defs, reviewerPrompt(defs), maxReviewerSubtaskSteps
-	}
-	defs := investigationTools(offered)
-	return defs, investigationPrompt(defs), maxSubtaskSteps
-}
 
 func subtaskCacheKey(parentKey, childID string) string {
 	parentKey = strings.TrimSpace(parentKey)
@@ -143,7 +28,7 @@ func subtaskCacheKey(parentKey, childID string) string {
 	return parentKey + ":" + childID
 }
 
-func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation, history []llm.Message, intent approvalIntent, wt *worktreeHandle, profile string, pluginHooks plugins.InvestigationHooks, hooksErr error) (*investigationSpec, error) {
+func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation, history []llm.Message, intent approvalIntent, wt *worktreeHandle, profile string, agentType *subagents.Type, pluginHooks plugins.InvestigationHooks, hooksErr error) (*investigationSpec, error) {
 	if c.Session == nil {
 		return nil, errors.New("investigation requires a parent session")
 	}
@@ -152,6 +37,18 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 	}
 	writable := wt != nil
 	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.Tools)
+	steps = c.SubtaskMaxSteps.stepsFor(profile, writable, steps)
+	var agentName, agentPrompt string
+	if agentType != nil {
+		var err error
+		if offeredTools, err = narrowAgentTools(offeredTools, profile, writable, agentType.Tools); err != nil {
+			return nil, err
+		}
+		if agentType.MaxSteps > 0 {
+			steps = agentType.MaxSteps
+		}
+		agentName, agentPrompt = agentType.Name, agentType.Prompt
+	}
 	if limit, limited := c.EffectiveMaxSteps(); limited {
 		steps = min(steps, limit)
 	}
@@ -163,6 +60,7 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		Sandbox: c.Exec.Sandbox, Untrusted: c.Exec.UntrustedWorkspace, ImageInput: c.Exec.ImageInput,
 		Client: childClient, Reviewer: reviewerClient, Tools: offeredTools, History: history, Invocation: inv, Intent: intent,
 		MaxSteps: steps, ContextLimit: c.ContextLimit, Attempts: c.MaxLLMAttempts,
+		AgentType: agentName, AgentPrompt: agentPrompt,
 		Trace:    c.TraceRequests,
 		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
 		HasContinuation: c.ConfirmContinuation != nil,
@@ -202,6 +100,7 @@ type delegation struct {
 	inv          llm.ToolInvocation
 	ctx          context.Context
 	wt           *worktreeHandle
+	reusedWT     bool // wt was kept by the child this run continues
 	keepWorktree bool
 	taskID       string
 	taskPrev     *session.TeamTask // task before StartTeamTask; restored if the run does not complete it
@@ -216,37 +115,6 @@ func isWritableDelegateArgs(argsJSON string) bool {
 	return json.Unmarshal([]byte(argsJSON), &args) == nil && args.Writable
 }
 
-var foregroundSteerPoll = 250 * time.Millisecond
-
-func (c *Config) waitForeground(ctx context.Context, d *delegation) (subtaskCompletion, bool) {
-	doneCh := make(chan subtaskCompletion, 1)
-	go func() { doneCh <- d.run() }()
-	if c.HasPendingSteering == nil {
-		return <-doneCh, false
-	}
-	tick := time.NewTicker(foregroundSteerPoll)
-	defer tick.Stop()
-	for {
-		select {
-		case done := <-doneCh:
-			return done, false
-		case <-tick.C:
-			if ctx.Err() != nil || !c.HasPendingSteering() {
-				continue
-			}
-			// Prefer settling directly if the child already finished.
-			select {
-			case done := <-doneCh:
-				return done, false
-			default:
-			}
-			if c.promoteRunningSubtask(d, doneCh) {
-				return subtaskCompletion{}, true
-			}
-		}
-	}
-}
-
 func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON string, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, background *delegation, promoted bool, stopParent, toolErr error) {
 	if c.Session == nil || c.Exec == nil {
 		return res, nil, false, nil, errors.New("delegation requires a workspace and a parent session")
@@ -259,8 +127,11 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		Writable     bool   `json:"writable"`
 		KeepWorktree bool   `json:"keep_worktree"`
 		Resume       string `json:"resume"`
+		Continue     string `json:"continue"`
 		TaskID       string `json:"task_id"`
 		Member       string `json:"member"`
+		Agent        string `json:"agent"`
+		Model        string `json:"model"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return res, nil, false, nil, err
@@ -268,9 +139,17 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	if strings.TrimSpace(args.Task) == "" {
 		return res, nil, false, nil, errors.New("delegate requires a non-empty task")
 	}
-	profile, err := resolveDelegateProfile(args.Profile, args.Writable)
+	agentType, profileArg, err := c.delegateAgentType(args.Agent, args.Profile, args.Writable)
 	if err != nil {
 		return res, nil, false, nil, err
+	}
+	profile, err := resolveDelegateProfile(profileArg, args.Writable)
+	if err != nil {
+		return res, nil, false, nil, err
+	}
+	requestedModel := strings.TrimSpace(args.Model)
+	if requestedModel == "" && agentType != nil {
+		requestedModel = agentType.Model
 	}
 	member := strings.TrimSpace(args.Member)
 	if member != "" {
@@ -303,18 +182,30 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	}
 	// Validate everything that does not hold a reservation before claiming a
 	// team task or creating a worktree.
+	resumeRef, continueRef := strings.TrimSpace(args.Resume), strings.TrimSpace(args.Continue)
+	if resumeRef != "" && continueRef != "" {
+		return res, nil, false, nil, errors.New("pass either resume or continue, not both")
+	}
+	if continueRef != "" && strings.TrimSpace(args.TaskID) != "" {
+		return res, nil, false, nil, errors.New("continue cannot be combined with task_id; re-delegate the team task instead")
+	}
 	var history []llm.Message
-	if ref := strings.TrimSpace(args.Resume); ref != "" {
-		prior, err := c.Session.LoadSubtaskHistory(ref)
+	priorRef, verb := resumeRef, "resume"
+	if continueRef != "" {
+		priorRef, verb = continueRef, "continue"
+	}
+	if priorRef != "" {
+		prior, err := c.Session.LoadSubtaskHistory(priorRef)
 		if err != nil {
-			return res, nil, false, nil, fmt.Errorf("resume subtask: %w", err)
+			return res, nil, false, nil, fmt.Errorf("%s subtask: %w", verb, err)
 		}
-		if c.activeSubtasks.runningTranscript(ref) {
-			return res, nil, false, nil, fmt.Errorf("resume subtask: %s is still running; wait for its result first", ref)
+		if c.activeSubtasks.runningTranscript(priorRef) {
+			return res, nil, false, nil, fmt.Errorf("%s subtask: %s is still running; wait for its result first", verb, priorRef)
 		}
 		history = append(history, prior...)
 	}
-	choice, resolveErr := c.resolveInvestigation()
+	continueID := subtaskRefID(continueRef)
+	choice, resolveErr := c.resolveInvestigationModel(requestedModel)
 	unavailable := resolveErr != nil || choice.reason != ""
 	pluginHooks, hooksErr := c.investigationPluginHooks()
 	taskID := strings.TrimSpace(args.TaskID)
@@ -344,13 +235,17 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		}
 	}
 	var wt *worktreeHandle
+	reusedWT := false
 	var claimedPrev *session.TeamTask
 	cleanupOnEarlyExit := true
 	defer func() {
 		if !cleanupOnEarlyExit {
 			return
 		}
-		if wt != nil {
+		if wt != nil && reusedWT {
+			wt.keep = true // a continued child's kept work survives a failed launch
+			c.keptWorktrees.register(wt)
+		} else if wt != nil {
 			wt.keep = false
 			wt.cleanup()
 		}
@@ -377,10 +272,17 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 	}
 	// Create the worktree only once the investigation can actually run.
 	if args.Writable && !unavailable && hooksErr == nil {
-		var err error
-		wt, err = createWorktree(ctx, c.Exec.Root, args.KeepWorktree || taskID != "")
-		if err != nil {
-			return res, nil, false, nil, err
+		if continueID != "" {
+			if wt, reusedWT = c.keptWorktrees.takeOwnedBy(continueID); reusedWT {
+				wt.keep = args.KeepWorktree
+			}
+		}
+		if wt == nil {
+			var err error
+			wt, err = createWorktree(ctx, c.Exec.Root, args.KeepWorktree || taskID != "")
+			if err != nil {
+				return res, nil, false, nil, err
+			}
 		}
 	}
 	store, err := c.Session.NewSubtask()
@@ -389,8 +291,11 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		return res, nil, false, err, err
 	}
 	history = append(history, llm.Message{Role: "user", Kind: "task", Content: args.Task})
-	if ref := strings.TrimSpace(args.Resume); ref != "" {
-		history = append(history, resumeNotice(ref))
+	switch {
+	case resumeRef != "":
+		history = append(history, resumeNotice(resumeRef))
+	case continueRef != "":
+		history = append(history, continueNotice(args.Writable, reusedWT))
 	}
 	if args.Context != "" {
 		history = append(history, llm.Message{Role: "user", Kind: "subtask_context", Content: args.Context})
@@ -404,16 +309,24 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		res, stop, toolErr := c.finishUnavailable(ctx, store, inv, argsJSON, choice, resolveErr)
 		return res, nil, false, stop, toolErr
 	}
-	spec, specErr := c.investigationSpec(store, inv, history, intent, wt, profile, pluginHooks, hooksErr)
+	spec, specErr := c.investigationSpec(store, inv, history, intent, wt, profile, agentType, pluginHooks, hooksErr)
 	if spec != nil {
 		// Both require team mode, which was checked above.
 		spec.Member, spec.TaskID = member, taskID
+		if agentType != nil {
+			c.grantAgentMCP(spec, agentType)
+		}
+	}
+	if spec != nil && continueID != "" {
+		// A follow-up keeps the earlier child's prompt cache lineage.
+		spec.CacheID = continueID
+		spec.Client = c.Client.CloneWithCacheKey(subtaskCacheKey(c.Client.PromptCacheKey, continueID))
 	}
 	model := c
 	if spec != nil {
 		model = applyInvestigation(spec, c, choice)
 	}
-	d := &delegation{parent: c, store: store, ctx: ctx, inv: inv, spec: spec, specErr: specErr, model: model, wt: wt, keepWorktree: args.KeepWorktree, taskID: taskID, taskPrev: claimedPrev, member: member, profile: profile}
+	d := &delegation{parent: c, store: store, ctx: ctx, inv: inv, spec: spec, specErr: specErr, model: model, wt: wt, reusedWT: reusedWT, keepWorktree: args.KeepWorktree, taskID: taskID, taskPrev: claimedPrev, member: member, profile: profile}
 	if args.Background {
 		cleanupOnEarlyExit = false
 		report := session.SubtaskResult{Status: "running", InvocationID: inv.ID, Transcript: store.Path}
@@ -481,7 +394,7 @@ func (d *delegation) run() subtaskCompletion {
 		model:     model,
 		posts:     d.posts,
 		nextPosts: &d.nextPosts,
-		timeout:   subtaskTimeout,
+		timeout:   d.parent.subtaskTimeout(),
 		invID:     inv.ID,
 		steer:     d.parent.activeSubtasks.steerChannel(inv.ID),
 	}
@@ -494,9 +407,13 @@ func (d *delegation) run() subtaskCompletion {
 	} else {
 		result = host.run(d.ctx, d.spec)
 	}
+	undelivered := d.parent.activeSubtasks.undelivered(inv.ID)
 	cancelErr := d.parent.activeSubtasks.finish(inv.ID)
 	report := result.Report
 	report.InvocationID, report.Transcript = inv.ID, d.store.Path
+	if result.FullAnswer != "" && d.parent.Exec != nil {
+		report.ReportFile = saveSubtaskReport(d.parent.Exec.OutputDir, d.store.ID, result.FullAnswer)
+	}
 	switch {
 	case report.Reason == "forced_stop", report.Reason == "approval_detached":
 	case host.expired.Load():
@@ -516,7 +433,7 @@ func (d *delegation) run() subtaskCompletion {
 	}
 	// A completed team task stores the summary that names the kept worktree.
 	taskDone := false
-	if d.taskID != "" && report.Status == "completed" && d.parent != nil && d.parent.Session != nil {
+	if d.taskID != "" && report.Status == "completed" && !result.Unfinished && !unfinishedReport(baseResult) && d.parent != nil && d.parent.Session != nil {
 		report.Result, report.Truncated = withWorktreeSummary()
 		owner := d.member
 		if owner == "" {
@@ -537,9 +454,13 @@ func (d *delegation) run() subtaskCompletion {
 			d.wt.savePatch(context.Background(), d.parent.Exec.OutputDir)
 		}
 		if d.wt.keep && d.parent != nil {
+			d.wt.owner = d.store.ID
 			d.parent.keptWorktrees.register(d.wt)
 		}
 		report.Result, report.Truncated = withWorktreeSummary()
+	}
+	if note, cut := appendUndelivered(report.Result, undelivered); len(undelivered) > 0 {
+		report.Result, report.Truncated = note, report.Truncated || cut
 	}
 	var wtID string
 	if d.wt != nil && d.wt.keep {
@@ -590,7 +511,10 @@ func (d *delegation) releaseTeamTask(completed bool) {
 // abandon releases everything a prepared background delegation holds when the
 // parent cannot commit its launch acknowledgement.
 func (d *delegation) abandon() {
-	if d.wt != nil {
+	if d.wt != nil && d.reusedWT && d.parent != nil {
+		d.wt.keep = true
+		d.parent.keptWorktrees.register(d.wt)
+	} else if d.wt != nil {
 		d.wt.keep = false
 		d.wt.cleanup()
 	}

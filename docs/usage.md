@@ -39,140 +39,6 @@
   is complete. A stop hook that keeps vetoing after three feedback rounds stops
   with an explicit incomplete error, preserved for resume. `-p` returns a
   nonzero exit status when the turn fails, including a cap or blocked task.
-- Each agent turn defaults to a 1-hour wall deadline, 1,000 requested tool calls,
-  2,000,000 tokens, and 8 concurrent background-capable Bash executions across
-  current and retained sessions on the executor. Sessions default to 10,000,000
-  tokens across all turns. Required foreground verification checks do not consume
-  a background-job slot. Configure global, explicit or trusted project settings:
-
-  ```json
-  {"turnBudget":{"maxDurationSeconds":3600,"maxToolCalls":1000,"maxConcurrentJobs":8,"maxTokens":2000000,"maxSessionTokens":10000000,"maxCostUSD":0,"strictMetering":false}}
-  ```
-
-  Omitted fields use these defaults; an explicit zero disables that cap. An omitted
-  policy inherits the global policy; a supplied policy replaces it as a whole.
-  Untrusted projects cannot override global budgets. Requested calls count even
-  when invalid or refused. A batch that exceeds the remaining tool allowance is
-  rejected in full, with durable unexecuted results. A fresh turn gets fresh counters.
-  The deadline includes provider requests, tools, retries, background-result waits
-  and approval, continuation, and question waits. Setting
-  `approvalTimeoutSeconds: 0` (or `NOOK_APPROVAL_TIMEOUT_SECONDS=0`)
-  disables only the RPC dialog timeout; the wait is still bounded by
-  `maxDurationSeconds` and is unbounded only when `maxDurationSeconds` is also
-  `0`. Custom prompt callbacks must observe the request's `Context`. Detached
-  background jobs retain their existing lifecycle after a stop.
-- Default token caps apply: 2,000,000 reported tokens per turn and 10,000,000
-  per session, including cached prompt tokens. `config.DefaultMaxTokens`
-  (16384) is a different setting, the per-request output limit.
-  `maxSessionTokens` and `maxSessionCostUSD` limit cumulative usage across turns,
-  manual compaction and `--resume`.
-  Caps use reported usage from provider attempts, including failed retries,
-  automatic compaction and grace calls. Requests rejected before inference
-  can be retried without a usage report. A final response can use the exact
-  allowance, after which another provider attempt is blocked. Usage arrives
-  after execution, so an in-flight request can overshoot. Its reported usage
-  is retained. Dollar caps use configured rate estimates and require cache
-  usage when input and cache-read rates differ. Environment pricing requires
-  all three base `OPENAI_PRICE_*_PER_MTOK` rates, including explicit zeros,
-  when the model has no configured `cost` schedule. Environment rates override
-  the corresponding model rates. Anthropic also requires a cache-write rate.
-  By default, missing usage leaves a metering gap. Token and dollar caps still
-  stop at the recorded subtotal and label it a lower bound; they do not treat
-  that partial sum as a complete bill. A provider that never reports usage is
-  not unbounded. Non-strict mode allows 2 completed provider attempts in a
-  row (`turnbudget.MaxConsecutiveUnmetered`) whose usage is missing or
-  malformed, then stops with `budget_unavailable`. A failed attempt that is
-  retried (a cut-off stream, a stall, a gateway error, a 429 or a 403) stays on the ledger as
-  unknown usage but does not count toward that bound, so an outage keeps the
-  normal retry budget. The bound counts attempts, not turns,
-  so it holds for a whole session, and a later complete report resets it.
-  Missing and malformed usage follow that same rule in both modes, with the
-  default caps and with every cap set to 0. Strict mode stops on the first
-  incomplete attempt, including when the matching cap is 0. With no dollar
-  cap, a missing price is not itself a gap. An active dollar cap with no price
-  schedule at all is not enforced: status, `/usage`, and the turn outcome say
-  the cap is not enforced and must not present a zero subtotal as a met cap. A damaged usage journal, torn-tail backup, or unmatched
-  pending marker keeps that gap until it is quarantined:
-  `harness usage-repair --root <project> --session <id> --list` (or `harness usage-status --root <project> --session <id>`)
-  prints the reconciliation report and blocking artifacts without changing
-  anything, including on damaged journals; `--reconcile` clears committed and
-  not-dispatched markers and writes the reconciliation audit entry. `harness
-  usage-repair --root <project> --session <id> --quarantine <artifact>` moves
-  the named artifact aside (`quarantined <artifact>` when moved, `already absent:
-  <artifact>` on an idempotent rerun, or nonzero for a path that never
-  existed).
-  The strict error names the artifact. Quarantine moves the artifact aside into
-  `usage-quarantine/` and keeps the bytes; it does not delete evidence. When
-  quarantining a damaged `usage.jsonl`, the verified valid prefix (tokens,
-  attempt counts, and exact cost) is carried forward into the replacement
-  journal's header (`carry_forward`, pointing at `quarantined_file`) instead of
-  resetting session totals to zero, and everything past that prefix is marked as
-  a lower bound (`lower_bound: true`). Quarantining a `usage.jsonl` that loads
-  cleanly is refused unless `--allow-healthy` is passed (which is audited in the
-  session audit sidecar and still carries forward all totals so session caps
-  cannot be reset). In non-strict mode, session token and cost caps continue
-  enforcing against the carried-forward lower-bound totals plus later turns.
-  If you relied on an existing cap stopping whenever usage
-  or pricing was incomplete, set `strictMetering: true` in `turnBudget` when
-  upgrading. Strict mode stops with `budget_unavailable` when metering required
-  by an active cap is incomplete, naming any blocking artifact, any quarantined
-  lower-bound file, and the documented way out: either run
-  `harness usage-repair --root <project> --session <id> --accept-lower-bound`
-  (audited, so strict mode enforces caps against the carried-forward lower-bound
-  baseline while still failing closed on any new gap), set
-  `strictMetering: false` / disable the session cap, or start a new session.
-  `harness usage-repair` prints the real state and never prints
-  `recovery gap cleared` while strict metering remains blocked. `--accept-lower-bound`
-  is the audited way to continue a strict session that has legacy history or a
-  past gap: it records the current lower bound as the baseline, and strict mode
-  then enforces caps against that baseline. It does not require `maxSessionTokens: 0`.
-  A new incomplete attempt after acceptance blocks strict mode again. Exhaustion stops
-  with `budget_exceeded`. Both save an `incomplete` task outcome with the budget
-  snapshot and send no extra grace call.
-  Manual `/compact` uses default caps of 2,000,000 turn tokens and 10,000,000
-  session tokens when `turnBudget` configures no usage fields. When it configures
-  any of `maxTokens`, `maxSessionTokens`, `maxCostUSD`, `maxSessionCostUSD`, or
-  `strictMetering`, omitted caps are normally disabled. In non-strict mode,
-  if a positive dollar cap lacks usable pricing and its token cap was omitted,
-  `/compact` applies the default token limit for that scope. For example, an
-  unpriced `maxSessionCostUSD` alone activates the 10,000,000 session token cap.
-  Explicit token limits are used as configured, with zero disabling that cap.
-  If a dollar cap is unpriced and neither a turn token cap nor a session token
-  cap backed by a usage journal can be enforced, `/compact` fails before sending
-  a request. Strict metering returns `budget_unavailable` before dispatch for
-  any unpriced positive dollar cap. Budget output shows the effective token
-  limits and labels unpriced dollar caps `unenforced`. When compaction relies
-  on a token cap because pricing is unavailable, the consecutive-attempt bound
-  counts missing or malformed token reports.
-  It does not apply the turn's wall-clock deadline, tool-call cap, or
-  concurrent-job cap. Negative, malformed, or overflowing provider usage is
-  the same kind of gap as usage that was never reported. Non-strict mode counts
-  it toward the 2-attempt bound; strict mode stops with `budget_unavailable`
-  before another provider attempt. A damaged journal is a different failure and still
-  blocks accounting until it is quarantined. Unreported usage is recorded as
-  unknown rather than zero. Ordinary UI usage totals remain separate from this
-  per-attempt budget evidence.
-  Each sealed entry in `usage.jsonl` carries a `chain` envelope (`sequence`,
-  `previous` sealed-line SHA-256, and `record` payload SHA-256). Appending to an
-  older unchained journal starts a chain at `sequence: 1` for new records while
-  keeping the historical unchained prefix intact. Line 0 (the journal header,
-  including `legacy_history` and `carry_forward`) is written unsealed without a
-  `chain` wrapper so headers and unchained prefixes can precede `sequence: 1`.
-  A companion `usage-chain.json` sidecar in the session's output directory
-  stores the latest sealed `sequence`, `digest`, and `header_digest` on each
-  append and quarantine replacement. Together they detect record corruption,
-  deleted/reordered/inserted middle chained records, unchained records appended
-  after a chain started, tail truncation or shorter chain replacement, header
-  modification, and external deletion of `usage.jsonl` (quarantining
-  `usage-chain.json` when `usage.jsonl` is missing installs a fresh
-  lower-bound replacement header). What they do NOT
-  protect: both files use unkeyed local SHA-256 hashes in the same directory,
-  so an adversary with write access to the session directory can rewrite or
-  delete `usage-chain.json` alongside `usage.jsonl` (missing `usage-chain.json`
-  is accepted for journals created before the sidecar existed), and older
-  unchained prefixes are not retroactively hashed. While a writer is open, live
-  inode/size/mtime checks separately persist a pending discontinuity marker if
-  `usage.jsonl` is replaced, truncated, or deleted externally.
 - Required verification is opt-in in global, explicit or trusted project config:
 
   ```json
@@ -210,56 +76,104 @@
   - `approve-for-me` reviews each gated call using the active model in a
     separate request without tools. The request includes the original task,
     the user's answers in the current turn, and the complete effective
-    invocation, including Bash's resolved working directory. Reviewer usage counts
-    toward turn budgets. This mode also works in `-p` print mode.
+    invocation, including Bash's resolved working directory. Reviewer tokens count
+    toward usage. This mode also works in `-p` print mode.
   - `full-access` skips approval for all tool calls. Tool-level restrictions
     and any configured Bash sandbox still apply.
   - Existing `suggest` and `auto` settings are accepted. `suggest` has
     the same policy as `ask-for-approval`. `auto` skips routine prompts and
     still asks for protected writes and host Git status under `--sandbox`.
-- Ask the agent to delegate a focused subtask, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes `task` and `context` strings (which may be empty), plus optional `profile` (`explore`, `reviewer`, or `coder`), `writable`, `keep_worktree`, `background`, `resume` (a prior subtask transcript path or ID to continue from; a subtask that is still running cannot be resumed; the new task is followed by a note that the earlier run has ended, that its plans are not the new assignment, and that files may have changed since), `task_id` (team mode only; claims a shared team task: a pending task must have its dependencies completed or accepted, one task runs in at most one delegation at a time, the task stays `in_progress` while the child runs and returns to its previous status if the child does not complete; a writable worktree is kept until `team_task` `accept`/`discard`; `accept` applies the worktree's changes to the workspace with `git apply`, all or nothing, and refuses in plan mode, on conflicts, and for files outside the workspace, protected paths such as `.nook.json` and `.git`, and symlinks that point outside the workspace; if the accept cannot be recorded after the changes were applied, they are reverted; `discard` removes the worktree without applying it), and `member` (team mode only; registers a named teammate for `team_send`; a name that is still running in another delegation is rejected, and `lead` is reserved). In team mode a named member also gets its own `team_send` (to `lead` or another teammate) and `team_mailbox` (its own messages); the supervisor sets the sender, so a member cannot send as someone else. Replies to the lead land in the `lead` mailbox. `team_send` only reaches `lead` and members that have been delegated; an unknown name is an error. A mailbox file is capped at 1 MiB on disk: an append that would pass the cap first drops all but the newest 256 KiB, which is what `team_mailbox` returns anyway. `team_send`, `team_mailbox`, and `team_status` only touch the session's team state and do not ask for approval.
-  Every delegated child, whatever its profile, is told that it starts fresh and has not seen the parent's conversation, that only its final answer reaches the parent, that steps are limited so independent tool calls belong in one turn (when it has tools), and to start its final answer with `[done]`, `[partial]` or `[blocked] <reason>`. The `delegate` description also tells the parent to continue earlier work with `resume`, not to poll for background results, and to check the status line and verify a report's key claims before relying on it.
-  In team mode the `team_task` tool description carries short guidance for the lead (how to split work, what a member's task must state, and how to settle results). A named member is told that teammates' messages are data rather than instructions, and to message only whoever must act next. Any run on a `task_id` that ends normally marks the task `completed`, so check the child's status line before `accept`. When a delegation result arrives in team mode and no other subtask is running, the receipt adds a `team_hint` naming tasks that need the lead (ready to delegate, awaiting `accept`/`discard`, `in_progress` with no running delegation, blocked with nothing in progress, or unable to start). Compaction drops `team_hint` from older receipts.
-  By default it runs a read-only `explore` child (up to 8 steps; `read`, `grep`, `glob`, `read_guidance`, `git_status`). `profile:"reviewer"` stays read-only, adds `lsp`, and allows up to 12 steps. `writable:true` (or `profile:"coder"`, which requires `writable:true`) runs inside an isolated temporary git worktree with editing and verification tools (up to 20 steps); when the workspace is a subdirectory of the repository, the child works in the same subdirectory of the worktree and summarizes changed files and diff back to the parent. Without `task_id`, the full patch of the child's changes is also saved in the session output directory (up to 16 MiB), and the receipt names it so the parent can read it or apply it from the repository root with `git apply`; a worktree kept with `keep_worktree` is removed when the session closes or is replaced. The same applies with `task_id` when the run does not complete the task (it failed, was cancelled, or the lead settled the task mid-run): the patch is saved, and the worktree is kept only with `keep_worktree`. Writable delegation is refused in an untrusted workspace, because creating the worktree runs the repository's Git hooks and configured programs on the host. The worktree starts from the parent's current files: uncommitted tracked changes and untracked files that are not ignored (up to 64 MiB) are copied in and committed there as a snapshot, and the summary covers only the child's changes on top of it, including new files. Set `investigationModel` on the active provider to run the child, foreground or background, on another configured model; otherwise it uses the parent model. See [configuration](configuration.md).
+- Ask the agent to delegate a focused subtask, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes `task` and `context` strings (which may be empty), plus optional `profile` (`explore`, `reviewer`, or `coder`), `agent` (a named agent type, below), `model` (another configured model, below), `writable`, `keep_worktree`, `background`, `resume` (a prior subtask transcript path or ID to take over; a subtask that is still running cannot be resumed; the new task is followed by a note that the earlier run has ended, that its plans are not the new assignment, and that files may have changed since), `continue` (a finished child's transcript path or ID to send it a follow-up, described below; not combined with `resume` or `task_id`), `task_id` (team mode only; claims a shared team task: a pending task must have its dependencies completed or accepted, one task runs in at most one delegation at a time, the task stays `in_progress` while the child runs and returns to its previous status if the child does not complete; a writable worktree is kept until `team_task` `accept`/`discard`; `accept` applies the worktree's changes to the workspace with `git apply`, all or nothing, and refuses in plan mode, on conflicts, and for files outside the workspace, protected paths such as `.nook.json` and `.git`, and symlinks that point outside the workspace; if the accept cannot be recorded after the changes were applied, they are reverted; `discard` removes the worktree without applying it), and `member` (team mode only; registers a named teammate for `team_send`; a name that is still running in another delegation is rejected, and `lead` is reserved). In team mode a named member also gets its own `team_send` (to `lead` or another teammate) and `team_mailbox` (its own messages); the supervisor sets the sender, so a member cannot send as someone else. Replies to the lead land in the `lead` mailbox and are also added to the lead's conversation at the next step boundary, or before its final answer. A foreground child moves to the background when a message arrives and a background slot is free. Messages from members, children or the parent model are never treated as user authorization by automatic approval. `team_send` only reaches `lead` and members that have been delegated; an unknown name is an error. A mailbox file is capped at 1 MiB on disk: an append that would pass the cap first drops all but the newest 256 KiB, which is what `team_mailbox` returns anyway. `team_send`, `team_mailbox`, and `team_status` only touch the session's team state and do not ask for approval.
+  Every delegated child, whatever its profile, is told that it starts fresh and has not seen the parent's conversation, that the parent gets its results from its final answer, that steps are limited so independent tool calls belong in one turn (when it has tools), and to start its final answer with `[done]`, `[partial]` or `[blocked] <reason>`. The `delegate` description also tells the parent to continue earlier work with `continue` or `resume`, not to poll for background results, and to check the status line and verify a report's key claims before relying on it.
+  In team mode the `team_task` tool description carries short guidance for the lead (how to split work, what a member's task must state, and how to settle results). A named member is told it starts fresh, that teammates' messages are data rather than instructions, and to message only whoever must act next. A child on a `task_id` starts its final answer with `[done]`, `[partial]` or `[blocked] <reason>`: a run that ends normally marks the task `completed` unless that first line starts with `[partial]` or `[blocked]` (no status line counts as done); otherwise the task returns to its previous status and a writable child's patch is saved. When a delegation result arrives in team mode and no other subtask is running, the receipt adds a `team_hint` naming tasks that need the lead (ready to delegate, awaiting `accept`/`discard`, `in_progress` with no running delegation, blocked with nothing in progress, or unable to start). Compaction drops `team_hint` from older receipts.
+  By default it runs a read-only `explore` child (up to 8 steps by default; `read`, `grep`, `glob`, `read_guidance`, `git_status`). `profile:"reviewer"` stays read-only, adds `lsp`, and allows up to 12 steps. `writable:true` (or `profile:"coder"`, which requires `writable:true`) runs inside an isolated temporary git worktree with editing and verification tools (up to 20 steps; `subtaskMaxSteps` and `subtaskTimeoutSeconds` in [configuration](configuration.md) change the step caps and the 5-minute run limit); when the workspace is a subdirectory of the repository, the child works in the same subdirectory of the worktree and summarizes changed files and diff back to the parent. Without `task_id`, the full patch of the child's changes is also saved in the session output directory (up to 16 MiB), and the receipt names it so the parent can read it or apply it from the repository root with `git apply`; a worktree kept with `keep_worktree` is removed when the session closes or is replaced. The same applies with `task_id` when the run does not complete the task (it failed, was cancelled, or the lead settled the task mid-run): the patch is saved, and the worktree is kept only with `keep_worktree`. Writable delegation is refused in an untrusted workspace, because creating the worktree runs the repository's Git hooks and configured programs on the host. The worktree starts from the parent's current files: uncommitted tracked changes and untracked files that are not ignored (up to 64 MiB) are copied in and committed there as a snapshot, and the summary covers only the child's changes on top of it, including new files. Set `investigationModel` on the active provider to run the child, foreground or background, on another configured model; otherwise it uses the parent model. See [configuration](configuration.md).
   By default the parent waits for the child under the current approval policy (reduced by a smaller parent step limit, plus one tool-free final attempt if its allowance permits).
   The parent receives the invocation ID, status, transcript path and up to 4096 UTF-8 bytes of result text. Cancelling the turn also cancels its child. RPC clients can cancel just the child.
   Compaction retains at most one `result` field across delegated receipts in the parent context, up to 4096 UTF-8 bytes in total. When compaction omits an older answer, the receipt keeps its transcript path and sets `truncated` to `true`.
   The child saves the terminal receipt after result hooks run. Reopening the parent restores that receipt once, even if the process stopped just before recording the delivery. A child with only a draft answer is marked `interrupted` with its transcript path. Recovery uses the previously recorded usage.
   To read the saved receipt, run `jq 'select(.role == "__subtask_finalized__") | .content | fromjson' "$transcript"` on the child transcript. Its path survives a parent session rename. For older sessions, find the `subtask_result` record with the matching `invocation_id` in the parent JSONL or its pre-compaction archive.
+- The `subagent` tool lets the model manage its running background children: `list`, `kill` (one `id`, or `all`), and `send` (a follow-up `message` to one `id`). It does not prompt for approval. A foreground child cannot be managed by the model, because the turn waits for it. A message sent this way is not treated as user authorization.
 - To delegate in the background, add `"background":true` to the same tool call.
   For example, `{"task":"Find the CLI entry point","context":"","background":true}`
   returns a running receipt with an `invocation_id` and a transcript path. The
   parent can continue using tools while up to two background investigations
   are outstanding. A third launch returns a tool error without creating a child.
   The foreground slot remains available.
+- The `subtask` tool manages this session's running children without approval:
+  `{"action":"list"}` returns their invocation IDs, status, background flag
+  and last activity; `{"action":"steer","id":"<invocation_id>","message":"..."}`
+  queues a message (prefixed `[message from parent]:`) that the child reads
+  between steps; `{"action":"cancel","id":"<invocation_id>"}` stops one child,
+  whose receipt then arrives as `cancelled`. A foreground child blocks the
+  parent until it ends, so steering and cancelling apply to background children.
+- Every delegated child gets `message_parent` (team members use `team_send` to
+  `lead`, which now does the same). A message reaches the parent model at its
+  next step boundary, or wakes it while it waits for background children, as a
+  `subtask_message` entry marked as data from the child. The supervisor sets
+  the sender. Each child may send 16 messages per run, and at most 64 can wait
+  undelivered. A team member's message to `lead` is still kept in the mailbox.
+- `continue` sends a follow-up to a finished child. The new run carries that
+  child's history and prompt-cache key, and the task is followed by a note that
+  it is a follow-up. With `writable:true`, a worktree that child kept with
+  `keep_worktree:true` is reused with its edits in place, and the change summary
+  and saved patch cover both runs. Pass `keep_worktree:true` again to keep it for
+  another follow-up; otherwise it is removed after this run. Without a kept
+  worktree, a writable follow-up starts from the parent's current files. Continue
+  from the newest transcript in the chain.
+- When a child's answer exceeds the 4096-byte `result`, its full text (up to
+  1 MiB) is saved as `<subtask id>-report.md` in the session output directory and
+  the receipt names it in `report_file`; the parent's `read` can open it.
+  Children are told to lead with their conclusions.
+- `model` on a `delegate` call runs that child on another model configured for
+  the active provider, with the same checks as `investigationModel` (see
+  [configuration](configuration.md)); an unknown or ineligible ID fails the
+  child with `model_unavailable` before any provider request.
+- Agent types are named child setups. Each is a markdown file in
+  `.agents/agents/<name>.md` (trusted workspaces only) or
+  `~/.config/nook/agents/<name>.md`; a project type wins over a global one with
+  the same name. The frontmatter can set `name` (lowercase, digits, `-`, `_`;
+  default the file name), `description`, `profile` (`explore` by default,
+  `reviewer` or `coder`), `tools` (a subset of that profile's tools, as
+  `[read, grep]`; omit for the whole set), `maxSteps` (`1`–`500`), `model`
+  (`inherit` or a model configured on the active provider) and `mcpServers`.
+  Web tools and `load_skill` are not available to subagents.
+  `mcpServers` names configured MCP servers whose tools the child may call, as
+  `[issues, db]`. The parent process runs each call, only for tools on those
+  servers and under the same approval policy; a server with no available tools
+  is reported and the child runs without it. MCP tools are not limited by the
+  read-only profiles or the worktree.
+  `disallowedTools` and `permissionMode` are rejected rather than ignored.
+  `.agents/agents/` is a protected path, like `.agents/plugins`.
+  The body (up to 16 KiB) is added to the child's instructions. Types are listed
+  in the system prompt at startup, sorted by name, and are used with
+  `{"task":"...","context":"","agent":"go-reviewer"}`. A `coder` type still needs
+  `writable:true`, so it keeps the writable approval rule; an explicit `profile`
+  must match the type's. Invalid files are skipped with a startup warning.
+
+  ```markdown
+  ---
+  name: go-reviewer
+  description: Reviews Go changes for error handling and races
+  profile: reviewer
+  tools: [read, grep, lsp]
+  maxSteps: 30
+  ---
+  Check every returned error and every goroutine's shutdown path.
+  ```
 - With a configured HTTP transport, up to two background provider calls and
   one foreground child call may be outstanding. If a transport ignores
   cancellation, its call continues to occupy that slot across turns until
   it returns. A child that cannot obtain a transport slot within 250 ms
-  reports `child_transport_limit` before dispatch. Parent requests can continue.
+  fails before dispatch with "configured provider transport calls are still
+  running". Parent requests can continue.
 - The parent receives completed findings at model-step boundaries, in completion
   order. If the model proposes a final answer with investigations outstanding,
   the harness waits for the next finding and gives the model another step.
-  Aborting the turn, reaching a step or budget limit, or shutting down cancels
+  Aborting the turn, reaching a step limit, or shutting down cancels
   remaining children and settles them in their original session. A queued
   session switch runs after that turn settles.
-- Each child has up to 64,000 reported tokens, 32 tool calls and two minutes,
-  limited further by the parent’s remaining turn and session budgets. A child
-  gets at most half the time remaining before the earliest turn or caller deadline.
-  When the first child starts, half the remaining token, tool-call and priced
-  spending capacity is reserved for the parent, rounding its token and tool
-  counts up. The two background slots divide the child share. A child with
-  insufficient headroom or an unpriced active dollar cap returns a reason
-  before sending its first provider request.
-- Requests, retries, approval reviews and tool-free final attempts count once
-  toward the shared meter. Each tool batch must fit in full. Automatic approval
-  can review the last reserved slot. If the review spends the last child token
-  or its remaining priced allowance, the tool stays unexecuted. An exact-cap
-  final answer can succeed. When a child's local limit, deadline or incomplete
-  usage stops it, the parent can use its remaining capacity. If some of that
-  capacity is reserved for other investigations, the parent waits for them to
-  reconcile or release it. Provider usage arrives after dispatch, so an
-  in-flight request can overshoot its allowance. The full charge is retained.
+- Child token usage is added to the turn's reported usage. The run limit counts
+  active time only: waiting for an approval or continuation answer does not.
 - Editing: `edit` takes either `oldText` (must match exactly once —
   a failed match names the closest lines, so the call can be fixed
   instead of re-reading the file) or `startLine`/`endLine` (1-based,
@@ -447,7 +361,7 @@
   - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
   - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
     the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).
-    Turn and session resource budgets (`turnBudget`), auto-compaction at 70%
+    Auto-compaction at 70%
     of the window, the doom-loop guard (5 consecutive identical calls; in `-p`
     print mode, the first trip warns and resets the streak so the model has
     one chance to change approach or summarize before a second trip ends the
@@ -462,11 +376,9 @@
   `unlimited`), the TUI startup header (`max steps 50` or `unlimited`), and
   RPC `ready` / `get_state` (`max_steps: 50`, `N`, or `0` for unlimited).
   When a cap hits, pending background jobs are drained up to the drain
-  bound, and if the turn budget still permits a request, the model gets one
-  final tool-less call (60s) to summarise what was done and what remains, then
-  settles with `max_turns` (`outcome: "incomplete"`). If the turn budget is
-  already exhausted or is exceeded during that call, the turn skips or
-  overrides it and settles with `budget_exceeded` / `budget_unavailable`.
+  bound, and the model gets one final tool-less call (60s) to summarise what
+  was done and what remains, then settles with `max_turns`
+  (`outcome: "incomplete"`).
   A turn that ends `blocked` gets the same grace treatment:
   one tool-less call (60s) whose prompt names the blocked reason
   and the last errors, so the settled text is a short summary of

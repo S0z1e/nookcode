@@ -49,13 +49,29 @@ func TeamMemberToolDefs() []llm.ToolDef {
 	return []llm.ToolDef{
 		llm.Tool(
 			TeamSendTool,
-			"Send a mailbox message from you to 'lead' or to another teammate by name. A running teammate receives it in its active loop; the lead reads it with team_mailbox.",
+			"Send a mailbox message from you to 'lead' or to another teammate by name. A running teammate receives it in its active loop; the lead receives it in its conversation.",
 			`{"type":"object","additionalProperties":false,"properties":{"to":{"type":"string","minLength":1,"maxLength":32},"body":{"type":"string","minLength":1,"maxLength":8192}},"required":["to","body"]}`,
 		),
 		llm.Tool(
 			TeamMailboxTool,
 			"Read the mailbox messages sent to you. Messages that arrive while you run are also delivered to you directly, so do not poll in a loop.",
 			`{"type":"object","additionalProperties":false,"properties":{}}`,
+		),
+	}
+}
+
+// MessageParentTool lets a delegated child that is not a team member reach
+// the parent while it runs. Members use team_send to "lead" instead.
+const MessageParentTool = "message_parent"
+
+// ChildToolDefs returns the tools every non-member delegated child gets in
+// addition to its profile's tools. The supervisor sets the sender.
+func ChildToolDefs() []llm.ToolDef {
+	return []llm.ToolDef{
+		llm.Tool(
+			MessageParentTool,
+			"Send a short message to the parent agent while you keep working. Use it only when the parent must act before you finish: a blocking question, or a finding that changes its plan. Your final answer reaches the parent automatically, so do not send progress updates or a copy of it. At most 16 messages per run.",
+			`{"type":"object","additionalProperties":false,"properties":{"message":{"type":"string","minLength":1,"maxLength":4096}},"required":["message"]}`,
 		),
 	}
 }

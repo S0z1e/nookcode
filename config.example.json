@@ -33,6 +33,8 @@
   "bashOutputInlineMaxBytes": 8192,
   "bashOutputHeadLines": 10,
   "bashOutputTailLines": 30,
+  "subtaskMaxSteps": { "coder": 40 },
+  "subtaskTimeoutSeconds": 600,
   "hooks": {
     "PostToolUse": [
       {

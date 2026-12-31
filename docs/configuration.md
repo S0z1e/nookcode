@@ -38,7 +38,6 @@ the active decision.
       "models": [
         {"id": "example-chat-model", "contextWindow": 1000000, "maxTokens": 16384,
          "input": ["text", "image"],
-         "cost": {"input": 0.2, "output": 0.8, "cacheRead": 0.05, "cacheWrite": 0.2},
          "samplingParams": {"temperature": 0.7}}
       ]
     },
@@ -113,42 +112,24 @@ or 8192). A model that does not reason ignores it. `effort` is
 per-model, so switching models with `/model` (or RPC `set_model`)
 carries each model's own effort. `maxTokens` is sent by
 all three modes (chat: `max_tokens`, responses: `max_output_tokens`,
-anthropic: `max_tokens`). `cost` (USD per million tokens, all four
-rates required when present, plus optional `tiers`) is the model's
-price schedule. Estimates and `turnBudget` dollar caps use it.
-`OPENAI_PRICE_*` overrides the matching model rate and still requires
-the three base rates, including explicit zeros, when the model has no
-`cost` schedule. An active dollar cap with neither schedule is not
-enforced unless `strictMetering` is true, in which case the turn stops
-with `budget_unavailable`. Missing and malformed provider usage are the same
-gap: non-strict mode stops after 2 such attempts in a row, and strict mode
-stops on the first, including when that cap is 0. A strict session with legacy
-history or a past gap continues only after the audited
-`harness usage-repair --accept-lower-bound`, which does not require
-`maxSessionTokens: 0`. No dollar cap (`maxCostUSD` or `maxSessionCostUSD` omitted or set to 0)
-is reported as `"none"` for that cap, not as enforced. A positive cap is
-`"enforced"` only when it can be priced. With a usable schedule and no cap,
-the session prints one non-error notice. See [usage](usage.md) for the
-default token caps and what they mean in illustrative dollars.
-`input` declares what the model accepts
+anthropic: `max_tokens`). `input` declares what the model accepts
 (`["text"]`, or `["text", "image"]` for image input — see
 [images](images.md)).
 
-`investigationModel` on a provider selects the model for a `delegate`
-subtask (read-only or writable, foreground or background). Omit the field to
-keep the active parent model.
+`investigationModel` on a provider selects the default model for a `delegate`
+subtask (read-only or writable, foreground or background). A child's model is
+the first of: the `model` argument of the `delegate` call, the `model` of its
+agent type, `investigationModel`, then the parent model. `inherit`, or the
+parent's own model ID, keeps the parent model.
 The ID must be that provider's `model` or one of its `models` entries,
 and it must resolve to the parent's effective base URL, with the usual
 endpoint-bound credential check.
 The child uses the selected model's API, supported inputs, context
 window and output limit; the parent's client stays as it was.
-An unknown or ineligible ID fails that investigation with
-`model_unavailable` and does not contact the provider. When a positive
-turn or session dollar cap is set and the selected model has no usable
-rates, the investigation fails with `pricing_unavailable` before
-dispatch. With no dollar cap, an unpriced model can run and its cost
-stays unknown. Project values of this field follow the same workspace
-trust rule as the rest of the file.
+The same checks apply to a requested model. An unknown or ineligible ID fails
+that investigation with `model_unavailable` and does not contact the provider.
+Child token usage is added to the turn's usage. Project values of this field
+follow the same workspace trust rule as the rest of the file.
 
 Merge rules: a project file's `models` list replaces the provider's
 whole list; a `baseUrl`/`headers`-only override keeps the
@@ -167,17 +148,32 @@ tool attempts before the turn is blocked; default 3),
 (inline `bash` result cap and head/tail line counts; defaults `8192` / `10` / `30`),
 `approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
-`0` disables the dialog deadline while waits remain bounded by
-`turnBudget.maxDurationSeconds`, so an unbounded wait requires
-`maxDurationSeconds: 0` too; `NOOK_APPROVAL_TIMEOUT_SECONDS`
+`0` disables the dialog deadline; `NOOK_APPROVAL_TIMEOUT_SECONDS`
 overrides the file and warns if invalid), `bgThresholdSeconds` (`0`
 disables backgrounding), `backgroundMaxLifetimeSeconds` (default 7200 / 2 hours;
 `0` disables the lifetime cap; `OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS` and
 `-bg-max-lifetime` override), `denyInsteadOfPrompt`, `contextLimit`,
 `anthropicMaxTokens`, `tuiTheme`
-(`default|terminal|catppuccin-mocha`). Precedence is flag >
+(`default|terminal|catppuccin-mocha`), and the
+[delegated subtask limits](#delegated-subtask-limits). Precedence is flag >
 environment variable > model value > project file > global file > the
 default, so existing flag/env usage keeps working unchanged.
+
+### Delegated subtask limits
+
+`maxBackgroundSubtasks` sets how many `background:true` children may run
+at once (`0`–`16`; `0` or unset uses 2). `subtaskMaxSteps` sets each
+`delegate` profile's step cap, `{"explore": 8, "reviewer": 12, "coder": 20}`
+by default; each field is `1`–`500`, and an omitted field keeps its default.
+A project file overrides the global file field by field. An agent type's
+`maxSteps` replaces its profile's cap, and the parent's own step limit still
+bounds every child. `subtaskTimeoutSeconds` bounds each child's active run
+time (`30` up to the duration maximum; unset uses 300). Approval and
+continuation waits do not count against it.
+
+```json
+{ "subtaskMaxSteps": { "coder": 60 }, "subtaskTimeoutSeconds": 900 }
+```
 
 `bashEnv` replaces the list of environment variables inherited by Bash,
 including background and sandboxed jobs and Bash run by a `delegate` child. Omit it for OS basics: `PATH`,

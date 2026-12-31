@@ -98,6 +98,8 @@ func ledgerLines(msgs []llm.Message, step int) ([]string, int) {
 				note += " full output: " + sanitizeLedger(o.OutputFile)
 			}
 			add("[%s]: tool=%s | args=%q → %s%s", status, sanitizeLedger(name), ledgerExcerpt(args, ledgerArgBytes), ledgerExcerpt(result, ledgerResultBytes), note)
+		case m.Kind == agentMessageKind:
+			add("[MESSAGE]: %s", ledgerExcerpt(m.Content, ledgerResultBytes))
 		case m.Kind == "job":
 			status := "ok"
 			if m.ToolError {

@@ -23,6 +23,7 @@ import (
 	"nook/internal/plugins"
 	"nook/internal/session"
 	"nook/internal/skills"
+	"nook/internal/subagents"
 	"nook/internal/tools"
 	"nook/internal/workspace"
 )
@@ -375,6 +376,14 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if cfg.DisableSkillListing == nil || !*cfg.DisableSkillListing {
 		system += skills.Listing(skillList)
 	}
+	agentTypes, agentTypeErrs := subagents.DiscoverForTrust(absRoot, trusted)
+	for _, err := range agentTypeErrs {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+	}
+	if agent.IsToolDisabled(tools.DelegateTool, cfg.DisabledTools) {
+		agentTypes = nil
+	}
+	system += subagents.Listing(agentTypes)
 	if memIdx != "" {
 		system += "\n\n" + memIdx
 	}
@@ -445,6 +454,9 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		MaxSteps:              resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
 		MaxFailedFixAttempts:  resolveMaxFailedFixAttempts(cfg.MaxFailedFixAttempts),
 		MaxBackgroundSubtasks: resolveMaxBackgroundSubtasks(cfg.MaxBackgroundSubtasks),
+		SubtaskMaxSteps:       resolveSubtaskMaxSteps(cfg.SubtaskMaxSteps),
+		SubtaskTimeout:        resolveSubtaskTimeout(cfg.SubtaskTimeoutSeconds),
+		SubagentTypes:         agentTypes,
 		Session:               store,
 		Verification:          cfg.Verification,
 		DenyInsteadOfPrompt:   resolveBoolSetting(p.DenyInsteadOfPrompt, "OPENAI_DENY_INSTEAD_OF_PROMPT", cfg.DenyInsteadOfPrompt),
