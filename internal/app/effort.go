@@ -52,6 +52,9 @@ func (a *App) SetSessionEffort(value string) (string, error) {
 	}
 	a.configMu.Lock()
 	defer a.configMu.Unlock()
+	if a.Cfg == nil {
+		return "", fmt.Errorf("no config loaded")
+	}
 	if err := validateModelEffort(a.Model, effort); err != nil {
 		return "", err
 	}

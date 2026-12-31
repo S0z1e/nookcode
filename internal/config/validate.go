@@ -266,9 +266,6 @@ func validateModel(provider string, m Model) error {
 	if _, err := normalizeEffort(m.Effort); err != nil {
 		return fmt.Errorf("%s%w", prefix, err)
 	}
-	if _, err := NormalizeEfforts(m.Efforts); err != nil {
-		return fmt.Errorf("%s%w", prefix, err)
-	}
 	if m.PromptCacheRetention != "" {
 		if _, err := NormalizePromptCacheRetention(m.PromptCacheRetention); err != nil {
 			return fmt.Errorf("%s%w", prefix, err)
