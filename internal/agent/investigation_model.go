@@ -34,8 +34,23 @@ type investigationChoice struct {
 }
 
 func (c *Config) resolveInvestigation() (investigationChoice, error) {
+	return c.resolveInvestigationModel("")
+}
+
+// resolveInvestigationModel selects the child model. A non-empty requested
+// ID (from the delegate call or its agent type) replaces the provider's
+// investigationModel and passes the same configuration and endpoint checks.
+func (c *Config) resolveInvestigationModel(requested string) (investigationChoice, error) {
 	inherit := investigationChoice{inherit: true}
+	requested = strings.TrimSpace(requested)
+	if requested == "inherit" || requested != "" && c != nil && c.Client != nil && requested == c.Client.Model {
+		return inherit, nil
+	}
 	if c == nil || c.Client == nil || c.Exec == nil || c.ProviderName == "" {
+		if requested != "" {
+			return investigationChoice{model: requested, reason: reasonModelUnavailable,
+				detail: "choosing a delegate model needs a configured provider"}, nil
+		}
 		return inherit, nil
 	}
 	var cfg *config.File
@@ -60,10 +75,13 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 			detail:   fmt.Sprintf("provider %q is not in the effective configuration", provName),
 		}, nil
 	}
-	if prov.InvestigationModel == "" {
+	id := prov.InvestigationModel
+	if requested != "" {
+		id = requested
+	}
+	if id == "" {
 		return inherit, nil
 	}
-	id := prov.InvestigationModel
 	if !prov.ConfiguredModel(id) {
 		return investigationChoice{
 			provider: provName, model: id, reason: reasonModelUnavailable,
@@ -215,7 +233,11 @@ func applyInvestigation(s *investigationSpec, parent *Config, choice investigati
 	if parent != nil && parent.Client != nil {
 		parentKey = parent.Client.PromptCacheKey
 	}
-	s.Client = choice.client.CloneWithCacheKey(subtaskCacheKey(parentKey, s.TranscriptID))
+	cacheID := s.TranscriptID
+	if s.CacheID != "" {
+		cacheID = s.CacheID
+	}
+	s.Client = choice.client.CloneWithCacheKey(subtaskCacheKey(parentKey, cacheID))
 	if parent != nil && parent.Client != nil {
 		s.Reviewer = parent.Client.CloneWithCacheKey(approvalReviewCacheKey(parentKey))
 	} else {

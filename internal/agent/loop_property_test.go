@@ -303,13 +303,14 @@ func TestPropertyReadOnlyAndMutatingToolPolicyMatrix(t *testing.T) {
 		"read": true, "grep": true, "glob": true, "load_skill": true, "ask_user": true,
 		tools.GuidanceTool: true, tools.LSPTool: true, tools.MemoryTool: true, tools.ToolSearchTool: true,
 		tools.DelegateTool: true, // read-only delegate (writable=false)
+		tools.SubtaskTool:  true, // lists, steers or cancels this session's own children
 	}
 	planBlocked := map[string]bool{
 		"write": true, "edit": true, tools.ApplyPatchTool: true, "bash": true,
 	}
 	verifyReadOnly := map[string]bool{
 		"read": true, "grep": true, "glob": true, "load_skill": true, "ask_user": true, "webfetch": true,
-		tools.GuidanceTool: true, tools.GitStatusTool: true, tools.DelegateTool: true,
+		tools.GuidanceTool: true, tools.GitStatusTool: true, tools.DelegateTool: true, tools.SubtaskTool: true,
 		tools.LSPTool: true, tools.MemoryTool: true, tools.ToolSearchTool: true,
 	}
 

@@ -108,33 +108,6 @@ func (t *taskRun) denyWritableDelegateInPlan(tc llm.ToolCall, argsJSON string) b
 	return true
 }
 
-func (t *taskRun) receiveSteering(finishing bool, remainingCalls []llm.ToolCall, startedInvocation ...string) bool {
-	if t.c.ReceiveSteering == nil || t.ctx.Err() != nil {
-		return false
-	}
-	received := false
-	t.c.ReceiveSteering(finishing, func(text string) bool {
-		if t.ctx.Err() != nil {
-			return false
-		}
-		if len(remainingCalls) > 0 {
-			results := t.c.rejectSkippedTools(remainingCalls, errors.New("the user updated the task before these calls ran"), startedInvocation...)
-			t.msgs = append(t.msgs, results...)
-			remainingCalls = nil
-		}
-		msg := llm.Message{Role: "user", Kind: "steering", Content: text}
-		t.c.persist(msg)
-		if t.c.persistErr != nil {
-			return false
-		}
-		t.msgs = append(t.msgs, msg)
-		t.reviewIntent.Updates = append(t.reviewIntent.Updates, text)
-		received = true
-		return true
-	})
-	return received
-}
-
 func (t *taskRun) finishBlocked() (string, llm.Usage, error) {
 	blocked := fmt.Errorf("task blocked: %d tool attempts failed without proven state or result progress", t.c.maxFailedFixAttempts())
 	if t.ctx.Err() == nil {
@@ -279,18 +252,8 @@ func (t *taskRun) maybeCompact() error {
 // settleNoToolCalls handles a model response without tool calls.
 // Returns (finished, breakToStepCap, err).
 func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collectedAfterResponse bool) (bool, bool, error) {
-	if t.c.background != nil && t.c.background.pending > 0 {
-		if !canContinue {
-			return false, true, nil
-		}
-		select {
-		case done := <-t.c.background.done:
-			t.msgs = t.c.deliverSubtask(t.msgs, done)
-			return false, false, nil
-		case <-t.ctx.Done():
-			_, _, err := t.fail(TerminalAbort, t.ctx.Err())
-			return true, false, err
-		}
+	if handled, finished, breakToCap, err := t.awaitChildren(canContinue); handled {
+		return finished, breakToCap, err
 	}
 	if collectedAfterResponse {
 		if stopped, err := t.drainIfBlocked(true); stopped {

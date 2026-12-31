@@ -228,7 +228,7 @@ func TestTeamSendRejectsUnknownMember(t *testing.T) {
 	if msgs, _, _ := c.Session.ReadTeamMailboxTail("bakcend"); len(msgs) != 0 {
 		t.Fatalf("no message may be stored for an unknown member, got %v", msgs)
 	}
-	if _, err := c.handleMemberTeam("alice", "team_send", &teamRelay{To: "lead", Body: "hi"}); err != nil {
+	if _, err := c.handleMemberTeam("alice", "inv-test", "team_send", &teamRelay{To: "lead", Body: "hi"}); err != nil {
 		t.Fatalf("members can always reach the lead: %v", err)
 	}
 }

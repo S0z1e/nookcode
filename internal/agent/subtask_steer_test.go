@@ -48,14 +48,15 @@ func TestSteerSubtaskAndLastActivityAt(t *testing.T) {
 	ch := cfg.activeSubtasks.steerChannel("inv-1")
 	select {
 	case got := <-ch:
-		if got != "focus on tests" {
-			t.Fatalf("steer = %q, want %q", got, "focus on tests")
+		if got.Text != "focus on tests" || !got.User {
+			t.Fatalf("steer = %+v, want user %q", got, "focus on tests")
 		}
 	default:
 		t.Fatal("expected steer message in channel")
 	}
 
 	// Queue bound check.
+	cfg.activeSubtasks.ackSteers("inv-1", 1)
 	for range subtaskSteerQueueSize {
 		if !cfg.SteerSubtask("inv-1", "x") {
 			t.Fatal("expected queue to accept up to capacity")
@@ -102,10 +103,10 @@ func TestSubtaskPromptsRequireStructuredReports(t *testing.T) {
 
 func TestInvestigationPeerSteerQueue(t *testing.T) {
 	var p investigationPeer
-	p.queueSteer("first")
-	p.queueSteer("second")
+	p.queueSteer(steerMessage{Text: "first"})
+	p.queueSteer(steerMessage{Text: "second"})
 	got := p.takeSteers()
-	if len(got) != 2 || got[0] != "first" || got[1] != "second" {
+	if len(got) != 2 || got[0].Text != "first" || got[1].Text != "second" {
 		t.Fatalf("takeSteers() = %v, want [first second]", got)
 	}
 	if again := p.takeSteers(); len(again) != 0 {
@@ -121,8 +122,8 @@ func TestInvestigationHostForwardsSteerFrame(t *testing.T) {
 	defer outR.Close()
 	defer outW.Close()
 
-	steerCh := make(chan string, 1)
-	steerCh <- "check error path"
+	steerCh := make(chan steerMessage, 1)
+	steerCh <- steerMessage{Text: "check error path"}
 	h := investigationHost{invID: "inv-steer", steer: steerCh}
 
 	done := make(chan investigationResult, 1)
@@ -134,7 +135,7 @@ func TestInvestigationHostForwardsSteerFrame(t *testing.T) {
 	if err := json.NewDecoder(outR).Decode(&reply); err != nil {
 		t.Fatalf("decode steer frame: %v", err)
 	}
-	if reply.Steer != "check error path" || reply.Cancel {
+	if reply.Steer == nil || reply.Steer.Text != "check error path" || reply.Cancel {
 		t.Fatalf("unexpected reply frame: %+v", reply)
 	}
 

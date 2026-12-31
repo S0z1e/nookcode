@@ -11,8 +11,8 @@ arguments in a separate, tool-free request. Bash reviews include the
 resolved working directory. The executor checks its identity before launch
 and refuses the command if the directory has changed. The reviewer has
 45 seconds per call. Failure, timeout or an invalid response refuses the
-call. Decisions use the same provider credentials and count toward
-metering and turn budgets.
+call. Decisions use the same provider credentials, and their tokens
+count toward usage.
 
 In `full-access` mode, the approval gate is disabled, including for
 protected writes and host Git status. Tool validation, path restrictions,
@@ -128,3 +128,17 @@ exit).
 Search subprocesses are not an OS sandbox: a concurrent path replacement
 after validation remains a race. Use the sandbox or a disposable workspace
 when files may be changed by untrusted processes.
+
+## Delegated subagents
+
+- A child never has more than the parent. A user-defined type's tools are
+  intersected with the parent's, and writable types run only in a temporary
+  worktree with the usual `writable` approval. The worktree is not a sandbox:
+  without `sandbox`, a child's shell can write elsewhere.
+- `.agents/agents/` is a protected path, read only in a trusted workspace.
+- MCP servers stay in the parent process. A child asks the parent to call a
+  tool, and the parent runs it only if it granted that tool to that child,
+  whatever the child claims. The child applies the approval policy first.
+- Only messages from the user (RPC `steer_subtask`) inform a child's automatic
+  approvals. Messages from teammates or the parent model, and messages added to
+  the lead's conversation, never count as user authorization.

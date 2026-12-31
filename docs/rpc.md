@@ -197,8 +197,10 @@ echoed in the response):
 - With `"background":true`, a `delegate` call emits `subtask_started` and a
   `tool_end` launch acknowledgement with status `background`. Its later
   `subtask_done` event includes the same invocation and tool-call IDs,
-  `status`, `output_file` and the terminal receipt in `output` (in team mode the
-  receipt may include `team_hint`; see [usage](usage.md)). The parent
+  `status`, `output_file` and the terminal receipt in `output` (the receipt may include `report_file`, and in team
+  mode `team_hint`; see [usage](usage.md)). A running child's `message_parent`
+  call emits a `notice` event and adds a `subtask_message` user entry to the
+  parent transcript. The parent
   transcript contains one tool reply for the launch and a turn-internal user
   message of kind `subtask_result` for the finding. On resume, each previously
   committed finding is restored once. An unfinished invocation gets its own
@@ -208,7 +210,7 @@ echoed in the response):
   identifies the child tool call that needs approval.
 - `steer_subtask` takes `invocation_id` and `message` and queues a follow-up from the user for a running child. `{"steered":true}` means the child receives it at a step or tool boundary, including just before it would finish; if the child ends first (cancel, error or step cap), its receipt lists the message as not delivered. `false` means the child is unknown or finishing, or 16 messages or 256 KiB are still waiting.
 - `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. In foreground mode, the parent continues after its `delegate` tool result, whose JSON includes `invocation_id`, `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. On reopen, a finalized child restores its `completed`, `cancelled` or `failed` receipt. An unfinished child restores `interrupted` and its transcript reference.
-  A failed child can report `child_token_limit`, `child_tool_limit`, `child_cost_limit`, `child_deadline`, `child_pricing_unavailable`, `child_usage_unavailable` or `child_transport_limit` in `reason`. The parent can continue after each of these outcomes within its remaining turn and session limits.
+  A failed child can report `child_deadline`, `child_exit`, `model_unavailable` or `error` in `reason`. The parent can continue after each of these outcomes.
   A child that needs manual approval in print mode or under deny-without-prompt returns `cancelled` with reason `approval_unavailable`. If the RPC connection drops while the child needs a dialog, the reason is `approval_detached`. The protected call is skipped. A live parent can continue with tools its own policy permits. An explicit abort, shutdown or the configured detach cancellation still stops the whole turn.
   The child runs in a separate process. On cancellation the parent gives it 250 ms to finish cooperatively, then terminates its process group (Job Object on Windows). A forced stop returns `status: "cancelled"` and `reason: "forced_stop"`. An unexpected worker exit returns `status: "failed"` and `reason: "child_exit"`. Both results carry the original transcript path. If a dispatched provider request lost its usage report, the parent keeps its pending usage marker for recovery.
 - `abort` → `{"aborted":true|false}`. Cancels the running turn and all its delegated children, cancels
@@ -248,8 +250,7 @@ echoed in the response):
   the prompt is queued for standalone execution.
 - `get_state` → session/model/api/mode/root, `tool_mode`
   (`"default"` or `"plan"`), `streaming`, `queued`, `messages`,
-  `turns`, `total_tokens`, `metering_available`, `session_usage_complete`,
-  `current_run_usage_complete`, `context_window` and `max_tokens` (the
+  `turns`, `total_tokens`, `context_window` and `max_tokens` (the
   effective window and output cap for the current model — the values
   Setup resolved, so a GUI can meter context against the limit the
   compact trigger uses), `max_steps` (the effective per-turn step limit:
@@ -288,15 +289,8 @@ echoed in the response):
   replayed from another connection is historical only and cannot be
   answered (`pending_approvals` is always `[]`).
 - `usage` returns lifetime `session` and `current_run` usage, plus
-  `auto_compact_tokens`, the estimated prompt size that triggers compaction. Treat counts
-  as subtotals when their corresponding completeness flag is false.
-  `metering_available` indicates whether lifetime metering can be read.
-  `cost_usd` and `current_run_cost_usd` are present only when the respective
-  provider usage has complete pricing evidence. When `metering.lower_bound` is
-  true after journal repair, `metering.estimate_usd` holds the recorded subtotal.
-  RPC omits both the lifetime `usage.cost_usd` and `agent_settled.session_cost_usd`,
-  even after the lower bound is accepted for budget enforcement. Fully priced
-  work after resume still reports turn and current-run costs.
+  `auto_compact_tokens`, the estimated prompt size that triggers compaction,
+  and `turns`. Counts are what providers reported.
 - `jobs` → background bash jobs (`id`, `status` [`running`, `done`, or `unknown`], `elapsed` seconds, `command`, plus `cwd`, `output_file`, `pid`, `pgid`, `adopted`, `recovery_note`, `exit_code` when known, and `error` when present).
 - `todos` → `{"todos":[{"id":"1","content":"...","status":"pending"|"in_progress"|"completed"|"cancelled"}]}`. Read-only snapshot of the current session's `todo_write` checklist (also routed from `/todo` and `/todos`; cleared on `clear` and session switches).
 - `team_status` → `{"team_mode":true|false,"health":{...}}`. Deterministic (zero-LLM) snapshot of team task counts, registered members, stalled members, orphaned members (recorded as running with no live run; the check marks them `stopped`), unattended tasks (`in_progress` with no running delegation; use `team_task` `release`), pending worktrees awaiting `accept`/`discard`, unreachable tasks (`unreachable_tasks`: pending tasks that depend, directly or transitively, on a discarded or missing task and can never start), and blocked deadlocks (also routed from `/team` and `/team status`).
@@ -309,9 +303,6 @@ echoed in the response):
   `compact` with a non-empty `message` (or a `prompt` of `/compact <message>`)
   runs as a turn instead: it gets a prompt acceptance response, emits
   `compacted`, answers the message, and ends with `agent_settled`.
-  An unavailable compaction budget returns an error response with
-  `data.reason` set to `"budget_unavailable"`. Query `get_state` for the
-  effective budget limits and dollar-cap status.
 - `undo` → `{"restored":["/abs/path/..."]}`. Reverts file edits made during the most recent turn that modified files (same as `/undo` in the REPL; up to 20 turns, capped at 8 MiB/file and 64 MiB total, symlink-safe, cleared on session switch). Returns an error when nothing is recorded to undo.
 - `rollback` `{"count":N}` → `{"rolled_back":N,"dropped":M,"messages":K,"archive":"..."}`. Drops the last N turns (default 1) from the session — Codex's `thread/rollback`, the GUI's undo. A turn is one user task plus its replies; the pre-rollback transcript is archived first (like compaction), then the session file is rewritten to the kept prefix. Rolling back more turns than exist drops everything; rolling back an empty session is an error. Session usage totals are not rewound.
 - `skill` `{"name":"..."}` → `{"loaded":true,"bytes":N}`.
@@ -432,9 +423,7 @@ Events (stdout):
   REPL or TUI. Set `approvalTimeoutSeconds` in config, or
   `NOOK_APPROVAL_TIMEOUT_SECONDS` (the environment value wins; an invalid
   value emits an operational warning and falls back to the configured or
-  default timeout). `0` disables the dialog deadline, though waits remain
-  bounded by the turn deadline (`turnBudget.maxDurationSeconds`, default
-  3600s) unless `maxDurationSeconds` is also `0`. Detach, including the
+  default timeout). `0` disables the dialog deadline. Detach, including the
   shutdown that follows a detach, reports
   `approval cancelled: rpc client detached`, not `approval timed out`. A
   pending continuation or question uses the same detach error. An ordinary
@@ -492,7 +481,7 @@ arrived, a later error ends the turn instead. A turn that still fails reports
   conversation context. Completion/required-verification records are a separate
   contract; consumers must not infer `completed` from a missing outcome.
 - `agent_settled` — exactly one per turn, whatever happened:
-  `{"text":"...","usage":{...},"session_usage":{...},"cost_usd":null|N,"session_cost_usd":null|N,"fee":"...","aborted":false,"reason":"end_turn"|"output_limit"|"max_turns"|"abort"|"error"|"repeated_tool_call_denied"|"continuation_timed_out"|"blocked"|"stop_cap"|"verification_failed","outcome":"completed"|"incomplete"|"blocked"|"aborted"|"verification_failed" (optional),"error":null|"...","tool_mode":"default"|"plan"}`.
+  `{"text":"...","usage":{...},"session_usage":{...},"aborted":false,"reason":"end_turn"|"output_limit"|"max_turns"|"abort"|"error"|"repeated_tool_call_denied"|"continuation_timed_out"|"blocked"|"stop_cap"|"verification_failed","outcome":"completed"|"incomplete"|"blocked"|"aborted"|"verification_failed" (optional),"error":null|"...","tool_mode":"default"|"plan"}`.
   `reason` is the structured terminal reason: `"end_turn"` (the model
   finished), `"max_turns"` (step cap), `"abort"` (the GUI aborted the
   turn), `"error"` (LLM/provider failure),
@@ -541,10 +530,5 @@ means the provider stopped with incomplete output; unfinished tool arguments
 are never executed. History messages may carry `kind`, `tool_error` and
 `finish_reason` metadata; these fields are not forwarded as provider inputs.
 
-Turn budgets settle with `reason: "budget_exceeded"` or
-`reason: "budget_unavailable"`, `outcome: "incomplete"`, and an error.
-`agent_settled.budget`, `get_state.budget` and `usage.budget` are the same
-object, not the raw turn snapshot. `limits` is included before a turn has run.
-`lower_bound: true` means non-strict enforcement used a recorded subtotal that
-can be below real spend. A resource deadline is not a user abort. Expired approval/question/continuation requests no
+Expired approval/question/continuation requests no
 longer accept replies; the client should dismiss pending prompts on settlement.

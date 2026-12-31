@@ -28,8 +28,6 @@ func TestPropertyTaskOutcomeAndPruneCheckpointEquivalence(t *testing.T) {
 		TerminalOutputLimit,
 		TerminalMaxTurns,
 		TerminalStopCap,
-		TerminalBudgetExceeded,
-		TerminalBudgetUnavailable,
 		TerminalContinuationTimedOut,
 	}
 	for _, reason := range nonCompleteReasons {

@@ -18,7 +18,6 @@ import (
 // The two background slots are independent of the existing foreground call.
 const (
 	maxBackgroundSubtasks = 2
-	subtaskSteerQueueSize = 16
 )
 
 type SubtaskStatus struct {
@@ -34,7 +33,9 @@ type liveSubtask struct {
 	SubtaskStatus
 	ctx          context.Context
 	cancel       context.CancelFunc
-	steerCh      chan string
+	steerCh      chan steerMessage
+	unacked      []steerMessage // sent but not yet saved by the child
+	steerClosed  bool
 	lastActivity atomic.Int64
 }
 
@@ -61,7 +62,7 @@ func (s *activeSubtasks) start(parent context.Context, status SubtaskStatus, dea
 		SubtaskStatus: status,
 		ctx:           ctx,
 		cancel:        cancel,
-		steerCh:       make(chan string, subtaskSteerQueueSize),
+		steerCh:       make(chan steerMessage, subtaskSteerQueueSize),
 	}
 	child.lastActivity.Store(time.Now().UnixNano())
 	s.byID[status.InvocationID] = child
@@ -78,15 +79,6 @@ func (s *activeSubtasks) touch(id string) {
 	if child != nil {
 		child.lastActivity.Store(time.Now().UnixNano())
 	}
-}
-
-func (s *activeSubtasks) steerChannel(id string) <-chan string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if child := s.byID[id]; child != nil {
-		return child.steerCh
-	}
-	return nil
 }
 
 func (s *activeSubtasks) markBackground(id string) bool {
@@ -148,30 +140,6 @@ func (c *Config) CancelSubtask(id string) bool {
 	return true
 }
 
-// SteerSubtask queues a follow-up message for a running investigation without
-// cancelling its current step. Returns false if the subtask is unknown,
-// already finishing/cancelled, empty, or its steer queue is full.
-func (c *Config) SteerSubtask(id, text string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return false
-	}
-	s := &c.activeSubtasks
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	child := s.byID[id]
-	if child == nil || child.cancel == nil || child.ctx.Err() != nil || child.steerCh == nil {
-		return false
-	}
-	select {
-	case child.steerCh <- text:
-		child.lastActivity.Store(time.Now().UnixNano())
-		return true
-	default:
-		return false
-	}
-}
-
 func (c *Config) Subtasks() []SubtaskStatus {
 	s := &c.activeSubtasks
 	s.mu.Lock()
@@ -228,11 +196,61 @@ func (c *Config) startBackground(d *delegation) {
 	go func() { b.done <- d.run() }()
 }
 
+var foregroundSteerPoll = 250 * time.Millisecond
+
+// waitForeground waits for a foreground child. A queued user follow-up or a
+// member's message moves the child to the background, if a slot is free, so the
+// parent can act on it.
+func (c *Config) waitForeground(ctx context.Context, d *delegation) (subtaskCompletion, bool) {
+	doneCh := make(chan subtaskCompletion, 1)
+	go func() { doneCh <- d.run() }()
+	var poll <-chan time.Time
+	if c.HasPendingSteering != nil {
+		tick := time.NewTicker(foregroundSteerPoll)
+		defer tick.Stop()
+		poll = tick.C
+	}
+	messages := c.childMsgs.readyCh()
+	if c.childMsgs.pending() {
+		if c.promoteRunningSubtask(d, doneCh, "a message from a subtask") {
+			return subtaskCompletion{}, true
+		}
+	}
+	for {
+		reason := "pending steering"
+		select {
+		case done := <-doneCh:
+			return done, false
+		case <-poll:
+			if !c.HasPendingSteering() {
+				continue
+			}
+		case <-messages:
+			if !c.childMsgs.pending() {
+				continue
+			}
+			reason = "a message from a subtask"
+		}
+		if ctx.Err() != nil {
+			continue
+		}
+		// Prefer settling directly if the child already finished.
+		select {
+		case done := <-doneCh:
+			return done, false
+		default:
+		}
+		if c.promoteRunningSubtask(d, doneCh, reason) {
+			return subtaskCompletion{}, true
+		}
+	}
+}
+
 // promoteRunningSubtask transfers an already-running foreground delegation to
 // the background lane so the parent turn can handle pending steering without
 // cancelling or blocking behind it. Returns false when the background slots
 // are full or the child is already finishing/cancelled.
-func (c *Config) promoteRunningSubtask(d *delegation, doneCh <-chan subtaskCompletion) bool {
+func (c *Config) promoteRunningSubtask(d *delegation, doneCh <-chan subtaskCompletion, reason string) bool {
 	limit := c.backgroundLimit()
 	if c.backgroundPending() >= limit {
 		return false
@@ -253,7 +271,7 @@ func (c *Config) promoteRunningSubtask(d *delegation, doneCh <-chan subtaskCompl
 	c.emit(Event{
 		Kind:        EventNotice,
 		NoticeLevel: "info",
-		Text:        "Foreground subtask " + d.inv.ID + " promoted to background to handle pending steering.",
+		Text:        "Foreground subtask " + d.inv.ID + " promoted to background to handle " + reason + ".",
 	})
 	return true
 }

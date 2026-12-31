@@ -21,6 +21,9 @@ internal/agent/               // agent loop, task runner, compaction, approvals,
   deferred.go                 // deferred tool registry, tool_search & tool_call proxy (unwrapToolCallProxy)
   approval.go, approval_review.go, doomloop.go, breaker.go, active_deadline.go  // safety & loop guards
   subtask.go, subtask_context.go, background_subtask.go, worktree.go  // delegation & worktree snapshots
+  subtask_profile.go, subtask_control.go  // delegate profiles/limits/agent types & the subtask list/steer/cancel tool
+  child_messages.go           // message_parent relay queue, report files for long child answers
+  subtask_steer.go, subtask_mcp.go            // acknowledged follow-ups & MCP relay to the parent
   investigation_{host,http,model,worker}.go  // isolated child-model delegation relay
   team.go, team_monitor.go    // opt-in team task board, mailbox relay & deterministic deadlock/orphan checks
   prompts/                    // embedded lightweight system prompt (system.md)
@@ -60,6 +63,7 @@ internal/config/              // JSON config schema, credentials, load, resolve 
 internal/memory/              // persistent cross-session project/global markdown notes
 internal/guidance/            // scoped project guidance discovery & ancestry resolution
 internal/skills/              // .agents/skills/*/SKILL.md discovery & reference loader
+internal/subagents/           // .agents/agents/*.md delegate agent types (profile, tool subset, steps, model)
 ```
 
 ## Extensibility & protocols

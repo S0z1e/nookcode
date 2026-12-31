@@ -233,6 +233,26 @@ func resolveMaxFailedFixAttempts(cfgVal *int) int {
 	return *cfgVal
 }
 
+func resolveSubtaskMaxSteps(cfgVal *config.SubtaskMaxSteps) agent.SubtaskSteps {
+	if cfgVal == nil {
+		return agent.SubtaskSteps{}
+	}
+	val := func(p *int) int {
+		if p == nil {
+			return 0
+		}
+		return *p
+	}
+	return agent.SubtaskSteps{Explore: val(cfgVal.Explore), Reviewer: val(cfgVal.Reviewer), Coder: val(cfgVal.Coder)}
+}
+
+func resolveSubtaskTimeout(cfgVal *int) time.Duration {
+	if cfgVal == nil || *cfgVal <= 0 {
+		return 0
+	}
+	return time.Duration(*cfgVal) * time.Second
+}
+
 func resolveMaxBackgroundSubtasks(cfgVal *int) int {
 	if cfgVal == nil || *cfgVal <= 0 {
 		return 0
