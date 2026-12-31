@@ -108,7 +108,7 @@ func LoadDocument(path string) (DocumentAttachment, error) {
 	var text string
 	switch ext {
 	case ".txt", ".md", ".csv":
-		text = string(data)
+		text, err = extractPlainDocumentText(data)
 	case ".pdf":
 		text, doc.Truncated, err = extractPDFText(data)
 	case ".docx", ".xlsx", ".pptx":
@@ -122,6 +122,19 @@ func LoadDocument(path string) (DocumentAttachment, error) {
 		doc.Text = truncateDocumentText(text, MaxDocumentTextBytes)
 	}
 	return doc, nil
+}
+
+func extractPlainDocumentText(data []byte) (string, error) {
+	// Phase-1 spec: NUL bytes or invalid UTF-8 in plain text degrade to binary
+	// instead of feeding binary noise to the model. \n, \r, \t remain valid.
+	if !isPlainUTF8Text(data) {
+		return "", fmt.Errorf("document text contains invalid UTF-8 or NUL bytes")
+	}
+	return string(data), nil
+}
+
+func isPlainUTF8Text(data []byte) bool {
+	return utf8.Valid(data) && bytes.IndexByte(data, 0) < 0
 }
 
 func truncateDocumentText(text string, limit int) string {
@@ -175,6 +188,46 @@ func extractPDFText(data []byte) (string, bool, error) {
 	return stdout.buf.String(), stdout.truncated, nil
 }
 
+// officeTextCollectLimit caps buffered OOXML text slightly above the public
+// truncation limit so LoadDocument's truncateDocumentText adds the marker on a
+// UTF-8 boundary. Buffered text never exceeds this bound regardless of XML size.
+const officeTextCollectLimit = MaxDocumentTextBytes + len(documentTruncationMarker)
+
+var errDocumentArchiveByteBudget = fmt.Errorf("document archive entry exceeds extraction byte budget")
+
+type documentTextCollector struct {
+	buf       strings.Builder
+	truncated bool
+}
+
+// prefixUTF8Runes returns s[:n] cut on a UTF-8 rune boundary.
+func prefixUTF8Runes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n >= len(s) {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// writeString appends s within the collection budget and reports whether
+// decoding should continue. Once false is returned, callers stop decoding so
+// unbounded XML tails are neither accumulated nor parsed.
+func (c *documentTextCollector) writeString(s string) bool {
+	remaining := officeTextCollectLimit - c.buf.Len()
+	if len(s) <= remaining {
+		c.buf.WriteString(s)
+		return true
+	}
+	c.truncated = true
+	c.buf.WriteString(prefixUTF8Runes(s, remaining))
+	return false
+}
+
 type documentArchive struct {
 	files  map[string]*zip.File
 	budget int64
@@ -192,15 +245,33 @@ func openDocumentArchive(data []byte) (*documentArchive, error) {
 	return archive, nil
 }
 
-func (a *documentArchive) read(name string) ([]byte, error) {
-	file := a.files[name]
-	if file == nil {
-		return nil, fmt.Errorf("document archive entry %q is missing", name)
-	}
-	return a.readFile(file)
+// archiveBudgetReader bounds uncompressed bytes read from one zip entry and
+// charges bytes actually consumed against the archive-wide decompression budget.
+type archiveBudgetReader struct {
+	rc     io.ReadCloser
+	limit  int64
+	read   int64
+	budget *int64
 }
 
-func (a *documentArchive) readFile(file *zip.File) ([]byte, error) {
+func (r *archiveBudgetReader) Read(p []byte) (int, error) {
+	if r.read >= r.limit {
+		return 0, errDocumentArchiveByteBudget
+	}
+	if remaining := r.limit - r.read; int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	n, err := r.rc.Read(p)
+	r.read += int64(n)
+	*r.budget -= int64(n)
+	return n, err
+}
+
+func (r *archiveBudgetReader) Close() error {
+	return r.rc.Close()
+}
+
+func (a *documentArchive) openReader(file *zip.File) (io.ReadCloser, error) {
 	if file.UncompressedSize64 > maxDocumentArchiveEntryBytes {
 		return nil, fmt.Errorf("document archive entry %q exceeds 32MiB", file.Name)
 	}
@@ -211,17 +282,21 @@ func (a *documentArchive) readFile(file *zip.File) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
 	limit := min(int64(maxDocumentArchiveEntryBytes), a.budget)
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	return &archiveBudgetReader{rc: rc, limit: limit, budget: &a.budget}, nil
+}
+
+func (a *documentArchive) withEntry(name string, fn func(io.Reader) error) error {
+	file := a.files[name]
+	if file == nil {
+		return fmt.Errorf("document archive entry %q is missing", name)
+	}
+	rc, err := a.openReader(file)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("document archive entry %q exceeds extraction limits", file.Name)
-	}
-	a.budget -= int64(len(data))
-	return data, nil
+	defer rc.Close()
+	return fn(rc)
 }
 
 func extractOfficeText(ext string, data []byte) (string, error) {
@@ -229,33 +304,37 @@ func extractOfficeText(ext string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	collector := &documentTextCollector{}
 	switch ext {
 	case ".docx":
-		entry, err := archive.read("word/document.xml")
-		if err != nil {
-			return "", err
-		}
-		return extractParagraphXMLText(entry)
+		err = archive.withEntry("word/document.xml", func(r io.Reader) error {
+			return extractParagraphXML(r, collector)
+		})
 	case ".xlsx":
-		return archive.extractSpreadsheetText()
+		err = archive.extractSpreadsheetText(collector)
 	case ".pptx":
-		return archive.extractPresentationText()
+		err = archive.extractPresentationText(collector)
 	default:
 		return "", fmt.Errorf("unsupported office document %q", ext)
 	}
+	if err != nil {
+		return "", err
+	}
+	return collector.buf.String(), nil
 }
 
-func extractParagraphXMLText(data []byte) (string, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(data))
-	var out strings.Builder
+// extractParagraphXML streams w:p / a:p paragraphs with identical text rules to
+// the previous full-buffer extractor: <t> text, <tab> as tab, newline per </p>.
+func extractParagraphXML(r io.Reader, out *documentTextCollector) error {
+	decoder := xml.NewDecoder(r)
 	inText := false
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
-			return out.String(), nil
+			return nil
 		}
 		if err != nil {
-			return "", err
+			return err
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
@@ -263,33 +342,37 @@ func extractParagraphXMLText(data []byte) (string, error) {
 			case "t":
 				inText = true
 			case "tab":
-				out.WriteByte('\t')
+				if !out.writeString("\t") {
+					return nil
+				}
 			}
 		case xml.CharData:
-			if inText {
-				out.Write(token)
+			if inText && !out.writeString(string(token)) {
+				return nil
 			}
 		case xml.EndElement:
 			switch token.Name.Local {
 			case "t":
 				inText = false
 			case "p":
-				out.WriteByte('\n')
+				if !out.writeString("\n") {
+					return nil
+				}
 			}
 		}
 	}
 }
 
-func (a *documentArchive) extractSpreadsheetText() (string, error) {
+func (a *documentArchive) extractSpreadsheetText(out *documentTextCollector) error {
 	var shared []string
 	if a.files["xl/sharedStrings.xml"] != nil {
-		data, err := a.read("xl/sharedStrings.xml")
-		if err != nil {
-			return "", err
-		}
-		shared, err = extractSharedStrings(data)
-		if err != nil {
-			return "", err
+		var err error
+		if err = a.withEntry("xl/sharedStrings.xml", func(r io.Reader) error {
+			var serr error
+			shared, serr = extractSharedStrings(r)
+			return serr
+		}); err != nil {
+			return err
 		}
 	}
 	files := make([]*zip.File, 0)
@@ -299,23 +382,21 @@ func (a *documentArchive) extractSpreadsheetText() (string, error) {
 		}
 	}
 	sortDocumentEntries(files)
-	var out strings.Builder
 	for _, file := range files {
-		data, err := a.readFile(file)
-		if err != nil {
-			return "", err
+		if out.truncated {
+			break
 		}
-		text, err := extractWorksheetText(data, shared)
-		if err != nil {
-			return "", err
+		if err := a.withEntry(file.Name, func(r io.Reader) error {
+			return extractWorksheetText(r, shared, out)
+		}); err != nil {
+			return err
 		}
-		out.WriteString(text)
 	}
-	return out.String(), nil
+	return nil
 }
 
-func extractSharedStrings(data []byte) ([]string, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(data))
+func extractSharedStrings(r io.Reader) ([]string, error) {
+	decoder := xml.NewDecoder(r)
 	var values []string
 	var current strings.Builder
 	inItem, inText := false, false
@@ -337,8 +418,10 @@ func extractSharedStrings(data []byte) ([]string, error) {
 				inText = true
 			}
 		case xml.CharData:
-			if inItem && inText {
-				current.Write(token)
+			// Each shared string is individually capped at the collection budget:
+			// no single string can contribute more than the whole budget anyway.
+			if inItem && inText && current.Len() < officeTextCollectLimit {
+				current.WriteString(prefixUTF8Runes(string(token), officeTextCollectLimit-current.Len()))
 			}
 		case xml.EndElement:
 			switch token.Name.Local {
@@ -352,18 +435,17 @@ func extractSharedStrings(data []byte) ([]string, error) {
 	}
 }
 
-func extractWorksheetText(data []byte, shared []string) (string, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(data))
-	var out strings.Builder
+func extractWorksheetText(r io.Reader, shared []string, out *documentTextCollector) error {
+	decoder := xml.NewDecoder(r)
 	var cell strings.Builder
 	inCell, inValue, inText, sharedCell := false, false, false, false
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
-			return out.String(), nil
+			return nil
 		}
 		if err != nil {
-			return "", err
+			return err
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
@@ -383,8 +465,8 @@ func extractWorksheetText(data []byte, shared []string) (string, error) {
 				inText = true
 			}
 		case xml.CharData:
-			if inCell && (inValue || inText) {
-				cell.Write(token)
+			if inCell && (inValue || inText) && cell.Len() < officeTextCollectLimit {
+				cell.WriteString(prefixUTF8Runes(string(token), officeTextCollectLimit-cell.Len()))
 			}
 		case xml.EndElement:
 			switch token.Name.Local {
@@ -397,19 +479,20 @@ func extractWorksheetText(data []byte, shared []string) (string, error) {
 				if sharedCell && strings.TrimSpace(value) != "" {
 					index, err := strconv.Atoi(strings.TrimSpace(value))
 					if err != nil || index < 0 || index >= len(shared) {
-						return "", fmt.Errorf("invalid shared string index %q", value)
+						return fmt.Errorf("invalid shared string index %q", value)
 					}
 					value = shared[index]
 				}
-				out.WriteString(value)
-				out.WriteByte('\n')
+				if !out.writeString(value) || !out.writeString("\n") {
+					return nil
+				}
 				inCell = false
 			}
 		}
 	}
 }
 
-func (a *documentArchive) extractPresentationText() (string, error) {
+func (a *documentArchive) extractPresentationText(out *documentTextCollector) error {
 	files := make([]*zip.File, 0)
 	for name, file := range a.files {
 		if strings.HasPrefix(name, "ppt/slides/slide") && strings.HasSuffix(name, ".xml") {
@@ -417,19 +500,17 @@ func (a *documentArchive) extractPresentationText() (string, error) {
 		}
 	}
 	sortDocumentEntries(files)
-	var out strings.Builder
 	for _, file := range files {
-		data, err := a.readFile(file)
-		if err != nil {
-			return "", err
+		if out.truncated {
+			break
 		}
-		text, err := extractParagraphXMLText(data)
-		if err != nil {
-			return "", err
+		if err := a.withEntry(file.Name, func(r io.Reader) error {
+			return extractParagraphXML(r, out)
+		}); err != nil {
+			return err
 		}
-		out.WriteString(text)
 	}
-	return out.String(), nil
+	return nil
 }
 
 func sortDocumentEntries(files []*zip.File) {
