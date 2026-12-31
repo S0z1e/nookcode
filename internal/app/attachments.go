@@ -151,6 +151,22 @@ func (a *App) PendingDocumentsInfo() []PendingDocumentInfo {
 	return infos
 }
 
+// pendingDocumentsSnapshot returns a copy of the pending document queue under
+// pendingMu so callers (e.g. runner.go) never read the slice header unguarded.
+// pendingMu is a leaf lock: never acquire other App locks while holding it.
+func (a *App) pendingDocumentsSnapshot() []llm.DocumentAttachment {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	return slices.Clone(a.PendingDocuments)
+}
+
+// clearPendingDocuments clears the pending document queue under pendingMu.
+func (a *App) clearPendingDocuments() {
+	a.pendingMu.Lock()
+	a.PendingDocuments = nil
+	a.pendingMu.Unlock()
+}
+
 func (a *App) clearImageCache() {
 	if a == nil {
 		return

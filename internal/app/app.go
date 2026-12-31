@@ -356,7 +356,7 @@ func (a *App) activateSession(old, store *session.Store, history []llm.Message, 
 	a.History = history
 	a.PendingImages = nil
 	a.PendingFiles = nil
-	a.PendingDocuments = nil
+	a.clearPendingDocuments()
 	a.ResumedMessage = resumedMsg
 	a.resetToolMode()
 	if a.Cfg != nil {
