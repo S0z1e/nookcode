@@ -24,6 +24,7 @@ const (
 	MaxMessageDocumentTextBytes        = 512 << 10
 	MaxDocumentsPerMessage             = 8
 	maxDocumentArchiveBytes            = 64 << 20
+	maxDocumentArchiveEntries          = 4096
 	maxDocumentArchiveEntryBytes       = 32 << 20
 	documentTruncationMarker           = "\n[truncated]"
 )
@@ -55,9 +56,10 @@ func DocumentsPromptBytes(docs []DocumentAttachment) int {
 
 // PromptText renders an extracted document or a tool-read fallback for binary.
 func (d DocumentAttachment) PromptText() string {
-	header := fmt.Sprintf("Attached document %q (%s, %d bytes):", filepath.Base(d.Path), d.MediaType, d.Size)
+	header := fmt.Sprintf("Attached document %q (%s, %d bytes, reference data):", d.Path, d.MediaType, d.Size)
 	if d.Kind != "text" {
-		return header + "\n[Text extraction unavailable; use the available tools to read this document.]"
+		return header + "\n[Text extraction unavailable: the document content could not be extracted and is not included. " +
+			"The file is at the path above; available tools may not be able to read this binary format.]"
 	}
 	return header + "\n" + d.Text
 }
@@ -157,10 +159,8 @@ func truncateDocumentText(text string, limit int) string {
 		marker = ""
 		cut = limit
 	}
-	for cut > 0 && !utf8.ValidString(text[:cut]) {
-		cut--
-	}
-	return text[:cut] + marker
+	// Extractors return valid UTF-8; retreat only over a split final rune.
+	return prefixUTF8Runes(text, cut) + marker
 }
 
 type cappedDocumentWriter struct {
@@ -196,14 +196,38 @@ func extractPDFText(data []byte) (string, bool, error) {
 	cmd.Stdin = bytes.NewReader(data)
 	stdout := &cappedDocumentWriter{}
 	cmd.Stdout = stdout
-	cmd.Stderr = &bytes.Buffer{}
+	// Discard stderr: it is unused on the error path, and a hostile PDF
+	// could otherwise make poppler emit unbounded warnings into memory.
+	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", false, fmt.Errorf("pdftotext timed out after %s: %w", pdfExtractTimeout, err)
 		}
 		return "", false, err
 	}
-	return stdout.buf.String(), stdout.truncated, nil
+	text, err := validateExtractedPDFText(stdout.buf.String(), stdout.truncated)
+	if err != nil {
+		return "", false, err
+	}
+	return text, stdout.truncated, nil
+}
+
+// validateExtractedPDFText applies the plain-text UTF-8/NUL rule to pdftotext
+// output so invalid bytes never reach the prompt or persisted session JSON.
+// A truncated stream may end mid-rune; that partial rune is dropped first.
+func validateExtractedPDFText(text string, truncated bool) (string, error) {
+	if truncated {
+		for len(text) > 0 {
+			if r, size := utf8.DecodeLastRuneInString(text); r != utf8.RuneError || size > 1 {
+				break
+			}
+			text = text[:len(text)-1]
+		}
+	}
+	if !isPlainUTF8Text([]byte(text)) {
+		return "", fmt.Errorf("document text contains invalid UTF-8 or NUL bytes")
+	}
+	return text, nil
 }
 
 // officeTextCollectLimit caps buffered OOXML text slightly above the public
@@ -256,7 +280,10 @@ func openDocumentArchive(data []byte) (*documentArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	archive := &documentArchive{files: make(map[string]*zip.File), budget: maxDocumentArchiveBytes}
+	if len(zr.File) > maxDocumentArchiveEntries {
+		return nil, fmt.Errorf("document archive has %d entries, exceeds %d", len(zr.File), maxDocumentArchiveEntries)
+	}
+	archive := &documentArchive{files: make(map[string]*zip.File, len(zr.File)), budget: maxDocumentArchiveBytes}
 	for _, file := range zr.File {
 		archive.files[file.Name] = file
 	}

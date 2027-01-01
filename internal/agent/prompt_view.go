@@ -531,6 +531,7 @@ func hashPersistedHistory(out []llm.Message) (uint64, int, bool) {
 			hashStr(&h, m.Files[j].Path)
 			hashStr(&h, m.Files[j].Content)
 		}
+		hashDocuments(&h, m.Documents)
 		hashInt64(&h, int64(len(m.Images)))
 		for j := range m.Images {
 			img := &m.Images[j]
@@ -634,10 +635,8 @@ func messagesMatchPersisted(out, saved []llm.Message) bool {
 				return false
 			}
 		}
-		if len(a.Files) != 0 || len(b.Files) != 0 {
-			if !slices.Equal(a.Files, b.Files) {
-				return false
-			}
+		if !slices.Equal(a.Files, b.Files) || !slices.Equal(a.Documents, b.Documents) {
+			return false
 		}
 		if len(a.AnthropicContent) != 0 || len(b.AnthropicContent) != 0 {
 			if !jsonEqual(a.AnthropicContent, b.AnthropicContent) {

@@ -1,0 +1,71 @@
+package llm
+
+import (
+	"archive/zip"
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+func TestDocumentPromptTextBinaryFullPath(t *testing.T) {
+	doc := DocumentAttachment{Path: "/tmp/sub/report.pdf", MediaType: "application/pdf", Size: 42, Kind: "binary"}
+	got := doc.PromptText()
+	for _, want := range []string{`"/tmp/sub/report.pdf"`, "reference data", "could not be extracted", "may not be able to read"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("PromptText = %q, want substring %q", got, want)
+		}
+	}
+	text := DocumentAttachment{Path: "/tmp/sub/note.txt", MediaType: "text/plain", Size: 5, Kind: "text", Text: "hello"}
+	if got := text.PromptText(); !strings.Contains(got, `"/tmp/sub/note.txt"`) || !strings.HasSuffix(got, "\nhello") {
+		t.Errorf("text PromptText = %q", got)
+	}
+}
+
+func TestValidateExtractedPDFText(t *testing.T) {
+	if _, err := validateExtractedPDFText("bad \xff text", false); err == nil {
+		t.Error("invalid UTF-8 accepted")
+	}
+	if _, err := validateExtractedPDFText("nul\x00byte", false); err == nil {
+		t.Error("NUL accepted")
+	}
+	// Truncated mid-rune: partial final rune dropped, rest kept.
+	got, err := validateExtractedPDFText("caf\xc3", true)
+	if err != nil || got != "caf" {
+		t.Errorf("truncated = %q, %v; want caf", got, err)
+	}
+	// Genuine replacement char at the truncation point survives.
+	got, err = validateExtractedPDFText("caf�", true)
+	if err != nil || got != "caf�" {
+		t.Errorf("replacement char = %q, %v", got, err)
+	}
+}
+
+func TestTruncateDocumentTextRuneBoundary(t *testing.T) {
+	text := strings.Repeat("é", 1000) // 2 bytes each
+	got := truncateDocumentText(text, 101)
+	if !utf8.ValidString(got) || len(got) > 101 || !strings.HasSuffix(got, documentTruncationMarker) {
+		t.Errorf("truncate = %d bytes valid=%v", len(got), utf8.ValidString(got))
+	}
+}
+
+func TestOpenDocumentArchiveEntryCap(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for i := 0; i <= maxDocumentArchiveEntries; i++ {
+		w, err := zw.Create(fmt.Sprintf("entry-%d.xml", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("<x/>")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openDocumentArchive(buf.Bytes()); err == nil {
+		t.Fatal("archive over entry cap accepted")
+	}
+}

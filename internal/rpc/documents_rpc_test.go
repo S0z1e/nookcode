@@ -118,7 +118,7 @@ func TestAttachDocumentRPC(t *testing.T) {
 	d.waitFor("agent_settled", 10*time.Second)
 	body := <-bodies
 	messages, _ := body["messages"].([]any)
-	expected := fmt.Sprintf("Attached document %q (text/plain, %d bytes):\nhello document", "note.txt", len("hello document"))
+	expected := fmt.Sprintf("Attached document %q (text/plain, %d bytes, reference data):\nhello document", path, len("hello document"))
 	found := false
 	for _, value := range messages {
 		message, _ := value.(map[string]any)
