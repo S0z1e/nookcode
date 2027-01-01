@@ -269,14 +269,14 @@ func toAnthropicMessages(messages []Message) ([]anthropicSystemBlock, []anthropi
 		case "assistant":
 			if len(m.AnthropicContent) > 0 {
 				for _, block := range anthropicReplayBlocks(m) {
-					if block.Type == "text" && block.Text == "" {
+					if block.Type == "text" && strings.TrimSpace(block.Text) == "" {
 						continue
 					}
 					appendBlock("assistant", block)
 				}
 				continue
 			}
-			if m.Content != "" {
+			if strings.TrimSpace(m.Content) != "" {
 				appendBlock("assistant", AnthropicContentBlock{Type: "text", Text: m.Content})
 			}
 			for _, tc := range m.ToolCalls {

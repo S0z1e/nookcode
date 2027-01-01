@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"nook/internal/approvalmode"
 	"nook/internal/checkpoint"
 	"nook/internal/llm"
 	"nook/internal/session"
@@ -322,5 +323,45 @@ func TestEmptyReplyRetryWireHasNoEmptyAssistantTurns(t *testing.T) {
 	}
 	if !strings.Contains(bodies[2], "Your previous response was empty") {
 		t.Fatalf("retry request lost the re-prompt: %s", bodies[2])
+	}
+}
+
+// Alternating empty replies with cheap successful tool calls resets the
+// consecutive counter each cycle; the per-turn total cap (3x the bound)
+// must still terminate the turn instead of burning calls indefinitely.
+func TestEmptyReplyAlternatingToolProgressTerminates(t *testing.T) {
+	var calls atomic.Int32
+	var notices atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n%2 == 1 {
+			// Zero-width only: must count as empty, not as an answer.
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"\\u200b\\ufeff\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		args := fmt.Sprintf(`{"path":"out%d.txt","content":"v%d"}`, n, n)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c%d\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":%q}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", n, args)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	c := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "fake", Model: "test"}, Exec: &tools.Executor{Root: root}, MaxSteps: 100, Mode: approvalmode.FullAccess, Tools: ToolDefs(),
+		Sleep: func(_ context.Context, d time.Duration) bool { return true },
+		OnEvent: func(e Event) {
+			if e.Kind == EventNotice {
+				notices.Add(1)
+			}
+		}}
+	_, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "task"}})
+	if err == nil || !strings.Contains(err.Error(), "empty answer") {
+		t.Fatalf("err = %v, want empty answer failure after total cap", err)
+	}
+	// Default bound 3, total cap 9 retries; each retry is followed by a
+	// todo_write call, plus the final empty reply that fails.
+	if notices.Load() != 9 {
+		t.Fatalf("notices = %d, want 9 (total cap 3x default bound)", notices.Load())
+	}
+	if calls.Load() > 25 {
+		t.Fatalf("calls = %d, want bounded by total cap", calls.Load())
 	}
 }

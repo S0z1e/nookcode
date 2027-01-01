@@ -169,7 +169,7 @@ func toResponsesInput(messages []Message) (string, []any) {
 			}
 			input = append(input, responsesInputMessage{Role: "user", Content: parts})
 		case "assistant":
-			if m.Content != "" {
+			if strings.TrimSpace(m.Content) != "" {
 				input = append(input, responsesInputMessage{
 					Role:    "assistant",
 					Content: []any{responsesInputTextPart{Type: "output_text", Text: m.Content}},

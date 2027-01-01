@@ -161,7 +161,7 @@ func toGeminiContents(messages []Message) (*geminiContent, []geminiContent) {
 				appendPart("user", geminiPart{Text: text})
 			}
 		case "assistant":
-			if m.Content != "" {
+			if strings.TrimSpace(m.Content) != "" {
 				appendPart("model", geminiPart{Text: m.Content})
 			}
 			for _, tc := range m.ToolCalls {

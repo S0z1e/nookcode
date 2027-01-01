@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"nook/internal/llm"
 )
@@ -80,12 +81,18 @@ func (t *taskRun) settleRefusalOrEmpty(assistant llm.Message, canContinue bool) 
 		_, _, err := t.fail(TerminalError, fmt.Errorf("%s", message))
 		return true, true, false, err
 	}
-	if strings.TrimSpace(t.lastText) != "" {
+	if !isEmptyReplyText(t.lastText) {
 		return false, false, false, nil
 	}
 	maxRetries := t.c.effectiveEmptyReplyRetries()
-	if canContinue && t.emptyReplyRetries < maxRetries {
+	// Per-turn total cap (3x the consecutive bound) that tool progress does
+	// not reset: alternating empty replies with cheap successful tool calls
+	// would otherwise reset the consecutive counter forever and burn a
+	// full-context model call per cycle. 3x still allows several genuine
+	// recoveries across real progress within one turn.
+	if canContinue && t.emptyReplyRetries < maxRetries && t.emptyReplyTotal < maxRetries*3 {
 		t.emptyReplyRetries++
+		t.emptyReplyTotal++
 		// In-memory only: never persisted (see emptyReplyRetryKind).
 		t.msgs = append(t.msgs, llm.Message{Role: "user", Kind: emptyReplyRetryKind, Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."})
 		if !t.c.waitEmptyReplyRetry(t.ctx, t.emptyReplyRetries, maxRetries) {
@@ -96,4 +103,12 @@ func (t *taskRun) settleRefusalOrEmpty(assistant llm.Message, canContinue bool) 
 	}
 	_, _, err = t.fail(TerminalError, errors.New("model returned an empty answer without tool calls"))
 	return true, true, false, err
+}
+
+// isEmptyReplyText reports whether reply text carries no visible content:
+// whitespace plus zero-width/BOM runes a model can emit to look non-empty.
+func isEmptyReplyText(s string) bool {
+	return strings.TrimFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff'
+	}) == ""
 }

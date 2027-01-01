@@ -151,3 +151,27 @@ func TestChatWireMessagesDropEmptyAssistantTurns(t *testing.T) {
 		t.Fatalf("tool pairing broken: %+v", wire)
 	}
 }
+
+// Whitespace-only assistant turns (manufactured by empty-reply retries)
+// must not reach any provider wire, matching the Chat conversion.
+func TestWhitespaceAssistantDroppedOnAllWires(t *testing.T) {
+	msgs := []Message{{Role: "user", Content: "task"}, {Role: "assistant", Content: "   "}, {Role: "user", Content: "continue"}}
+	_, anthropic := toAnthropicMessages(msgs)
+	for _, m := range anthropic {
+		if m.Role == "assistant" {
+			t.Fatalf("anthropic kept whitespace assistant: %+v", anthropic)
+		}
+	}
+	_, gemini := toGeminiContents(msgs)
+	for _, c := range gemini {
+		if c.Role == "model" {
+			t.Fatalf("gemini kept whitespace assistant: %+v", gemini)
+		}
+	}
+	_, responses := toResponsesInput(msgs)
+	for _, item := range responses {
+		if m, ok := item.(responsesInputMessage); ok && m.Role == "assistant" {
+			t.Fatalf("responses kept whitespace assistant: %v", responses)
+		}
+	}
+}

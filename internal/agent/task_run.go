@@ -33,6 +33,7 @@ type taskRun struct {
 	lastText          string
 	stopBlocks        int
 	emptyReplyRetries int
+	emptyReplyTotal   int
 	warnOnDoomLoop    bool
 	prefetch          *readOnlyPrefetch
 }

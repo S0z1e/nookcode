@@ -233,7 +233,9 @@ default.
 disables; range `0`–`5`) bounds extra re-prompts when the model returns a
 completed non-refusal response with empty text and no tool calls. Retries
 wait a fixed 500ms, emit a `notice` event before each wait, and reset on
-tool progress and on a new user turn. A structured refusal (a `refusal`
+tool progress and on a new user turn. A per-turn total cap of three times
+`emptyReplyRetries` also applies and does not reset on tool progress, so
+alternating empty replies with cheap tool calls cannot retry indefinitely. A structured refusal (a `refusal`
 payload, or a `refusal` / `content_filter` finish reason) still fails
 immediately without retry — plain refusal text is a normal answer — and at
 the hard step cap an empty reply fails as an empty answer instead of
