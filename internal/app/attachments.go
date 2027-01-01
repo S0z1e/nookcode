@@ -159,13 +159,17 @@ func (a *App) checkAttachmentContext(task llm.Message) error {
 	if a.Cfg == nil {
 		return nil
 	}
-	return a.checkAttachmentContextWithLimit(task, a.Cfg.ContextLimit)
+	outputLimit := 0
+	if a.Cfg.Client != nil {
+		outputLimit = a.Cfg.Client.OutputTokenLimit()
+	}
+	return a.checkAttachmentContextWithLimit(task, a.Cfg.ContextLimit, outputLimit)
 }
 
 // checkAttachmentContextWithLimit vets a candidate pending set against a
-// context limit, which may be a prospective model-switch target rather than
-// the current window.
-func (a *App) checkAttachmentContextWithLimit(task llm.Message, limit int) error {
+// context limit and output reservation, which may be a prospective
+// model-switch target rather than the current window.
+func (a *App) checkAttachmentContextWithLimit(task llm.Message, limit, outputLimit int) error {
 	hasFiles := len(task.Files) > 0
 	hasDocs := len(task.Documents) > 0
 	if (!hasFiles && !hasDocs && len(task.Images) == 0) || a.Cfg == nil || limit <= 0 {
@@ -186,7 +190,7 @@ func (a *App) checkAttachmentContextWithLimit(task llm.Message, limit int) error
 		estimate.Content = strings.Join(parts, "\n\n")
 		task = estimate
 	}
-	if a.Cfg.FreshTurnFitsWithLimit(task, a.turnContext(""), limit) {
+	if a.Cfg.FreshTurnFitsWithLimit(task, a.turnContext(""), limit, outputLimit) {
 		return nil
 	}
 	if hasDocs {

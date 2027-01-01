@@ -218,6 +218,10 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 		}
 	}
 	contextLimit := resolveContextLimit(a.contextLimitOverride, mdl, cfg)
+	// Build the target client before vetting pending attachments so the
+	// precheck uses the target model's output reservation; it is only
+	// installed after every check passes.
+	targetClient := buildLLMClient(provName, mdl, apiMode, baseURL, apiKey, headers, cfg, contextLimit, a.sessionID())
 	// Pending documents were vetted against the old window; switching to a
 	// smaller one must not wedge every later turn on the budget check. (Files
 	// and images keep the historical switch-then-recheck-at-turn behaviour;
@@ -226,11 +230,11 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 		if err := a.checkAttachmentContextWithLimit(llm.Message{
 			Role: "user", Kind: "task",
 			Images: pending.images, Files: pending.files, Documents: pending.documents,
-		}, contextLimit); err != nil {
+		}, contextLimit, targetClient.OutputTokenLimit()); err != nil {
 			return "", "", "", fmt.Errorf("cannot switch to model %q: %w (clear pending attachments first)", mdl.ID, err)
 		}
 	}
-	a.Cfg.Client = buildLLMClient(provName, mdl, apiMode, baseURL, apiKey, headers, cfg, contextLimit, a.sessionID())
+	a.Cfg.Client = targetClient
 	if a.Cfg.Exec != nil {
 		a.Cfg.Exec.ImageInput = imageInput
 	}

@@ -541,16 +541,19 @@ func (c *Config) FreshTurnFits(task, turnContext llm.Message) bool {
 }
 
 // FreshTurnFitsWithLimit is FreshTurnFits against a prospective context
-// limit, for vetting a model switch before it is applied: pending
-// attachments that fit the current window must not wedge every later turn
-// after switching to a smaller one.
-func (c *Config) FreshTurnFitsWithLimit(task, turnContext llm.Message, limit int) bool {
+// limit and output reservation, for vetting a model switch before it is
+// applied: pending attachments that fit the current window must not wedge
+// every later turn after switching to a smaller one. outputLimit must be
+// the target model's reservation, not the current client's: switching to
+// a larger-output model shrinks the input budget even at the same window,
+// and switching to a smaller-output one grows it.
+func (c *Config) FreshTurnFitsWithLimit(task, turnContext llm.Message, limit, outputLimit int) bool {
 	if limit <= 0 {
 		return true
 	}
 	budget := CompactTrigger(limit)
-	if c.Client != nil {
-		budget = min(budget, limit-c.Client.OutputTokenLimit())
+	if outputLimit > 0 {
+		budget = min(budget, limit-outputLimit)
 	}
 	msgs := []llm.Message{task, turnContext}
 	if !slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {

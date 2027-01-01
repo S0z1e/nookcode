@@ -107,7 +107,7 @@ func TestLoadDocumentSharedStringsEntryCapDegradesToBinary(t *testing.T) {
 func TestExtractSharedStringsRetainedByteCap(t *testing.T) {
 	entry := "<si><t>" + strings.Repeat("x", officeTextCollectLimit) + "</t></si>"
 	shared := "<sst>" + strings.Repeat(entry, maxSharedStringBytes/officeTextCollectLimit+1) + "</sst>"
-	if _, err := extractSharedStrings(strings.NewReader(shared)); err == nil {
+	if _, err := extractSharedStrings(strings.NewReader(shared), nil); err == nil {
 		t.Fatal("shared strings over retained byte cap accepted")
 	}
 }

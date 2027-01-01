@@ -765,18 +765,18 @@ func replayTranscript(f io.Reader, expectedOutputID string) ([]llm.Message, erro
 					Messages []llm.Message `json:"messages"`
 				}
 				if err := json.Unmarshal(line, &checkpoint); err == nil && checkpoint.Messages != nil {
-					msgs = checkpoint.Messages
+					msgs = sanitizeReplayMessages(checkpoint.Messages)
 					return
 				}
 			}
 			if m.Role == compactMarkerRole && m.Content != "" {
 				m.Role = "user"
 				m.Kind = "summary"
-				msgs = append(msgs, m)
+				msgs = append(msgs, sanitizeReplayMessage(m))
 			}
 			return
 		}
-		msgs = append(msgs, m)
+		msgs = append(msgs, sanitizeReplayMessage(m))
 	})
 	if err != nil {
 		return nil, err
