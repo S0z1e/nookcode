@@ -28,6 +28,16 @@ import (
 )
 
 type App struct {
+	// mu guards the mutable session state below that ReloadPlugins,
+	// SetTeamMode, SwitchModel, SetContextLimit and SetToolMode swap
+	// while other goroutines may read it (REPL, RPC queries, embedded
+	// callers): Plugins, allTools, baseSystem, toolMode,
+	// pendingReminder, Provider, Model, ContextLimit and
+	// contextLimitOverride. RPC workControl serializes the official
+	// entry points, but the public API must not rely on that. Readers
+	// outside this package use PluginRegistry/ToolMode/TeamMode/
+	// StatusSnapshot; never hold mu across a turn or a hook call.
+	mu                   sync.RWMutex
 	WorkspaceTrusted     bool
 	Cfg                  *agent.Config
 	Store                *session.Store
@@ -53,6 +63,8 @@ type App struct {
 	PendingImages []llm.Image
 	PendingFiles  []llm.TextAttachment
 	// Plugins is the loaded plugin registry (nil = none loaded).
+	// Guarded by mu after Setup publishes the App; read it through
+	// PluginRegistry.
 	Plugins *plugins.Registry
 	// Hooks runs optional declarative shell hooks configured in config.json.
 	Hooks *hooks.Runner
@@ -120,12 +132,15 @@ func (a *App) FindModel(modelID string) (string, bool) {
 	if a.Config == nil || modelID == "" {
 		return "", false
 	}
+	a.mu.RLock()
+	current := a.Provider
+	a.mu.RUnlock()
 	names := make([]string, 0, len(a.Config.Providers))
-	if a.Provider != "" {
-		names = append(names, a.Provider)
+	if current != "" {
+		names = append(names, current)
 	}
 	for _, n := range a.Config.ProviderNames() {
-		if n != a.Provider {
+		if n != current {
 			names = append(names, n)
 		}
 	}
@@ -156,8 +171,17 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 	}
 	cfg := a.Config
 	searchOtherProviders := provider == "" && model != ""
+	a.mu.RLock()
+	currentProvider := a.Provider
+	pendingImages := len(a.PendingImages)
+	contextLimitOverride := a.contextLimitOverride
+	currentAPI := ""
+	if a.Cfg.Client != nil {
+		currentAPI = a.Cfg.Client.API
+	}
+	a.mu.RUnlock()
 	if provider == "" {
-		provider = a.Provider
+		provider = currentProvider
 	}
 	prov, ok := cfg.Select(provider)
 	if !ok {
@@ -187,10 +211,7 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 	if mdl.ID == "" {
 		return "", "", "", fmt.Errorf("provider %q: no model configured (set \"model\" or add a \"models\" entry)", provName)
 	}
-	apiMode := ""
-	if a.Cfg.Client != nil {
-		apiMode = a.Cfg.Client.API
-	}
+	apiMode := currentAPI
 	if mdl.API != "" {
 		m, err := config.NormalizeAPI(mdl.API)
 		if err != nil {
@@ -203,16 +224,23 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 		return "", "", "", err
 	}
 	imageInput := slices.Contains(mdl.Input, "image")
-	if !imageInput && len(a.PendingImages) > 0 {
-		return "", "", "", fmt.Errorf("cannot switch to text-only model %q while %d image(s) are pending", mdl.ID, len(a.PendingImages))
+	if !imageInput && pendingImages > 0 {
+		return "", "", "", fmt.Errorf("cannot switch to text-only model %q while %d image(s) are pending", mdl.ID, pendingImages)
 	}
 	if check != nil {
 		if err := check(mdl); err != nil {
 			return "", "", "", err
 		}
 	}
-	contextLimit := resolveContextLimit(a.contextLimitOverride, mdl, cfg)
-	a.Cfg.Client = buildLLMClient(provName, mdl, apiMode, baseURL, apiKey, headers, cfg, contextLimit, a.sessionID())
+	contextLimit := resolveContextLimit(contextLimitOverride, mdl, cfg)
+	client := buildLLMClient(provName, mdl, apiMode, baseURL, apiKey, headers, cfg, contextLimit, a.sessionID())
+	// Commit under mu so concurrent switches and snapshot readers
+	// never observe a torn Provider/Model/ContextLimit set. The
+	// agent loop still reads Cfg.Client directly, so swapping the
+	// client mid-turn remains the caller's serialization duty (RPC
+	// workControl); mu only makes App-level state consistent.
+	a.mu.Lock()
+	a.Cfg.Client = client
 	if a.Cfg.Exec != nil {
 		a.Cfg.Exec.ImageInput = imageInput
 	}
@@ -220,12 +248,13 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 	a.Provider = provName
 	a.ContextLimit = contextLimit
 	a.Cfg.ContextLimit = contextLimit
-	a.Cfg.ResetPromptTokenState()
 	if _, ok := cfg.Providers[provName]; ok {
 		a.Cfg.ProviderName = provName
 	} else {
 		a.Cfg.ProviderName = ""
 	}
+	a.Cfg.ResetPromptTokenState()
+	a.mu.Unlock()
 	return provName, mdl.ID, apiMode, nil
 }
 
@@ -251,6 +280,7 @@ func (a *App) SetContextLimit(n int) error {
 	if n < 0 {
 		return fmt.Errorf("context_window must be >= 0 (got %d)", n)
 	}
+	a.mu.Lock()
 	a.contextLimitOverride = n
 	contextLimit := resolveContextLimit(n, a.Model, a.Config)
 	prev := a.ContextLimit
@@ -259,6 +289,7 @@ func (a *App) SetContextLimit(n int) error {
 	if a.Cfg.Client != nil {
 		a.Cfg.Client.MaxTokens = resolveMaxTokens(a.Model, a.Config, contextLimit)
 	}
+	a.mu.Unlock()
 	if contextLimit > prev {
 		a.Cfg.ResetCompactThrash()
 	}
@@ -276,7 +307,12 @@ func (a *App) SetApprovalMode(mode string) error {
 
 // ToolMode returns the loop's active tool policy (agent.ToolModeDefault or ToolModePlan).
 func (a *App) ToolMode() agent.ToolMode {
-	if a == nil || a.toolMode == "" {
+	if a == nil {
+		return agent.ToolModeDefault
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.toolMode == "" {
 		return agent.ToolModeDefault
 	}
 	return a.toolMode
@@ -285,6 +321,51 @@ func (a *App) ToolMode() agent.ToolMode {
 // TeamMode reports whether opt-in team coordination tools are currently loaded.
 func (a *App) TeamMode() bool {
 	return a != nil && a.teamMode.Load()
+}
+
+// PluginRegistry returns the current plugin registry snapshot
+// (nil = none loaded), safe against a concurrent ReloadPlugins.
+func (a *App) PluginRegistry() *plugins.Registry {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.Plugins
+}
+
+// AllTools returns a copy of the current eager tool list, safe
+// against concurrent ReloadPlugins/SetTeamMode.
+func (a *App) AllTools() []llm.ToolDef {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return slices.Clone(a.allTools)
+}
+
+// ContextLimitSnapshot returns the current context window in tokens.
+func (a *App) ContextLimitSnapshot() int {
+	if a == nil {
+		return 0
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ContextLimit
+}
+
+// currentModel returns the resolved model entry snapshot.
+func (a *App) currentModel() config.Model {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.Model
+}
+
+func (a *App) clearPendingReminder() {
+	a.mu.Lock()
+	a.pendingReminder = ""
+	a.mu.Unlock()
 }
 
 func isTeamToolName(name string) bool {
@@ -299,7 +380,14 @@ func isTeamToolName(name string) bool {
 // SetTeamMode dynamically attaches or detaches tools.TeamToolDefs() so normal
 // single-agent sessions pay zero token/context overhead until /team on (or -team).
 func (a *App) SetTeamMode(enabled bool) {
-	if a == nil || a.teamMode.Load() == enabled {
+	if a == nil {
+		return
+	}
+	// mu makes the check-then-store atomic: concurrent toggles
+	// cannot double-append team tools or lose each other's update.
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.teamMode.Load() == enabled {
 		return
 	}
 	a.teamMode.Store(enabled)
@@ -311,7 +399,7 @@ func (a *App) SetTeamMode(enabled bool) {
 	}
 	a.allTools = filtered
 	if a.Cfg != nil {
-		a.Cfg.Tools = a.allTools
+		a.Cfg.SetEagerTools(a.allTools)
 	}
 }
 
@@ -320,20 +408,25 @@ func (a *App) SetToolMode(m agent.ToolMode) error {
 	if !m.Valid() {
 		return fmt.Errorf("unknown tool mode %q (want default or plan)", string(m))
 	}
-	if m == a.ToolMode() {
+	a.mu.Lock()
+	if m == a.toolMode || (a.toolMode == "" && m == agent.ToolModeDefault) {
+		a.mu.Unlock()
 		return nil
 	}
 	a.toolMode = m
+	a.pendingReminder = agent.ReminderFor(m)
+	a.mu.Unlock()
 	if a.Cfg != nil {
 		a.Cfg.SetToolMode(m)
 	}
-	a.pendingReminder = agent.ReminderFor(m)
 	return nil
 }
 
 func (a *App) resetToolMode() {
+	a.mu.Lock()
 	a.toolMode = agent.ToolModeDefault
 	a.pendingReminder = ""
+	a.mu.Unlock()
 	if a.Cfg != nil {
 		a.Cfg.SetToolMode(agent.ToolModeDefault)
 	}
@@ -348,8 +441,11 @@ func (a *App) sessionID() string {
 
 func (a *App) turnContext(contrib string) llm.Message {
 	parts := []string{fmt.Sprintf("[harness turn context]\nTool mode: %s.", a.ToolMode())}
-	if a.pendingReminder != "" {
-		parts = append(parts, a.pendingReminder)
+	a.mu.RLock()
+	reminder := a.pendingReminder
+	a.mu.RUnlock()
+	if reminder != "" {
+		parts = append(parts, reminder)
 	}
 	if contrib != "" {
 		parts = append(parts, contrib)
@@ -359,10 +455,10 @@ func (a *App) turnContext(contrib string) llm.Message {
 
 func (a *App) fireSessionEvents(oldID, newID string) {
 	ctx := context.Background()
-	if a.Plugins != nil {
-		a.Plugins.RunSessionStartHooks(ctx, newID)
+	if reg := a.PluginRegistry(); reg != nil {
+		reg.RunSessionStartHooks(ctx, newID)
 		if oldID != "" && oldID != newID {
-			a.Plugins.RunSessionSwitchHooks(ctx, newID, oldID)
+			reg.RunSessionSwitchHooks(ctx, newID, oldID)
 		}
 	}
 	if a.Hooks != nil {
@@ -518,8 +614,8 @@ func (a *App) RenameSession(oldID, newID string) error {
 	if current && a.Cfg != nil && a.Cfg.Client != nil {
 		a.Cfg.Client.PromptCacheKey = newID
 	}
-	if a.Plugins != nil {
-		a.Plugins.RunSessionRenameHooks(context.Background(), newID, oldID)
+	if reg := a.PluginRegistry(); reg != nil {
+		reg.RunSessionRenameHooks(context.Background(), newID, oldID)
 	}
 	return nil
 }

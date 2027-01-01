@@ -57,7 +57,7 @@ func (t *taskRun) maybeStartReadOnlyPrefetch(calls []llm.ToolCall, start int) {
 		}
 		t.stopReadOnlyPrefetch()
 	}
-	if len(calls)-start < 2 || t.c.Exec == nil || t.c.Exec.Plugins != nil || t.c.Exec.Hooks != nil {
+	if len(calls)-start < 2 || t.c.Exec == nil || t.c.Exec.PluginsSnapshot() != nil || t.c.Exec.Hooks != nil {
 		return
 	}
 	batchEnd := start

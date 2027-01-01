@@ -460,17 +460,30 @@ Events (stdout):
   outage still has its own notice with the session ID it had at the time.
 
 Transient LLM failures are retried, not fatal: a failed LLM call is
-retried up to 4 attempts in total (the first attempt plus up to 3
-retries) when the failure is transient — HTTP 403, 429, 500, 502,
-503 or 504, a dropped connection, or a stream cut off mid-reply —
-with exponential backoff of 2s, 4s, 8s (a provider
-`Retry-After` header replaces the backoff, capped at 60s). 401 and
-other 4xx are never retried. A cut-off stream is retried too: the
-partial reply is discarded first (a `step_discard` event tells the
-GUI to drop it), so streamed text is never duplicated. Only a
-completed message is never replayed: once the done message has
-arrived, a later error ends the turn instead. A turn that still fails reports
-`(after 4 attempts)` in the step error.
+retried up to `maxLLMAttempts` attempts in total (default 4, configurable
+1–20; see [configuration](configuration.md)) when the failure is
+transient — HTTP 403, 408, 429, 500, 502, 503, 504 or 529, a dropped
+connection, or a stream cut off mid-reply — with exponential backoff of
+2s, 4s, 8s, 16s (capped at 16s; a provider `Retry-After`/`retry-after-ms`
+header raises the delay to `min(max(retryAfter, backoff), 60s)`).
+Hard quota/billing exhaustion (e.g. `insufficient_quota`, `credit
+balance`) and 401/other non-transient 4xx are never retried; DNS
+"no such host" caps the step at 4 attempts and a refused TCP dial at 2
+attempts (one retry), whatever `maxLLMAttempts` says — the budget only
+ever shrinks within a step, so alternating failure classes cannot raise
+it again. Cumulative retry sleep is capped at 3 minutes per step; a
+retry that would exceed it fails with `retry wait budget exceeded`
+instead of sleeping on. The whole turn additionally shares one budget
+across steps: at most one attempt per allowed step plus 40 extra
+attempts (90 provider calls at the default 50-step cap) and 10 minutes
+of cumulative retry sleep, failing with `turn LLM attempt budget
+exceeded` / `turn retry wait budget exceeded` past that. A cut-off stream
+is retried too: the partial reply is discarded first (a `step_discard`
+event tells the GUI to drop it), so streamed text is never duplicated.
+Only a completed message is never replayed: once the done message has
+arrived, a later error ends the turn instead. A turn that still fails
+reports the attempts used, e.g. `(after 4 attempts)` at the default
+budget, in the step error.
 - `agent_settled` has separate `reason` (why the turn stopped) and optional
   `outcome` (a task result). `end_turn` alone does not assert completion and
   normally omits `outcome`. A configured required-verification policy reports

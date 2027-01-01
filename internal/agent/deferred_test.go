@@ -56,7 +56,7 @@ func TestSearchDeferredToolsAndUnwrapProxy(t *testing.T) {
 		},
 	}
 
-	res, err := cfg.searchDeferredTools(`{"query":"sql","limit":5}`)
+	res, _, err := cfg.searchDeferredTools(`{"query":"sql","limit":5}`)
 	if err != nil {
 		t.Fatalf("searchDeferredTools error: %v", err)
 	}

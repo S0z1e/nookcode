@@ -26,8 +26,11 @@ type serverToolLister interface {
 }
 
 // parentTools is everything the parent can call, deferred tools included.
+// One toolLists snapshot, so a concurrent reload cannot splice the eager
+// list of one registry generation onto the deferred list of another.
 func (c *Config) parentTools() []llm.ToolDef {
-	return append(slices.Clone(c.Tools), c.DeferredTools...)
+	eager, deferred := c.toolLists()
+	return append(slices.Clone(eager), deferred...)
 }
 
 // agentMCPTools returns the tools of the servers the type names that the parent

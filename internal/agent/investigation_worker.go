@@ -288,7 +288,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		if err != nil {
 			return failedInvestigation("error", err)
 		}
-		executor.Plugins = reg
+		executor.SetPlugins(reg)
 	}
 	if s.HTTPTimeout != nil {
 		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout, Transport: p}
@@ -378,8 +378,8 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		}
 	}
 	result.Unfinished = unfinishedReport(answer)
-	if executor.Plugins != nil && ctx.Err() == nil {
-		answer = executor.Plugins.RunToolResultHooks(ctx, s.Invocation.ToolName, s.Invocation.Arguments, answer, runErr)
+	if plugins := executor.PluginsSnapshot(); plugins != nil && ctx.Err() == nil {
+		answer = plugins.RunToolResultHooks(ctx, s.Invocation.ToolName, s.Invocation.Arguments, answer, runErr)
 	}
 	answer = strings.ToValidUTF8(answer, "\uFFFD")
 	result.Report.Result = textutil.Prefix(answer, session.MaxSubtaskResultBytes)

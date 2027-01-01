@@ -72,7 +72,7 @@ func subtaskRefID(ref string) string {
 // delivered in team mode and no other subtask is running. It returns "" when
 // the board needs nothing from the lead.
 func (c *Config) teamWaitingHint(finishedID string) string {
-	if c == nil || c.Session == nil || !toolOffered(c.Tools, tools.TeamTaskTool) {
+	if c == nil || c.Session == nil || !toolOffered(c.eagerTools(), tools.TeamTaskTool) {
 		return ""
 	}
 	for _, st := range c.Subtasks() {

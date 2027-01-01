@@ -97,10 +97,10 @@ func (r *Runner) recordUsage(u llm.Usage) {
 
 // RunCommand runs one plugin command by name and returns its output text.
 func (r *Runner) RunCommand(ctx context.Context, name, args string) (string, error) {
-	if r.App.Plugins == nil {
+	if r.App.PluginRegistry() == nil {
 		return "", fmt.Errorf("no plugins loaded")
 	}
-	return r.App.Plugins.CallCommand(ctx, name, args)
+	return r.App.PluginRegistry().CallCommand(ctx, name, args)
 }
 
 // ClearHistory records the clear point before dropping the current history.
@@ -202,14 +202,14 @@ func (r *Runner) prepareInput() error {
 // When no context hooks are registered, it avoids WithoutHistoricalGuidance
 // and double-copying history.
 func (r *Runner) prepareTurnHistory(ctx context.Context, userMsg llm.Message) (llm.Message, []llm.Message) {
-	hasContextHooks := r.App.Plugins != nil && r.App.Plugins.HasContextHooks()
+	hasContextHooks := r.App.PluginRegistry() != nil && r.App.PluginRegistry().HasContextHooks()
 	var base []llm.Message
 	if hasContextHooks {
 		cand := make([]llm.Message, len(r.App.History)+1)
 		copy(cand, r.App.History)
 		cand[len(r.App.History)] = userMsg
 		hookInput := agent.WithoutHistoricalGuidance(cand)
-		hookOutput := r.App.Plugins.RunContextHooks(ctx, r.App.sessionID(), string(r.App.ToolMode()), hookInput)
+		hookOutput := r.App.PluginRegistry().RunContextHooks(ctx, r.App.sessionID(), string(r.App.ToolMode()), hookInput)
 		if !sameMessageSlice(hookInput, hookOutput) {
 			base = agent.WithoutHistoricalGuidance(hookOutput)
 		} else {
@@ -217,8 +217,8 @@ func (r *Runner) prepareTurnHistory(ctx context.Context, userMsg llm.Message) (l
 		}
 	}
 	contrib := ""
-	if r.App.Plugins != nil {
-		contrib = r.App.Plugins.RunBeforeAgentStartHooks(ctx, r.App.sessionID(), string(r.App.ToolMode()))
+	if r.App.PluginRegistry() != nil {
+		contrib = r.App.PluginRegistry().RunBeforeAgentStartHooks(ctx, r.App.sessionID(), string(r.App.ToolMode()))
 	}
 	turnContext := r.App.turnContext(contrib)
 	if !hasContextHooks {
@@ -268,7 +268,7 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 		r.Print("[error] %v", r.LastErr)
 		return
 	}
-	r.App.pendingReminder = ""
+	r.App.clearPendingReminder()
 	r.App.History = append(r.App.History, turnContext)
 	r.Turns++
 	if r.App.Undo != nil {
@@ -477,8 +477,8 @@ func (r *Runner) printAutoCompact() {
 
 func (r *Runner) compactHistory(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
 	var extras []string
-	if r.App.Plugins != nil {
-		extras = r.App.Plugins.RunSessionBeforeCompactHooks(ctx, r.App.sessionID(), len(history))
+	if r.App.PluginRegistry() != nil {
+		extras = r.App.PluginRegistry().RunSessionBeforeCompactHooks(ctx, r.App.sessionID(), len(history))
 	}
 	return r.App.Cfg.Summarize(ctx, history, extras)
 }

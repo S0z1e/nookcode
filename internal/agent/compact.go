@@ -97,17 +97,17 @@ func (c *Config) ContextTokens(msgs []llm.Message) (int, bool) {
 		return 0, true
 	}
 	view := c.promptView(c.requestMessagesForEstimate(msgs))
-	return c.projectTokensWithSource(estimatePromptTokens(view, c.Tools))
+	return c.projectTokensWithSource(estimatePromptTokens(view, c.eagerTools()))
 }
 
 func (c *Config) needsCompact(msgs []llm.Message) bool {
-	return c.contextTokens(c.promptView(msgs), c.Tools) >= c.contextBudget()
+	return c.contextTokens(c.promptView(msgs), c.eagerTools()) >= c.contextBudget()
 }
 
 type checkpointPreparation struct {
 	guidance *guidanceTurn
-	// The grace call keeps c.Tools immutable for cache stability; its closing
-	// instruction still counts against the prompt budget alongside c.Tools,
+	// The grace call keeps the eager tool list immutable for cache stability; its closing
+	// instruction still counts against the prompt budget alongside the eager tools,
 	// without being saved in the transcript.
 	closing *llm.Message
 	// skipFork disables the prefix-preserving forked summary call when the live
@@ -116,7 +116,7 @@ type checkpointPreparation struct {
 }
 
 func (p *checkpointPreparation) tools(c *Config) []llm.ToolDef {
-	return c.Tools
+	return c.eagerTools()
 }
 
 func (p *checkpointPreparation) apply(ctx context.Context, c *Config, candidate []llm.Message, defs []llm.ToolDef) ([]llm.Message, error) {
@@ -537,7 +537,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 // FreshTurnFits checks whether a task and its turn context fit with the
 // current system prompt and tools, before adding any conversation history.
 func (c *Config) FreshTurnFits(task, turnContext llm.Message) bool {
-	return c.checkpointContextFits([]llm.Message{task, turnContext}, c.Tools)
+	return c.checkpointContextFits([]llm.Message{task, turnContext}, c.eagerTools())
 }
 
 func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) bool {
@@ -550,7 +550,7 @@ func (c *Config) checkpointContextFitsBudget(msgs []llm.Message, defs []llm.Tool
 	}
 	request := msgs
 	if !slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
-		request = append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
+		request = append([]llm.Message{{Role: "system", Content: c.systemPrompt() + verificationInstructions(c.Verification)}}, msgs...)
 	}
 	return estimatePromptTokens(c.promptView(request), defs) < budget
 }
@@ -565,10 +565,10 @@ func (c *Config) requestMessagesForEstimate(msgs []llm.Message) []llm.Message {
 	if slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
 		return msgs
 	}
-	if c.System == "" && c.Verification == nil {
+	if c.systemPrompt() == "" && c.Verification == nil {
 		return msgs
 	}
-	return append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
+	return append([]llm.Message{{Role: "system", Content: c.systemPrompt() + verificationInstructions(c.Verification)}}, msgs...)
 }
 
 func (c *Config) commitCheckpointWithStats(msgs []llm.Message, usage llm.Usage, archiveName string, defs []llm.ToolDef, stats CompactStats, started time.Time) ([]llm.Message, llm.Usage, error) {

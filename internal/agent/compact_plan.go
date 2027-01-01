@@ -43,8 +43,8 @@ func (c *Config) planCompaction(msgs []llm.Message, keepTask bool) (*compactionP
 		}
 	}
 	beforeView := c.promptView(c.requestMessagesForEstimate(msgs))
-	p.beforeTokens = c.contextTokens(beforeView, c.Tools)
-	p.beforeParts = estimateCompactBreakdown(beforeView, c.Tools)
+	p.beforeTokens = c.contextTokens(beforeView, c.eagerTools())
+	p.beforeParts = estimateCompactBreakdown(beforeView, c.eagerTools())
 	sources, err := c.checkpointSources(p.history)
 	if err != nil {
 		return nil, fmt.Errorf("load compaction sources: %w", err)
@@ -217,7 +217,7 @@ func (c *Config) compactWithModel(ctx context.Context, p *compactionPlan, prepar
 		if len(p.system) > 0 {
 			livePrefix = append(livePrefix, p.system...)
 		} else {
-			livePrefix = append(livePrefix, llm.Message{Role: "system", Content: c.System + verificationInstructions(c.Verification)})
+			livePrefix = append(livePrefix, llm.Message{Role: "system", Content: c.systemPrompt() + verificationInstructions(c.Verification)})
 		}
 		livePrefix = append(livePrefix, p.history...)
 		if !p.keepTask {
@@ -225,7 +225,7 @@ func (c *Config) compactWithModel(ctx context.Context, p *compactionPlan, prepar
 				livePrefix = g.restoreHistory(livePrefix)
 			}
 		}
-		summaryCtx = withCompactionForkPrefix(summaryCtx, livePrefix, c.Tools)
+		summaryCtx = withCompactionForkPrefix(summaryCtx, livePrefix, c.eagerTools())
 	}
 	var summary string
 	var usage llm.Usage

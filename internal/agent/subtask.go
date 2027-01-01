@@ -36,7 +36,7 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		return nil, errors.New("investigation requires a configured provider")
 	}
 	writable := wt != nil
-	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.Tools)
+	offeredTools, _, steps := subtaskToolsAndPrompt(profile, writable, c.eagerTools())
 	steps = c.SubtaskMaxSteps.stepsFor(profile, writable, steps)
 	var agentName, agentPrompt string
 	if agentType != nil {
@@ -160,20 +160,20 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, argsJSON 
 		if err := session.ValidateTeamMemberName(member); err != nil {
 			return res, nil, false, nil, err
 		}
-		if !toolOffered(c.Tools, tools.TeamSendTool) {
+		if !toolOffered(c.eagerTools(), tools.TeamSendTool) {
 			return res, nil, false, nil, errors.New("member requires team mode; omit member or turn team mode on")
 		}
 		if member == teamLead {
 			return res, nil, false, nil, fmt.Errorf("member name %q is reserved for the lead", teamLead)
 		}
 	}
-	if strings.TrimSpace(args.TaskID) != "" && !toolOffered(c.Tools, tools.TeamTaskTool) {
+	if strings.TrimSpace(args.TaskID) != "" && !toolOffered(c.eagerTools(), tools.TeamTaskTool) {
 		return res, nil, false, nil, errors.New("task_id requires team mode; omit task_id or turn team mode on")
 	}
 	if args.KeepWorktree && !args.Writable {
 		return res, nil, false, nil, errors.New("keep_worktree requires writable=true")
 	}
-	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(c.Tools, "write") && !toolOffered(c.Tools, "edit") && !toolOffered(c.Tools, "bash"))) {
+	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(c.eagerTools(), "write") && !toolOffered(c.eagerTools(), "edit") && !toolOffered(c.eagerTools(), "bash"))) {
 		return res, nil, false, nil, errors.New("writable delegation is not available in read-only mode")
 	}
 	if args.Writable && c.Exec.UntrustedWorkspace {

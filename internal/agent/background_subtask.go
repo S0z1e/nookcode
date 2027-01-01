@@ -98,9 +98,14 @@ func (s *activeSubtasks) finish(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	child := s.byID[id]
+	if child == nil {
+		return nil
+	}
 	err := child.ctx.Err()
-	child.cancel()
-	child.cancel = nil
+	if child.cancel != nil {
+		child.cancel()
+		child.cancel = nil
+	}
 	child.Status = "settling"
 	return err
 }

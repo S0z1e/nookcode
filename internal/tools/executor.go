@@ -110,7 +110,12 @@ type Executor struct {
 	// app.Setup sets it to the loaded *plugins.Registry. A plugin
 	// tool needs no approval: it runs JS only, inside its runtime,
 	// with its file access jailed to its own data dir.
-	Plugins PluginRunner
+	// Plugins is swapped by ReloadPlugins while turns may be reading
+	// it; access it through PluginsSnapshot/SetPlugins, which take
+	// pluginsMu. Direct field writes are only safe before the
+	// executor is published (setup and tests).
+	Plugins   PluginRunner
+	pluginsMu sync.RWMutex
 	// MCP runs tools discovered from configured MCP servers.
 	MCP MCPRunner
 	// LSP queries language servers for diagnostics, definitions, references, and hover.
@@ -152,6 +157,24 @@ type Executor struct {
 // lookupRG resolves and caches the ripgrep binary path keyed by PATH so
 // repeated grep/glob calls avoid repeated PATH scans while staying accurate if
 // PATH changes (e.g., in tests).
+// PluginsSnapshot returns the current plugin runner (nil = none).
+// Safe against a concurrent SetPlugins from ReloadPlugins.
+func (e *Executor) PluginsSnapshot() PluginRunner {
+	if e == nil {
+		return nil
+	}
+	e.pluginsMu.RLock()
+	defer e.pluginsMu.RUnlock()
+	return e.Plugins
+}
+
+// SetPlugins atomically swaps the plugin runner.
+func (e *Executor) SetPlugins(p PluginRunner) {
+	e.pluginsMu.Lock()
+	defer e.pluginsMu.Unlock()
+	e.Plugins = p
+}
+
 func (e *Executor) lookupRG() (string, bool) {
 	pathEnv := os.Getenv("PATH")
 	e.rgLookupMu.Lock()

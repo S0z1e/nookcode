@@ -412,11 +412,11 @@ func (s *Server) refreshState() {
 	s.state.runUsage = s.runner.RunUsage
 	s.state.toolMode = string(s.runner.App.ToolMode())
 	s.state.teamMode = s.runner.App.TeamMode()
-	s.state.plugins = s.runner.App.Plugins
+	s.state.plugins = s.runner.App.PluginRegistry()
 	s.state.model, s.state.api = s.app.Cfg.Client.Model, s.app.Cfg.Client.API
 	s.state.mode, s.state.root = s.app.Cfg.ApprovalMode(), s.app.Root
 	s.state.workspaceTrusted = s.app.WorkspaceTrusted
-	s.state.contextWindow, s.state.maxTokens = s.app.ContextLimit, s.app.Cfg.Client.MaxTokens
+	s.state.contextWindow, s.state.maxTokens = s.app.ContextLimitSnapshot(), s.app.Cfg.Client.MaxTokens
 	s.state.maxSteps = stepsLimit
 	s.state.autoCompactTokens = s.app.Cfg.AutoCompactTokens()
 	s.state.contextTokens = contextTokens

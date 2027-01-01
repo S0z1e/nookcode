@@ -187,8 +187,8 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		out, err := e.MCP.Call(ctx, name, argsJSON)
 		return e.spillToolOutput("mcp", out), err
 	}
-	if e.Plugins != nil && e.Plugins.Has(name) {
-		out, err := e.Plugins.Call(ctx, name, argsJSON)
+	if plugins := e.PluginsSnapshot(); plugins != nil && plugins.Has(name) {
+		out, err := plugins.Call(ctx, name, argsJSON)
 		return ToolResult{Text: out}, err
 	}
 	return ToolResult{}, fmt.Errorf("unknown tool: %s", name)

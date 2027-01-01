@@ -298,7 +298,7 @@ func (r *Runner) handleJobsStop(ctx context.Context, arg string) {
 func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, handled bool) {
 	cmd, ok := ParseSlashCommand(line)
 	if !ok {
-		if name, args, ok := ParsePluginCommand(line); ok && r.App.Plugins != nil && r.App.Plugins.HasCommand(name) {
+		if name, args, ok := ParsePluginCommand(line); ok && r.App.PluginRegistry() != nil && r.App.PluginRegistry().HasCommand(name) {
 			if out, err := r.RunCommand(ctx, name, args); err != nil {
 				r.Print("[error] %v", err)
 			} else {
@@ -399,7 +399,7 @@ func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, han
 			if provName, modelID, api, err := r.App.SwitchModel(provider, model); err != nil {
 				r.Print("[error] %v", err)
 			} else {
-				r.Print("Switched to %s/%s (%s). Context window %d tokens; history replays through the new API.", provName, modelID, api, r.App.ContextLimit)
+				r.Print("Switched to %s/%s (%s). Context window %d tokens; history replays through the new API.", provName, modelID, api, r.App.ContextLimitSnapshot())
 			}
 		}
 	case "/permissions":

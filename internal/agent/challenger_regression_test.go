@@ -160,13 +160,22 @@ func TestRegressionSyncWireArgsDeferredByGuidanceMemoryDiskParity(t *testing.T) 
 		n := callNum
 		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
-		if n == 1 {
+		switch n {
+		case 1:
+			// write is deferred (only read is eager), so load it via
+			// tool_search first; without this the gate rejects the
+			// tool_call before guidance is ever consulted and the
+			// regression below passes vacuously.
+			fmt.Fprint(w, budgetSSE("", []llm.ToolCall{
+				budgetCall("c_search", tools.ToolSearchTool, `{"query":"write"}`),
+			}, newInt(50), true))
+		case 2:
 			fmt.Fprint(w, budgetSSE("", []llm.ToolCall{
 				budgetCall("c1", tools.ToolCallTool, origWireArgs),
 			}, newInt(50), true))
-			return
+		default:
+			fmt.Fprint(w, textSSE("acknowledged guidance"))
 		}
-		fmt.Fprint(w, textSSE("acknowledged guidance"))
 	}))
 	defer srv.Close()
 
@@ -191,12 +200,38 @@ func TestRegressionSyncWireArgsDeferredByGuidanceMemoryDiskParity(t *testing.T) 
 	if err != nil {
 		t.Fatalf("session.Load failed: %v", err)
 	}
+	// Prove the write actually reached guidance deferral (not the
+	// tool_search gate): a guidance_deferred result for c1, the nested
+	// guidance delivered, and the file never written.
 	var diskArgs string
+	var guidanceDeferred, guidanceDelivered bool
 	for _, m := range reloaded {
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			diskArgs = m.ToolCalls[0].Function.Arguments
-			break
+		if m.Role == "assistant" {
+			for _, tc := range m.ToolCalls {
+				if tc.ID == "c1" {
+					diskArgs = tc.Function.Arguments
+				}
+			}
 		}
+		if m.Kind == guidanceDeferredKind && m.ToolCallID == "c1" &&
+			strings.Contains(m.Content, "reconsider this operation after reviewing the updated project guidance") {
+			guidanceDeferred = true
+		}
+		if strings.Contains(m.Content, "Always add header.") {
+			guidanceDelivered = true
+		}
+		if strings.Contains(m.Content, "has not been loaded via tool_search") {
+			t.Fatalf("tool_call was gate-rejected instead of guidance-deferred: %q", m.Content)
+		}
+	}
+	if !guidanceDeferred {
+		t.Fatal("no guidance_deferred result for c1; guidance deferral never happened")
+	}
+	if !guidanceDelivered {
+		t.Fatal("nested AGENTS.md guidance was not delivered")
+	}
+	if _, err := os.Stat(filepath.Join(sub, "out.txt")); !os.IsNotExist(err) {
+		t.Fatalf("deferred write executed anyway: stat err = %v", err)
 	}
 	if diskArgs != origWireArgs {
 		t.Fatalf("disk assistant args = %q, want %q", diskArgs, origWireArgs)
@@ -204,20 +239,21 @@ func TestRegressionSyncWireArgsDeferredByGuidanceMemoryDiskParity(t *testing.T) 
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(reqBodies) < 2 {
-		t.Fatalf("expected 2 requests, got %d", len(reqBodies))
+	if len(reqBodies) < 3 {
+		t.Fatalf("expected 3 requests, got %d", len(reqBodies))
 	}
 	var payload struct {
 		Messages []llm.Message `json:"messages"`
 	}
-	if err := json.Unmarshal([]byte(reqBodies[1]), &payload); err != nil {
-		t.Fatalf("unmarshal step 2 body: %v", err)
+	if err := json.Unmarshal([]byte(reqBodies[2]), &payload); err != nil {
+		t.Fatalf("unmarshal step 3 body: %v", err)
 	}
 	for _, m := range payload.Messages {
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			got := m.ToolCalls[0].Function.Arguments
-			if got != diskArgs {
-				t.Fatalf("deferred un-invoked tool_call mutated in-memory prompt prefix: step2=%q disk=%q", got, diskArgs)
+		if m.Role == "assistant" {
+			for _, tc := range m.ToolCalls {
+				if tc.ID == "c1" && tc.Function.Arguments != diskArgs {
+					t.Fatalf("deferred un-invoked tool_call mutated in-memory prompt prefix: step3=%q disk=%q", tc.Function.Arguments, diskArgs)
+				}
 			}
 		}
 	}

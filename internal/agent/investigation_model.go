@@ -265,12 +265,12 @@ func (c *Config) finishUnavailable(ctx context.Context, store *session.Store, in
 		reason, detail = "error", resolveErr.Error()
 	}
 	detail = strings.ToValidUTF8(detail, "\uFFFD")
-	if c.Exec != nil && c.Exec.Plugins != nil {
+	if plugins := c.Exec.PluginsSnapshot(); plugins != nil {
 		hookErr := errors.New(reason)
 		if detail != "" {
 			hookErr = errors.New(detail)
 		}
-		detail = strings.ToValidUTF8(c.Exec.Plugins.RunToolResultHooks(ctx, tools.DelegateTool, argsJSON, detail, hookErr), "\uFFFD")
+		detail = strings.ToValidUTF8(plugins.RunToolResultHooks(ctx, tools.DelegateTool, argsJSON, detail, hookErr), "\uFFFD")
 	}
 	report := session.SubtaskResult{
 		Status: "failed", Reason: reason, Provider: choice.provider, Model: choice.model,
@@ -404,10 +404,10 @@ func collectModelSignals(v any, signals *modelSignals) {
 
 // investigationPluginHooks returns the plugin hooks a child process can run.
 func (c *Config) investigationPluginHooks() (plugins.InvestigationHooks, error) {
-	if c.Exec == nil || c.Exec.Plugins == nil {
+	if c.Exec == nil || c.Exec.PluginsSnapshot() == nil {
 		return plugins.InvestigationHooks{}, nil
 	}
-	reg, ok := c.Exec.Plugins.(*plugins.Registry)
+	reg, ok := c.Exec.PluginsSnapshot().(*plugins.Registry)
 	if !ok {
 		return plugins.InvestigationHooks{}, errors.New("cannot isolate the configured in-process plugin runner")
 	}

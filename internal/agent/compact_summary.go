@@ -313,7 +313,7 @@ func (c *Config) forkPrefixForSummary(ctx context.Context, history []llm.Message
 		if g := c.newGuidanceTurn(); g != nil {
 			msgs = g.restoreHistory(msgs)
 		}
-		return compactionForkPrefix{msgs: msgs, defs: c.Tools}, true
+		return compactionForkPrefix{msgs: msgs, defs: c.eagerTools()}, true
 	}
 	return compactionForkPrefix{}, false
 }

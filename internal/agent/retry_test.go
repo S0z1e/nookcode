@@ -28,7 +28,7 @@ func retryTestServer(t *testing.T, failCount int32, status int, retryAfter strin
 				w.Header().Set("Retry-After", retryAfter)
 			}
 			w.WriteHeader(status)
-			fmt.Fprint(w, "RBAC: access denied")
+			fmt.Fprint(w, "temporarily blocked by gateway")
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -50,6 +50,7 @@ func retryTestConfig(t *testing.T, srv *httptest.Server, events *[]Event) *Confi
 		Mode:     "auto",
 		MaxSteps: 1,
 		OnEvent:  func(e Event) { *events = append(*events, e) },
+		Sleep:    func(context.Context, time.Duration) bool { return true },
 	}
 }
 
@@ -288,15 +289,18 @@ func TestRunCutOffResetsThinking(t *testing.T) {
 	}
 }
 
-// A 429 with Retry-After: 1 twice, then success: 3 calls, and the
-// waits follow Retry-After (~2s total), not the 2s+4s backoff.
+// A 429 with Retry-After: 1 twice, then success: 3 calls. Each requested
+// delay is max(Retry-After, exponential backoff): 2s then 4s.
 func TestRunRetriesHonourRetryAfter(t *testing.T) {
 	srv, calls := retryTestServer(t, 2, 429, "1")
 	var events []Event
 	cfg := retryTestConfig(t, srv, &events)
-	start := time.Now()
+	var delays []time.Duration
+	cfg.Sleep = func(_ context.Context, d time.Duration) bool {
+		delays = append(delays, d)
+		return true
+	}
 	text, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "say hello"}})
-	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("Run error = %v, want nil after retries", err)
 	}
@@ -306,13 +310,17 @@ func TestRunRetriesHonourRetryAfter(t *testing.T) {
 	if got := atomic.LoadInt32(calls); got != 3 {
 		t.Fatalf("LLM calls = %d, want 3", got)
 	}
-	if elapsed < 1*time.Second || elapsed > 5*time.Second {
-		t.Fatalf("elapsed = %v, want ~2s (two 1s Retry-After waits, not 2s+4s backoff)", elapsed)
+	if len(delays) != 2 || delays[0] != 2*time.Second || delays[1] != 4*time.Second {
+		t.Fatalf("sleep delays = %v, want [2s 4s]", delays)
 	}
+	var retryTexts []string
 	for _, e := range events {
-		if e.Kind == EventStepRetry && !strings.Contains(e.Text, "retrying in 1s") {
-			t.Fatalf("step_retry text = %q, want it to say \"retrying in 1s\"", e.Text)
+		if e.Kind == EventStepRetry {
+			retryTexts = append(retryTexts, e.Text)
 		}
+	}
+	if len(retryTexts) != 2 || !strings.Contains(retryTexts[0], "retrying in 2s") || !strings.Contains(retryTexts[1], "retrying in 4s") {
+		t.Fatalf("step_retry texts = %q, want retrying in 2s then 4s", retryTexts)
 	}
 }
 
@@ -351,6 +359,7 @@ func idleRetryTestConfig(t *testing.T, srv *httptest.Server, events *[]Event, id
 		Mode:     "auto",
 		MaxSteps: 1,
 		OnEvent:  func(e Event) { *events = append(*events, e) },
+		Sleep:    func(context.Context, time.Duration) bool { return true },
 	}
 }
 

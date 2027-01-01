@@ -82,11 +82,28 @@ type Config struct {
 	// key is looked up again, so a later defaultProvider does not retarget it.
 	// ConfigPath is an explicit config file; empty reloads the trust-filtered
 	// global and project files at delegation time.
-	ProviderName   string
-	ConfigPath     string
-	Exec           *tools.Executor
-	Tools          []llm.ToolDef
-	DeferredTools  []llm.ToolDef
+	ProviderName  string
+	ConfigPath    string
+	Exec          *tools.Executor
+	Tools         []llm.ToolDef
+	DeferredTools []llm.ToolDef
+	// toolsMu guards Tools, DeferredTools, System and searchedDeferred.
+	// Writers replace the slices wholesale (ReplaceToolRegistry /
+	// SetEagerTools); readers snapshot the slice headers under the lock
+	// and treat the definitions as immutable. searchedDeferred records
+	// deferred tools whose schemas tool_search has returned in this
+	// session; the tool_call gate requires membership. It is cleared by
+	// ResetSessionState and whenever the registry is replaced
+	// (ReloadPlugins), so a same-name tool with a changed schema must be
+	// searched again.
+	toolsMu          sync.Mutex
+	searchedDeferred map[string]bool
+	// registryGen increments whenever the searched set is cleared by a
+	// registry replacement, session reset or MCP schema drift. A
+	// tool_search captures it and only records searched names after
+	// result hooks run, if the generation is unchanged.
+	registryGen    uint64
+	mcpToolNames   map[string]bool
 	System         string
 	modeMu         sync.RWMutex
 	Mode           string   // see internal/approvalmode
@@ -359,6 +376,10 @@ func (c *Config) ResetCompactThrash() {
 
 // ResetSessionState clears guards and token accounting owned by one session.
 func (c *Config) ResetSessionState() {
+	c.toolsMu.Lock()
+	c.searchedDeferred = nil
+	c.registryGen++
+	c.toolsMu.Unlock()
 	c.doomLoop = nil
 	c.worktrees.clear()
 	c.keptWorktrees.removeAll()

@@ -613,8 +613,12 @@ func TestDelegateViaToolCallProxyUnwrapsArgsAndPreservesWireFormat(t *testing.T)
 		calls++
 		switch calls {
 		case 1:
-			fmt.Fprint(w, toolCallSSE("proxy-del", tools.ToolCallTool, string(proxyArgs)))
+			// delegate is deferred under the default partition, so load it
+			// via tool_search before invoking it through tool_call.
+			fmt.Fprint(w, toolCallSSE("search-del", tools.ToolSearchTool, `{"query":"delegate"}`))
 		case 2:
+			fmt.Fprint(w, toolCallSSE("proxy-del", tools.ToolCallTool, string(proxyArgs)))
+		case 3:
 			fmt.Fprint(w, textSSE("found sky blue"))
 		default:
 			fmt.Fprint(w, textSSE("parent done"))

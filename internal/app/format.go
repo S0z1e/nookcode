@@ -126,16 +126,18 @@ func (a *App) StatusSnapshot() StatusSnapshot {
 		Messages:         len(a.History),
 		Root:             a.Root,
 		WorkspaceTrusted: a.WorkspaceTrusted,
-		ContextLimit:     a.ContextLimit,
+		ContextLimit:     a.ContextLimitSnapshot(),
 		MaxSteps:         stepsLimit,
 		MaxStepsLimited:  stepsLimited,
 		ToolMode:         string(a.ToolMode()),
 	}
 	if a.Cfg != nil {
+		a.mu.RLock()
 		if a.Cfg.Client != nil {
 			snap.Model = a.Cfg.Client.Model
 			snap.API = a.Cfg.Client.API
 		}
+		a.mu.RUnlock()
 		snap.ApprovalMode = a.Cfg.ApprovalMode()
 		if a.Cfg.Exec != nil {
 			snap.Sandbox = a.Cfg.Exec.Sandbox
@@ -168,8 +170,8 @@ func (r *Runner) printHelp() {
 		}
 		fmt.Fprintf(&b, "  %-22s %s", spec.Usage, spec.Description)
 	}
-	if r.App != nil && r.App.Plugins != nil {
-		if names := r.App.Plugins.CommandNames(); len(names) > 0 {
+	if r.App != nil && r.App.PluginRegistry() != nil {
+		if names := r.App.PluginRegistry().CommandNames(); len(names) > 0 {
 			b.WriteString("\n\nPlugin commands:\n")
 			for i, name := range names {
 				if i > 0 {
@@ -294,7 +296,7 @@ func (r *Runner) printSessionSearch(query string) {
 
 // printPlugins lists every discovered plugin with its tools and state.
 func (r *Runner) printPlugins() {
-	reg := r.App.Plugins
+	reg := r.App.PluginRegistry()
 	if reg == nil {
 		r.Print("No plugins found.")
 		return

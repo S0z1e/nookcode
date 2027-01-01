@@ -470,7 +470,7 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 		}
 		contextTokens, estimated := s.app.Cfg.ContextTokens(s.app.History)
 		return contextWindowResponse{
-			ContextWindow:          s.app.ContextLimit,
+			ContextWindow:          s.app.ContextLimitSnapshot(),
 			MaxTokens:              maxTokens,
 			AutoCompactTokens:      s.app.Cfg.AutoCompactTokens(),
 			ContextTokens:          contextTokens,
@@ -575,7 +575,7 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 	case "reload_plugins":
 		errs := s.app.ReloadPlugins(ctx)
 		s.mu.Lock()
-		s.state.plugins = s.app.Plugins
+		s.state.plugins = s.app.PluginRegistry()
 		s.mu.Unlock()
 		warnings := make([]string, 0, len(errs))
 		for _, err := range errs {

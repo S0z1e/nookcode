@@ -86,7 +86,15 @@ func TestPropertyToolBatchPairingAndSessionReplay(t *testing.T) {
 					b, _ := io.ReadAll(r.Body)
 					bodies = append(bodies, string(b))
 					w.Header().Set("Content-Type", "text/event-stream")
-					if atomic.AddInt32(&callCount, 1) == 1 {
+					switch atomic.AddInt32(&callCount, 1) {
+					case 1:
+						// read is deferred (only glob is eager here), so the
+						// model must load it via tool_search before tool_call.
+						fmt.Fprint(w, budgetSSE("", []llm.ToolCall{
+							budgetCall("c_search", tools.ToolSearchTool, `{"query":"read"}`),
+						}, newInt(50), true))
+						return
+					case 2:
 						fmt.Fprint(w, budgetSSE("", []llm.ToolCall{
 							budgetCall("c_eager", "glob", `{"pattern":"*.txt"}`),
 							budgetCall("c_proxy", tools.ToolCallTool, origWireArgs),
@@ -155,11 +163,11 @@ func TestPropertyToolBatchPairingAndSessionReplay(t *testing.T) {
 				if !foundProxy {
 					t.Fatal("proxy tool call not found in reloaded session")
 				}
-				if !rewrite && len(bodies) >= 2 && !strings.Contains(bodies[1], "orig-data") {
-					t.Fatalf("step 2 missing orig-data output")
+				if !rewrite && len(bodies) >= 3 && !strings.Contains(bodies[2], "orig-data") {
+					t.Fatalf("step 3 missing orig-data output")
 				}
-				if rewrite && len(bodies) >= 2 && !strings.Contains(bodies[1], "rewritten-data") {
-					t.Fatalf("step 2 missing rewritten-data output")
+				if rewrite && len(bodies) >= 3 && !strings.Contains(bodies[2], "rewritten-data") {
+					t.Fatalf("step 3 missing rewritten-data output")
 				}
 			})
 		}

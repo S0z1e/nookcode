@@ -46,7 +46,7 @@ func (a *App) SetSessionEffort(value string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkModelEffort(a.Model, effort); err != nil {
+	if err := checkModelEffort(a.currentModel(), effort); err != nil {
 		return err
 	}
 	a.Cfg.SetSessionEffort(effort)
@@ -56,7 +56,7 @@ func (a *App) SetSessionEffort(value string) error {
 // EffortState returns the effective reasoning effort, the session override
 // ("" when unset), and the current model's configured effort.
 func (a *App) EffortState() (effort, session, modelDefault string) {
-	modelDefault = a.Model.Effort
+	modelDefault = a.currentModel().Effort
 	if a.Cfg != nil {
 		session = a.Cfg.SessionEffort()
 	}

@@ -226,6 +226,13 @@ func resolveMaxSteps(param int, cfgVal *int) int {
 	return agent.DefaultMaxSteps
 }
 
+func resolveMaxLLMAttempts(cfgVal *int) int {
+	if cfgVal == nil || *cfgVal <= 0 {
+		return 0
+	}
+	return *cfgVal
+}
+
 func resolveMaxFailedFixAttempts(cfgVal *int) int {
 	if cfgVal == nil {
 		return 0
