@@ -227,6 +227,17 @@ invocation. Once the count reaches the limit, the turn is blocked
 least 1. In Go, a zero `agent.Config.MaxFailedFixAttempts` selects the
 default.
 
+## Empty replies (`emptyReplyRetries`)
+
+`emptyReplyRetries` (optional integer, `null` = default `3`; explicit `0`
+disables; range `0`–`5`) bounds extra re-prompts when the model returns a
+completed non-refusal response with empty text and no tool calls. Retries
+wait a fixed 500ms, emit a `notice` event before each wait, and reset on
+tool progress and on a new user turn. A refusal (`refusal` /
+`content_filter` finish reason or refusal text) still fails immediately
+without retry, and at the hard step cap an empty reply fails as an empty
+answer instead of retrying.
+
 ## Bash output limits
 
 Control how much `bash` output is returned inline to the model (the

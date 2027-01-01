@@ -204,6 +204,8 @@ type File struct {
 	// DisabledTools omits matching tools (exact name or prefix ending with "*")
 	// from wire registration and execution.
 	DisabledTools []string `json:"disabledTools,omitempty"`
+	// EmptyReplyRetries bounds empty non-refusal reply re-prompts (nil = 3, 0 = off).
+	EmptyReplyRetries *int `json:"emptyReplyRetries,omitempty"`
 	// DeferredTools moves non-core built-in tools and external MCP tools into a
 	// static deferred registry accessed via tool_search and tool_call.
 	DeferredTools *bool `json:"deferredTools,omitempty"`

@@ -242,6 +242,7 @@ func Merge(dst, src *File) {
 	overridePtrClone(&dst.DenyInsteadOfPrompt, src.DenyInsteadOfPrompt)
 	overridePtrClone(&dst.Sandbox, src.Sandbox)
 	overridePtrClone(&dst.ContextLimit, src.ContextLimit)
+	overridePtrClone(&dst.EmptyReplyRetries, src.EmptyReplyRetries)
 	overridePtrClone(&dst.AnthropicMaxTokens, src.AnthropicMaxTokens)
 	overridePtrClone(&dst.DisablePromptCache, src.DisablePromptCache)
 	overridePtrClone(&dst.WebSearch, src.WebSearch)

@@ -228,6 +228,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			continue
 		}
 
+		t.emptyReplyRetries = 0
 		if handled, finished, err := t.waitPendingStop(assistant.ToolCalls); handled {
 			if finished {
 				return t.lastText, t.total, err

@@ -30,6 +30,7 @@
   "deferredTools": true,
   "disabledTools": [],
   "eagerTools": [],
+  "emptyReplyRetries": 3,
   "bashOutputInlineMaxBytes": 8192,
   "bashOutputHeadLines": 10,
   "bashOutputTailLines": 30,

@@ -137,6 +137,7 @@ func Validate(f *File) error {
 		{"bgThresholdSeconds", f.BgThresholdSeconds, 0, MaxDurationSeconds, " (0 disables backgrounding)"},
 		{"backgroundMaxLifetimeSeconds", f.BackgroundMaxLifetimeSeconds, 0, MaxDurationSeconds, " (0 disables the lifetime cap)"},
 		{"contextLimit", f.ContextLimit, 1, 0, ""},
+		{"emptyReplyRetries", f.EmptyReplyRetries, 0, 5, " (0 disables empty-reply retries; nil uses 3)"},
 		{"anthropicMaxTokens", f.AnthropicMaxTokens, 1, 0, ""},
 		{"mcpIdleMinutes", f.MCPIdleMinutes, 0, MaxDurationSeconds / 60, " (0 disables idle unloading)"},
 	}); err != nil {
