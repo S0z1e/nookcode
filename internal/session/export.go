@@ -13,7 +13,7 @@ const maxExportToolOutput = 4000
 func FormatMarkdown(id string, msgs []llm.Message) string {
 	var b strings.Builder
 	if id != "" {
-		fmt.Fprintf(&b, "# Session %s\n\n", id)
+		fmt.Fprintf(&b, "# Session %s\n\n", exportInline(id))
 	} else {
 		b.WriteString("# Session Transcript\n\n")
 	}
@@ -33,13 +33,13 @@ func FormatMarkdown(id string, msgs []llm.Message) string {
 				b.WriteString("\n\n")
 			}
 			for _, f := range m.Files {
-				fmt.Fprintf(&b, "_Attached file: `%s`_\n\n", f.Path)
+				fmt.Fprintf(&b, "_Attached file: `%s`_\n\n", exportInline(f.Path))
 			}
 			for _, doc := range m.Documents {
-				fmt.Fprintf(&b, "_Attached document: `%s` (%s, %s)_\n\n", doc.Path, doc.MediaType, doc.Kind)
+				fmt.Fprintf(&b, "_Attached document: `%s` (%s, %s)_\n\n", exportInline(doc.Path), exportInline(doc.MediaType), exportInline(doc.Kind))
 			}
 			for _, img := range m.Images {
-				fmt.Fprintf(&b, "_Attached image: `%s` (%s)_\n\n", img.Path, img.MediaType)
+				fmt.Fprintf(&b, "_Attached image: `%s` (%s)_\n\n", exportInline(img.Path), exportInline(img.MediaType))
 			}
 		case "assistant":
 			b.WriteString("### Assistant\n\n")
@@ -48,7 +48,7 @@ func FormatMarkdown(id string, msgs []llm.Message) string {
 				b.WriteString("\n\n")
 			}
 			for _, tc := range m.ToolCalls {
-				fmt.Fprintf(&b, "- **Tool call**: `%s` (`%s`)\n", tc.Function.Name, tc.ID)
+				fmt.Fprintf(&b, "- **Tool call**: `%s` (`%s`)\n", exportInline(tc.Function.Name), exportInline(tc.ID))
 			}
 			if len(m.ToolCalls) > 0 {
 				b.WriteString("\n")
@@ -62,8 +62,23 @@ func FormatMarkdown(id string, msgs []llm.Message) string {
 			if len(body) > maxExportToolOutput {
 				body = body[:maxExportToolOutput] + "\n... [truncated]"
 			}
-			fmt.Fprintf(&b, "**%s** (`%s`):\n\n```text\n%s\n```\n\n", label, m.ToolCallID, body)
+			fmt.Fprintf(&b, "**%s** (`%s`):\n\n```text\n%s\n```\n\n", label, exportInline(m.ToolCallID), body)
 		}
 	}
 	return b.String()
+}
+
+// exportInline renders a value inside a single-line Markdown span. Paths and
+// identifiers come from the filesystem and providers, so a backtick or
+// newline in one (both legal in Unix filenames) must not break out of the
+// code span or inject extra Markdown lines into the export.
+var exportInlineReplacer = strings.NewReplacer(
+	"`", "'",
+	"\r\n", "\\n",
+	"\n", "\\n",
+	"\r", "\\n",
+)
+
+func exportInline(s string) string {
+	return exportInlineReplacer.Replace(s)
 }

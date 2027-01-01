@@ -292,8 +292,9 @@ func TestAttachDocumentTruncationLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Text) != llm.MaxDocumentTextBytes {
-		t.Fatalf("single document text = %d bytes, want %d", len(doc.Text), llm.MaxDocumentTextBytes)
+	if len(doc.PromptText()) > llm.MaxDocumentTextBytes || len(doc.Text) < llm.MaxDocumentTextBytes-1024 {
+		t.Fatalf("single document prompt = %d text = %d bytes, want prompt <= %d",
+			len(doc.PromptText()), len(doc.Text), llm.MaxDocumentTextBytes)
 	}
 	if !strings.Contains(doc.Text, "truncated") {
 		t.Fatal("truncated document should say that its text was truncated")

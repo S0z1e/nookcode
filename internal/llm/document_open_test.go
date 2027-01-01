@@ -28,7 +28,7 @@ func TestLoadDocumentMaxDocumentBytesBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exact MaxDocumentBytes file failed to load: %v", err)
 		}
-		if doc.Size != MaxDocumentBytes || doc.Kind != "text" || !doc.Truncated || len(doc.Text) != MaxDocumentTextBytes {
+		if doc.Size != MaxDocumentBytes || doc.Kind != "text" || !doc.Truncated || len(doc.PromptText()) > MaxDocumentTextBytes || len(doc.Text) < MaxDocumentTextBytes-1024 {
 			t.Fatalf("exact-limit doc = size %d kind %q truncated %v textLen %d", doc.Size, doc.Kind, doc.Truncated, len(doc.Text))
 		}
 	})

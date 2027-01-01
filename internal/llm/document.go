@@ -3,7 +3,6 @@ package llm
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
@@ -13,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"nook/internal/fileguard"
@@ -53,11 +51,23 @@ type DocumentAttachment struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-// DocumentsPromptBytes returns the approximate prompt byte cost of a document list.
+// DocumentsPromptBytes returns the approximate prompt byte cost of a document
+// list, measured on the full rendered PromptText (header, fence, truncation
+// marker) rather than the raw extracted text. Non-ASCII runes carry one extra
+// byte of weight: the prompt estimator divides bytes by three, which
+// undercounts CJK and emoji (roughly one to two tokens per rune at three to
+// four bytes each), so the weight brings the estimate closer to one token per
+// non-ASCII rune plus a margin.
 func DocumentsPromptBytes(docs []DocumentAttachment) int {
 	total := 0
 	for _, doc := range docs {
-		total += len(doc.PromptText()) + 2
+		text := doc.PromptText()
+		total += len(text) + 2
+		for _, r := range text {
+			if r >= utf8.RuneSelf {
+				total++
+			}
+		}
 	}
 	return total
 }
@@ -100,20 +110,40 @@ func documentFenceNonce(path, text string) string {
 	}
 }
 
-// FitDocumentText applies the remaining per-message extracted-text budget.
-// When remaining budget is exhausted, Text is dropped and Kind becomes "binary"
-// so PromptText emits the tool-read fallback instead of stale or partial text.
+// FitDocumentText applies the remaining per-message prompt budget. The budget
+// covers the whole rendered PromptText — header, nonce fence, and truncation
+// marker included — not just the extracted text, so a fitted document never
+// renders larger than the budget it was fitted against. When the remaining
+// budget cannot hold even the framing plus a useful excerpt, Text is dropped
+// and Kind becomes "binary" so PromptText emits the neutral notice instead of
+// stale or partial text.
 func FitDocumentText(doc DocumentAttachment, remaining int) DocumentAttachment {
-	if doc.Kind != "text" || len(doc.Text) <= remaining {
+	if doc.Kind != "text" || len(doc.PromptText()) <= remaining {
 		return doc
 	}
+	return fitDocumentPrompt(doc, remaining)
+}
+
+// fitDocumentPrompt truncates doc.Text so len(doc.PromptText()) <= limit,
+// degrading to binary when the framing alone leaves no room for text plus the
+// truncation marker. The binary notice itself is always emitted in full; a
+// pathological path length can make even that exceed a tiny limit, which is
+// preferable to silently dropping the attachment.
+func fitDocumentPrompt(doc DocumentAttachment, limit int) DocumentAttachment {
 	doc.Truncated = true
-	if remaining <= 0 {
+	probe := doc
+	probe.Text = ""
+	// The probe renders the marker (Truncated with empty text), so overhead
+	// already accounts for it; the truncated excerpt embeds its own marker
+	// and PromptText does not add a second one.
+	overhead := len(probe.PromptText())
+	available := limit - overhead
+	if available <= len(documentTruncationMarker) {
 		doc.Kind = "binary"
 		doc.Text = ""
 		return doc
 	}
-	doc.Text = truncateDocumentText(doc.Text, remaining)
+	doc.Text = truncateDocumentText(doc.Text, available+len(documentTruncationMarker))
 	return doc
 }
 
@@ -165,6 +195,11 @@ func LoadDocument(path string) (DocumentAttachment, error) {
 			doc.Truncated = len(text) > MaxDocumentTextBytes
 		}
 		doc.Text = truncateDocumentText(text, MaxDocumentTextBytes)
+		// The per-document cap covers the rendered prompt (header, fence,
+		// marker), not just the extracted text.
+		if len(doc.PromptText()) > MaxDocumentTextBytes {
+			doc = fitDocumentPrompt(doc, MaxDocumentTextBytes)
+		}
 	}
 	return doc, nil
 }
@@ -197,79 +232,6 @@ func truncateDocumentText(text string, limit int) string {
 	}
 	// Extractors return valid UTF-8; retreat only over a split final rune.
 	return prefixUTF8Runes(text, cut) + marker
-}
-
-type cappedDocumentWriter struct {
-	buf       bytes.Buffer
-	truncated bool
-}
-
-func (w *cappedDocumentWriter) Write(p []byte) (int, error) {
-	remaining := MaxDocumentTextBytes - w.buf.Len()
-	if len(p) > remaining {
-		w.truncated = true
-	}
-	if remaining > 0 {
-		if len(p) > remaining {
-			w.buf.Write(p[:remaining])
-		} else {
-			w.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-// pdfExtractTimeout bounds external pdftotext execution; overridable in tests.
-var pdfExtractTimeout = 30 * time.Second
-
-// maxPDFExtractPages bounds how many pages pdftotext converts. Extracted text
-// is capped at MaxDocumentTextBytes anyway, so later pages cannot contribute;
-// the page cap stops a hostile PDF from making poppler chew through an
-// unbounded page tree before the timeout fires.
-const maxPDFExtractPages = 200
-
-func extractPDFText(data []byte) (string, bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pdfExtractTimeout)
-	defer cancel()
-	cmd := pdfTextCommand(ctx)
-	preparePDFCommandCancellation(cmd)
-	// Bound post-kill pipe drain so orphaned pipe holders cannot stall Wait.
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Stdin = bytes.NewReader(data)
-	stdout := &cappedDocumentWriter{}
-	cmd.Stdout = stdout
-	// Discard stderr: it is unused on the error path, and a hostile PDF
-	// could otherwise make poppler emit unbounded warnings into memory.
-	cmd.Stderr = io.Discard
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return "", false, fmt.Errorf("pdftotext timed out after %s: %w", pdfExtractTimeout, err)
-		}
-		return "", false, err
-	}
-	text, err := validateExtractedPDFText(stdout.buf.String(), stdout.truncated)
-	if err != nil {
-		return "", false, err
-	}
-	return text, stdout.truncated, nil
-}
-
-// validateExtractedPDFText applies the plain-text UTF-8/NUL rule to pdftotext
-// output so invalid bytes never reach the prompt or persisted session JSON.
-// A truncated stream may end mid-rune; that partial rune is dropped first.
-func validateExtractedPDFText(text string, truncated bool) (string, error) {
-	if truncated {
-		for len(text) > 0 {
-			if r, size := utf8.DecodeLastRuneInString(text); r != utf8.RuneError || size > 1 {
-				break
-			}
-			text = text[:len(text)-1]
-		}
-	}
-	if !isPlainUTF8Text([]byte(text)) {
-		return "", fmt.Errorf("document text contains invalid UTF-8 or NUL bytes")
-	}
-	return text, nil
 }
 
 // officeTextCollectLimit caps buffered OOXML text slightly above the public

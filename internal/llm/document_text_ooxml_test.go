@@ -97,8 +97,11 @@ func TestLoadDocumentDOCXStopsAtTextBudget(t *testing.T) {
 	if doc.Kind != "text" || !doc.Truncated {
 		t.Fatalf("huge docx = kind %q truncated %v, want text + truncated", doc.Kind, doc.Truncated)
 	}
-	if len(doc.Text) != MaxDocumentTextBytes {
-		t.Fatalf("truncated docx text len = %d, want %d", len(doc.Text), MaxDocumentTextBytes)
+	// The cap covers rendered prompt text (header/fence/marker), so the
+	// extracted text lands slightly under MaxDocumentTextBytes.
+	if len(doc.PromptText()) > MaxDocumentTextBytes || len(doc.Text) < MaxDocumentTextBytes-1024 {
+		t.Fatalf("truncated docx prompt len = %d text len = %d, want prompt <= %d",
+			len(doc.PromptText()), len(doc.Text), MaxDocumentTextBytes)
 	}
 	if !strings.HasSuffix(doc.Text, documentTruncationMarker) {
 		t.Errorf("truncated docx text must end with truncation marker")

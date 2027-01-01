@@ -61,3 +61,7 @@ func preparePDFCommandCancellation(cmd *exec.Cmd) {
 		return nil
 	}
 }
+
+// runPDFCommand runs pdftotext to completion; resource limits are applied by
+// the ulimit wrapper in pdfTextCommand.
+func runPDFCommand(cmd *exec.Cmd) error { return cmd.Run() }

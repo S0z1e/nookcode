@@ -147,3 +147,56 @@ func TestSortDocumentEntriesTotalOrder(t *testing.T) {
 		t.Fatalf("sorted entries = %v, want %v", got, want)
 	}
 }
+
+func TestValidateExtractedPDFTextTrailingInvalid(t *testing.T) {
+	// Arbitrary trailing invalid bytes are not stripped even when truncated:
+	// they are not an incomplete rune, so the document degrades to binary.
+	for _, text := range []string{"abc\xff\xff", "abc\x80\x80", "abc\xc3\x28"} {
+		if _, err := validateExtractedPDFText(text, true); err == nil {
+			t.Errorf("validateExtractedPDFText(%q, true) accepted invalid tail", text)
+		}
+	}
+	// A genuine incomplete final rune (2 of 3 bytes) is dropped.
+	got, err := validateExtractedPDFText("abc\xe4\xb8", true)
+	if err != nil || got != "abc" {
+		t.Errorf("incomplete rune = %q, %v; want abc", got, err)
+	}
+}
+
+func TestFitDocumentTextBudgetCoversFraming(t *testing.T) {
+	doc := DocumentAttachment{
+		Path: "/tmp/big.txt", MediaType: "text/plain", Size: 1 << 20,
+		Kind: "text", Text: strings.Repeat("a", MaxDocumentTextBytes),
+	}
+	fitted := FitDocumentText(doc, MaxDocumentTextBytes)
+	if fitted.Kind != "text" || !fitted.Truncated {
+		t.Fatalf("fitted = kind %s truncated %v", fitted.Kind, fitted.Truncated)
+	}
+	if n := len(fitted.PromptText()); n > MaxDocumentTextBytes {
+		t.Errorf("rendered prompt = %d bytes, exceeds cap %d", n, MaxDocumentTextBytes)
+	}
+	if !strings.HasSuffix(fitted.Text, documentTruncationMarker) {
+		t.Errorf("fitted text missing truncation marker")
+	}
+	// A budget too small for framing plus excerpt degrades to binary.
+	if tiny := FitDocumentText(doc, 64); tiny.Kind != "binary" || tiny.Text != "" {
+		t.Errorf("tiny budget = %+v, want binary", tiny)
+	}
+	// Within budget: untouched.
+	small := DocumentAttachment{Path: "/tmp/s.txt", MediaType: "text/plain", Size: 5, Kind: "text", Text: "hello"}
+	if got := FitDocumentText(small, MaxDocumentTextBytes); got != small {
+		t.Errorf("small doc changed: %+v", got)
+	}
+}
+
+func TestDocumentsPromptBytesWeightsNonASCII(t *testing.T) {
+	cjk := DocumentAttachment{Path: "/tmp/c.txt", MediaType: "text/plain", Size: 30, Kind: "text", Text: strings.Repeat("漢", 10)}
+	ascii := DocumentAttachment{Path: "/tmp/a.txt", MediaType: "text/plain", Size: 30, Kind: "text", Text: strings.Repeat("a", 30)}
+	// Same byte length of text; CJK must weigh more so the bytes/3 estimator
+	// does not undercount it.
+	if DocumentsPromptBytes([]DocumentAttachment{cjk}) <= DocumentsPromptBytes([]DocumentAttachment{ascii}) {
+		t.Errorf("CJK prompt bytes %d <= ASCII %d",
+			DocumentsPromptBytes([]DocumentAttachment{cjk}),
+			DocumentsPromptBytes([]DocumentAttachment{ascii}))
+	}
+}

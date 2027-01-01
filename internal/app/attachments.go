@@ -235,7 +235,9 @@ func (a *App) AttachDocument(path string) (llm.DocumentAttachment, error) {
 		}
 		used := 0
 		for _, pending := range snapshot.documents {
-			used += len(pending.Text)
+			// The per-message budget covers rendered prompt text (header,
+			// fence, marker), matching FitDocumentText's accounting.
+			used += len(pending.PromptText())
 		}
 		doc := llm.FitDocumentText(loaded, llm.MaxMessageDocumentTextBytes-used)
 		candidate := make([]llm.DocumentAttachment, 0, len(snapshot.documents)+1)

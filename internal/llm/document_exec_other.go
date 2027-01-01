@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package llm
 
@@ -8,17 +8,18 @@ import (
 	"strconv"
 )
 
-// pdfTextCommand builds the pdftotext invocation. Non-Unix platforms have no
-// ulimit equivalent reachable from the stdlib without job-object plumbing
-// that os/exec cannot attach before the child starts running, so the bounds
-// here are the page cap, the wall timeout, and the output caps. Residual
-// risk: a crafted PDF can still make poppler allocate heavily on Windows
-// until the timeout fires.
+// pdfTextCommand builds the pdftotext invocation. Platforms without Unix
+// rlimits or Windows job objects bound the child with the page cap, the wall
+// timeout, and the output caps only. Residual risk: a crafted PDF can still
+// make poppler allocate heavily until the timeout fires.
 func pdfTextCommand(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(ctx, "pdftotext",
 		"-f", "1", "-l", strconv.Itoa(maxPDFExtractPages), "-", "-")
 }
 
 // preparePDFCommandCancellation keeps exec.CommandContext's Process.Kill default
-// on non-Unix platforms (POSIX process groups are unavailable on Windows).
+// on platforms without POSIX process groups or job objects.
 func preparePDFCommandCancellation(cmd *exec.Cmd) {}
+
+// runPDFCommand runs pdftotext to completion under the page cap and timeout.
+func runPDFCommand(cmd *exec.Cmd) error { return cmd.Run() }

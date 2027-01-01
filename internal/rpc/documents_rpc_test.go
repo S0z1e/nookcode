@@ -168,8 +168,11 @@ func TestAttachDocumentRPCMetadata(t *testing.T) {
 	d.send(map[string]any{"id": "long", "type": "attach_document", "path": longPath})
 	resp := waitDocRPCResponse(d, "long", 5*time.Second)
 	data, _ := resp["data"].(map[string]any)
+	extracted, _ := data["extracted_bytes"].(float64)
+	// The cap covers rendered prompt text (header/fence/marker), so the
+	// extracted text lands slightly under MaxDocumentTextBytes.
 	if resp["type"] != "response" || data["kind"] != "text" || data["extraction"] != "text" ||
-		data["bytes"] != float64(len(longText)) || data["extracted_bytes"] != float64(llm.MaxDocumentTextBytes) || data["truncated"] != true {
+		data["bytes"] != float64(len(longText)) || extracted > float64(llm.MaxDocumentTextBytes) || extracted < float64(llm.MaxDocumentTextBytes-1024) || data["truncated"] != true {
 		t.Errorf("truncated document response = %v", resp)
 	}
 
