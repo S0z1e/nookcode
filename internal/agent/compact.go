@@ -540,6 +540,25 @@ func (c *Config) FreshTurnFits(task, turnContext llm.Message) bool {
 	return c.checkpointContextFits([]llm.Message{task, turnContext}, c.Tools)
 }
 
+// FreshTurnFitsWithLimit is FreshTurnFits against a prospective context
+// limit, for vetting a model switch before it is applied: pending
+// attachments that fit the current window must not wedge every later turn
+// after switching to a smaller one.
+func (c *Config) FreshTurnFitsWithLimit(task, turnContext llm.Message, limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	budget := CompactTrigger(limit)
+	if c.Client != nil {
+		budget = min(budget, limit-c.Client.OutputTokenLimit())
+	}
+	msgs := []llm.Message{task, turnContext}
+	if !slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
+		msgs = append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
+	}
+	return estimatePromptTokens(c.promptView(msgs), c.Tools) < budget
+}
+
 func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) bool {
 	return c.checkpointContextFitsBudget(msgs, defs, c.contextBudget())
 }

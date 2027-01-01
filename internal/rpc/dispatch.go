@@ -469,6 +469,13 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 		return struct {
 			Documents []documentAttachmentRow `json:"documents"`
 		}{Documents: documents}, false, nil
+	case "clear_pending_attachments":
+		images, files, documents := s.app.ClearPendingAttachments()
+		return struct {
+			ClearedImages    int `json:"cleared_images"`
+			ClearedFiles     int `json:"cleared_files"`
+			ClearedDocuments int `json:"cleared_documents"`
+		}{ClearedImages: images, ClearedFiles: files, ClearedDocuments: documents}, false, nil
 	case "set_model":
 		sw, err := s.app.SwitchModelWithEffort(req.Provider, req.Model, req.Effort)
 		if err != nil {

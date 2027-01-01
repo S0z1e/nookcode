@@ -89,6 +89,18 @@ func (a *App) AttachImage(path string) (llm.Image, error) {
 			continue
 		}
 		candidate := append(snapshot.images, img)
+		// The whole pending set must fit: documents queued earlier plus this
+		// image must not wedge the next turn's budget check with no way out.
+		checkErr := a.checkAttachmentContext(llm.Message{
+			Role: "user", Kind: "task",
+			Images: candidate, Files: snapshot.files, Documents: snapshot.documents,
+		})
+		if checkErr != nil {
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.Image{}, checkErr
+			}
+			continue
+		}
 		if a.commitPendingAttachments(snapshot, func() { a.PendingImages = candidate }) {
 			return img, nil
 		}
@@ -144,9 +156,19 @@ func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
 }
 
 func (a *App) checkAttachmentContext(task llm.Message) error {
+	if a.Cfg == nil {
+		return nil
+	}
+	return a.checkAttachmentContextWithLimit(task, a.Cfg.ContextLimit)
+}
+
+// checkAttachmentContextWithLimit vets a candidate pending set against a
+// context limit, which may be a prospective model-switch target rather than
+// the current window.
+func (a *App) checkAttachmentContextWithLimit(task llm.Message, limit int) error {
 	hasFiles := len(task.Files) > 0
 	hasDocs := len(task.Documents) > 0
-	if (!hasFiles && !hasDocs) || a.Cfg == nil || a.Cfg.ContextLimit <= 0 {
+	if (!hasFiles && !hasDocs && len(task.Images) == 0) || a.Cfg == nil || limit <= 0 {
 		return nil
 	}
 	if hasDocs {
@@ -164,13 +186,13 @@ func (a *App) checkAttachmentContext(task llm.Message) error {
 		estimate.Content = strings.Join(parts, "\n\n")
 		task = estimate
 	}
-	if a.Cfg.FreshTurnFits(task, a.turnContext("")) {
+	if a.Cfg.FreshTurnFitsWithLimit(task, a.turnContext(""), limit) {
 		return nil
 	}
 	if hasDocs {
 		return fmt.Errorf("documents exceed the model's input budget; attach fewer or smaller documents or select a larger context window")
 	}
-	return fmt.Errorf("text attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
+	return fmt.Errorf("attachments and task exceed the model's input budget; use smaller attachments or select a larger context window")
 }
 
 type PendingDocumentInfo struct {
@@ -275,6 +297,21 @@ func (a *App) clearPendingDocuments() {
 	a.PendingDocuments = nil
 	a.pendingGeneration++
 	a.pendingMu.Unlock()
+}
+
+// ClearPendingAttachments drops every queued attachment and reports how many
+// of each kind were cleared. It is the escape hatch when pending attachments
+// no longer fit the model's budget: without it the only way out was clearing
+// the whole session.
+func (a *App) ClearPendingAttachments() (images, files, documents int) {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	images, files, documents = len(a.PendingImages), len(a.PendingFiles), len(a.PendingDocuments)
+	a.PendingImages = nil
+	a.PendingFiles = nil
+	a.PendingDocuments = nil
+	a.pendingGeneration++
+	return images, files, documents
 }
 
 // clearPendingAttachments clears every pending queue atomically under

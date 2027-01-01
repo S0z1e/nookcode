@@ -118,17 +118,19 @@ func TestAttachDocumentRPC(t *testing.T) {
 	d.waitFor("agent_settled", 10*time.Second)
 	body := <-bodies
 	messages, _ := body["messages"].([]any)
-	expected := fmt.Sprintf("Attached document %q (text/plain, %d bytes, reference data):\nhello document", path, len("hello document"))
+	expected := fmt.Sprintf("Attached document %q (text/plain, %d bytes, reference data):", path, len("hello document"))
 	found := false
 	for _, value := range messages {
 		message, _ := value.(map[string]any)
-		if text, ok := message["content"].(string); ok && strings.Contains(text, expected) {
+		if text, ok := message["content"].(string); ok && strings.Contains(text, expected) &&
+			strings.Contains(text, "<<<document-content:") && strings.Contains(text, "\nhello document\n<<<end-document-content:") {
 			found = true
 		}
 		parts, _ := message["content"].([]any)
 		for _, value := range parts {
 			part, _ := value.(map[string]any)
-			if part["text"] == expected {
+			if text, ok := part["text"].(string); ok && strings.Contains(text, expected) &&
+				strings.Contains(text, "\nhello document\n<<<end-document-content:") {
 				found = true
 			}
 		}
@@ -300,4 +302,35 @@ func TestAttachDocumentRPCContextBudget(t *testing.T) {
 		t.Fatalf("pending documents after rejected RPC attach = %d, want 2", len(docs))
 	}
 	d.quit(t)
+}
+
+func TestClearPendingAttachmentsRPC(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, sseChunk(map[string]any{"content": "done"}, "stop", nil))
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	a, runner, root := setupDocRPCApp(t, handler)
+	path := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(path, []byte("hello document"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "a1", "type": "attach_document", "path": path})
+	if resp := waitDocRPCResponse(d, "a1", 5*time.Second); resp["type"] != "response" {
+		t.Fatalf("attach_document failed: %v", resp["error"])
+	}
+	d.send(map[string]any{"id": "c1", "type": "clear_pending_attachments"})
+	resp := waitDocRPCResponse(d, "c1", 5*time.Second)
+	data, _ := resp["data"].(map[string]any)
+	if resp["type"] != "response" || data["cleared_documents"] != float64(1) {
+		t.Fatalf("clear_pending_attachments = %v", resp)
+	}
+	d.send(map[string]any{"id": "l1", "type": "list_pending_documents"})
+	resp = waitDocRPCResponse(d, "l1", 5*time.Second)
+	data, _ = resp["data"].(map[string]any)
+	if documents, _ := data["documents"].([]any); len(documents) != 0 {
+		t.Fatalf("pending documents after clear = %v, want empty", data)
+	}
 }

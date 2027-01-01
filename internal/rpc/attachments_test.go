@@ -194,7 +194,7 @@ func TestAttachFileChecksModelBudgetBeforeQueueAndTurn(t *testing.T) {
 	setModel("small-again", "mock2")
 	d.send(map[string]any{"id": "recheck", "type": "prompt", "message": "Summarize the log"})
 	d.waitForResponse("recheck", 5*time.Second)
-	if settled := d.waitFor("agent_settled", 10*time.Second); !strings.Contains(fmt.Sprint(settled["error"]), "text attachments and task exceed") {
+	if settled := d.waitFor("agent_settled", 10*time.Second); !strings.Contains(fmt.Sprint(settled["error"]), "attachments and task exceed") {
 		t.Fatalf("expected budget rejection after switching models: %v", settled)
 	}
 	d.send(map[string]any{"id": "history", "type": "history"})

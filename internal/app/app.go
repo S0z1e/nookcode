@@ -218,6 +218,18 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 		}
 	}
 	contextLimit := resolveContextLimit(a.contextLimitOverride, mdl, cfg)
+	// Pending documents were vetted against the old window; switching to a
+	// smaller one must not wedge every later turn on the budget check. (Files
+	// and images keep the historical switch-then-recheck-at-turn behaviour;
+	// documents are the queue that could grow to 512 KiB of prompt text.)
+	if pending := a.snapshotPendingAttachments(); len(pending.documents) > 0 {
+		if err := a.checkAttachmentContextWithLimit(llm.Message{
+			Role: "user", Kind: "task",
+			Images: pending.images, Files: pending.files, Documents: pending.documents,
+		}, contextLimit); err != nil {
+			return "", "", "", fmt.Errorf("cannot switch to model %q: %w (clear pending attachments first)", mdl.ID, err)
+		}
+	}
 	a.Cfg.Client = buildLLMClient(provName, mdl, apiMode, baseURL, apiKey, headers, cfg, contextLimit, a.sessionID())
 	if a.Cfg.Exec != nil {
 		a.Cfg.Exec.ImageInput = imageInput

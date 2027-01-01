@@ -26,7 +26,7 @@ type Request struct {
 	// question_response, abort, clear_queue, steer_prompt, get_state, help,
 	// status, export, new_session, clear, compact, usage, jobs, skill, quit,
 	// attach_image, list_pending_images, attach_file, list_pending_files,
-	// attach_document, list_pending_documents,
+	// attach_document, list_pending_documents, clear_pending_attachments,
 	// set_model, set_effort, set_context_window, list_sessions, search_sessions, rename_session,
 	// resume_session, delete_session, set_tool_mode, set_approval_mode,
 	// undo, rollback, prune_artifacts, stop_job, list_plugins, list_models,

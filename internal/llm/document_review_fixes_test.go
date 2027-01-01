@@ -12,13 +12,13 @@ import (
 func TestDocumentPromptTextBinaryFullPath(t *testing.T) {
 	doc := DocumentAttachment{Path: "/tmp/sub/report.pdf", MediaType: "application/pdf", Size: 42, Kind: "binary"}
 	got := doc.PromptText()
-	for _, want := range []string{`"/tmp/sub/report.pdf"`, "reference data", "could not be extracted", "may not be able to read"} {
+	for _, want := range []string{`"/tmp/sub/report.pdf"`, "reference data", "could not be extracted", "not included"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("PromptText = %q, want substring %q", got, want)
 		}
 	}
 	text := DocumentAttachment{Path: "/tmp/sub/note.txt", MediaType: "text/plain", Size: 5, Kind: "text", Text: "hello"}
-	if got := text.PromptText(); !strings.Contains(got, `"/tmp/sub/note.txt"`) || !strings.HasSuffix(got, "\nhello") {
+	if got := text.PromptText(); !strings.Contains(got, `"/tmp/sub/note.txt"`) || !strings.Contains(got, "\nhello\n<<<end-document-content:") {
 		t.Errorf("text PromptText = %q", got)
 	}
 }
@@ -26,8 +26,8 @@ func TestDocumentPromptTextBinaryFullPath(t *testing.T) {
 func TestDocumentPromptTextTruncatedMarker(t *testing.T) {
 	// PDF path: Truncated set, marker not embedded in Text.
 	pdf := DocumentAttachment{Path: "/tmp/big.pdf", MediaType: "application/pdf", Size: 1 << 20, Kind: "text", Text: "page one", Truncated: true}
-	if got := pdf.PromptText(); !strings.HasSuffix(got, "page one"+documentTruncationMarker) {
-		t.Errorf("truncated PDF PromptText = %q, want trailing marker", got)
+	if got := pdf.PromptText(); !strings.Contains(got, "page one"+documentTruncationMarker+"\n<<<end-document-content:") {
+		t.Errorf("truncated PDF PromptText = %q, want marker inside fence", got)
 	}
 	// Other formats embed the marker via truncateDocumentText; no doubling.
 	embedded := DocumentAttachment{Path: "/tmp/big.txt", MediaType: "text/plain", Size: 1 << 20, Kind: "text", Text: "page one" + documentTruncationMarker, Truncated: true}
