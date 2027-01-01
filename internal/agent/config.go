@@ -98,9 +98,11 @@ type Config struct {
 	// positive values set that cap, and negative values disable the cap (unlimited).
 	MaxSteps int
 	// EmptyReplyRetries bounds extra re-prompts for an empty non-refusal reply.
-	// Nil defaults to 3; a pointer to 0 disables them.
+	// Nil defaults to 3; a pointer to 0 (or a negative value) disables them;
+	// values above 5 clamp to 5.
 	EmptyReplyRetries *int
-	// EmptyReplyDelay overrides the pause before an empty-reply retry (<=0 uses 500ms).
+	// EmptyReplyDelay overrides the pause before an empty-reply retry
+	// (<=0 uses 500ms; capped at 30s).
 	EmptyReplyDelay time.Duration
 	// Sleep waits for d or until ctx is done and reports whether it completed.
 	// Nil uses sleepCtx; tests inject a recorder to avoid real waits.
@@ -261,14 +263,14 @@ func (c *Config) effectiveEmptyReplyRetries() int {
 	}
 	n := *c.EmptyReplyRetries
 	if n < 0 {
-		return 3
+		return 0
 	}
 	return min(n, 5)
 }
 
 func (c *Config) effectiveEmptyReplyDelay() time.Duration {
 	if c != nil && c.EmptyReplyDelay > 0 {
-		return c.EmptyReplyDelay
+		return min(c.EmptyReplyDelay, 30*time.Second)
 	}
 	return 500 * time.Millisecond
 }

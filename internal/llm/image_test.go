@@ -136,8 +136,11 @@ func TestChatWireMessagesDropEmptyAssistantTurns(t *testing.T) {
 		{Role: "assistant", Content: "done"},
 	}
 	wire := toChatWireMessages(history)
-	if len(wire) != 5 {
-		t.Fatalf("wire messages = %d, want 5 (empty assistant turns dropped): %+v", len(wire), wire)
+	if len(wire) != 4 {
+		t.Fatalf("wire messages = %d, want 4 (empty assistant turns dropped, user turns merged): %+v", len(wire), wire)
+	}
+	if wire[0].Role != "user" || wire[0].Content != "task\n\nYour previous response was empty." {
+		t.Fatalf("consecutive user turns not merged: %+v", wire[0])
 	}
 	for _, m := range wire {
 		if m.Role == "assistant" && len(m.ToolCalls) == 0 {
@@ -147,7 +150,7 @@ func TestChatWireMessagesDropEmptyAssistantTurns(t *testing.T) {
 		}
 	}
 	// Tool-call pairing survives: the call and its result stay adjacent.
-	if len(wire[2].ToolCalls) != 1 || wire[3].ToolCallID != "c1" {
+	if len(wire[1].ToolCalls) != 1 || wire[2].ToolCallID != "c1" {
 		t.Fatalf("tool pairing broken: %+v", wire)
 	}
 }
@@ -173,5 +176,36 @@ func TestWhitespaceAssistantDroppedOnAllWires(t *testing.T) {
 		if m, ok := item.(responsesInputMessage); ok && m.Role == "assistant" {
 			t.Fatalf("responses kept whitespace assistant: %v", responses)
 		}
+	}
+}
+
+// Consecutive user turns merge into one Chat message, preserving text,
+// file and image parts in order (dropping an empty assistant turn between
+// a task and its re-prompt must not leave back-to-back user roles).
+func TestChatWireMessagesMergeConsecutiveUserTurns(t *testing.T) {
+	history := []Message{
+		{Role: "user", Content: "task", Files: []TextAttachment{{Path: "notes.txt", Content: "file body"}}},
+		{Role: "assistant", Content: ""},
+		{Role: "user", Content: "re-prompt", Images: []Image{{Path: "a.png", MediaType: "image/png", Data: "aGk="}}},
+		{Role: "user", Content: "steer"},
+		{Role: "assistant", Content: "done"},
+	}
+	wire := toChatWireMessages(history)
+	if len(wire) != 2 || wire[0].Role != "user" || wire[1].Role != "assistant" {
+		t.Fatalf("wire = %+v, want one merged user turn + assistant", wire)
+	}
+	b, err := json.Marshal(wire[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(b)
+	order := []string{"task", "file body", "re-prompt", "image_url", "steer"}
+	pos := -1
+	for _, want := range order {
+		i := strings.Index(body, want)
+		if i < 0 || i < pos {
+			t.Fatalf("merged user content missing/out of order %q: %s", want, body)
+		}
+		pos = i
 	}
 }

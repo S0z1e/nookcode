@@ -112,3 +112,20 @@ func isEmptyReplyText(s string) bool {
 		return unicode.IsSpace(r) || r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff'
 	}) == ""
 }
+
+// toolBatchMadeProgress reports whether a tool batch produced at least one
+// successful tool result. Denied/skipped calls (ToolError), guidance
+// deferrals, not-executed and stop-pending results are not progress.
+func toolBatchMadeProgress(msgs []llm.Message) bool {
+	for _, m := range msgs {
+		if m.Role != "tool" || m.ToolError {
+			continue
+		}
+		switch m.Kind {
+		case guidanceDeferredKind, notExecutedKind, stopPendingKind:
+			continue
+		}
+		return true
+	}
+	return false
+}

@@ -611,11 +611,14 @@ func (c *Config) commitCheckpointWithStats(msgs []llm.Message, usage llm.Usage, 
 		c.compactThrash.noteCompacted()
 	}
 	out := append(system, replacement...)
-	afterView := c.promptView(c.requestMessagesForEstimate(out))
+	// Stats describe the durable checkpoint, consistently excluding the
+	// transient empty-reply re-prompt that only the in-memory copy keeps.
+	statsMsgs := append(append([]llm.Message{}, system...), persisted...)
+	afterView := c.promptView(c.requestMessagesForEstimate(statsMsgs))
 	stats.AfterMessages = len(persisted)
 	stats.AfterTokens = estimatePromptTokens(afterView, defs)
 	stats.AfterParts = estimateCompactBreakdown(afterView, defs)
-	stats.SummaryText, stats.SummaryTrunc, stats.RetainedCount = extractCompactSummaryPreview(replacement)
+	stats.SummaryText, stats.SummaryTrunc, stats.RetainedCount = extractCompactSummaryPreview(persisted)
 	stats.Archive = archive
 	stats.SummaryTokens = usage.CompletionTokens
 	stats.DurationMS = time.Since(started).Milliseconds()

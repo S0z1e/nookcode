@@ -365,3 +365,76 @@ func TestEmptyReplyAlternatingToolProgressTerminates(t *testing.T) {
 		t.Fatalf("calls = %d, want bounded by total cap", calls.Load())
 	}
 }
+
+// The consecutive counter resets only after a tool batch executes a tool
+// successfully: a denied/skipped batch between empty replies must not
+// grant another retry, a successful batch must.
+func TestEmptyReplyCounterResetOnlyOnSuccessfulToolBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		toolName   string
+		toolArgs   string
+		wantErr    bool
+		wantCalls  int
+		wantNotice int
+	}{
+		{"denied batch does not reset", "no_such_tool", `{}`, true, 3, 1},
+		{"successful batch resets", "write", `{"path":"out.txt","content":"v"}`, false, 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var notices atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				switch n {
+				case 2:
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", tc.toolName, tc.toolArgs)
+				case 4:
+					fmt.Fprint(w, textSSE("final answer"))
+				default: // 1 and 3: empty replies
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				}
+			}))
+			defer srv.Close()
+			one := 1
+			c := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "fake", Model: "test"}, Exec: &tools.Executor{Root: t.TempDir()},
+				MaxSteps: 10, Mode: approvalmode.FullAccess, Tools: ToolDefs(), EmptyReplyRetries: &one,
+				Sleep: func(_ context.Context, d time.Duration) bool { return true },
+				OnEvent: func(e Event) {
+					if e.Kind == EventNotice {
+						notices.Add(1)
+					}
+				}}
+			_, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "task"}})
+			if tc.wantErr && (err == nil || !strings.Contains(err.Error(), "empty answer")) {
+				t.Fatalf("err = %v, want empty answer failure (denied batch must not reset)", err)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("err = %v, want success after successful batch reset", err)
+			}
+			if int(calls.Load()) != tc.wantCalls || int(notices.Load()) != tc.wantNotice {
+				t.Fatalf("calls=%d notices=%d, want %d/%d", calls.Load(), notices.Load(), tc.wantCalls, tc.wantNotice)
+			}
+		})
+	}
+}
+
+func TestEmptyReplyProgrammaticConfigClamps(t *testing.T) {
+	neg, big := -1, 99
+	if got := (&Config{EmptyReplyRetries: &neg}).effectiveEmptyReplyRetries(); got != 0 {
+		t.Fatalf("negative EmptyReplyRetries = %d, want 0 (disabled)", got)
+	}
+	if got := (&Config{EmptyReplyRetries: &big}).effectiveEmptyReplyRetries(); got != 5 {
+		t.Fatalf("large EmptyReplyRetries = %d, want clamp 5", got)
+	}
+	if got := (&Config{}).effectiveEmptyReplyRetries(); got != 3 {
+		t.Fatalf("nil EmptyReplyRetries = %d, want default 3", got)
+	}
+	if got := (&Config{EmptyReplyDelay: time.Hour}).effectiveEmptyReplyDelay(); got != 30*time.Second {
+		t.Fatalf("huge EmptyReplyDelay = %v, want cap 30s", got)
+	}
+	if got := (&Config{EmptyReplyDelay: -time.Second}).effectiveEmptyReplyDelay(); got != 500*time.Millisecond {
+		t.Fatalf("negative EmptyReplyDelay = %v, want default 500ms", got)
+	}
+}
