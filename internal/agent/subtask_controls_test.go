@@ -48,6 +48,15 @@ func TestInvestigationSpecStepCaps(t *testing.T) {
 	if got := spec(nil).MaxSteps; got != maxSubtaskSteps {
 		t.Fatalf("default steps = %d", got)
 	}
+	if got := spec(nil).EmptyReplyRetries; got != nil {
+		t.Fatalf("unset EmptyReplyRetries propagated as %v, want nil (worker default)", *got)
+	}
+	zero := 0
+	c.EmptyReplyRetries = &zero
+	if got := spec(nil).EmptyReplyRetries; got == nil || *got != 0 || got == &zero {
+		t.Fatalf("EmptyReplyRetries=0 not propagated as a copy: %v", got)
+	}
+	c.EmptyReplyRetries = nil
 	c.SubtaskMaxSteps = SubtaskSteps{Explore: 30}
 	if got := spec(nil).MaxSteps; got != 30 {
 		t.Fatalf("configured steps = %d", got)

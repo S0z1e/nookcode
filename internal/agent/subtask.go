@@ -65,6 +65,10 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
 		HasContinuation: c.ConfirmContinuation != nil,
 	}
+	if c.EmptyReplyRetries != nil {
+		retries := *c.EmptyReplyRetries
+		s.EmptyReplyRetries = &retries
+	}
 	if wt != nil {
 		s.WorktreeRoot = wt.root
 	}

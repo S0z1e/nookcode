@@ -281,6 +281,9 @@ func (c *Config) sleep(ctx context.Context, d time.Duration) bool {
 }
 
 func (c *Config) waitEmptyReplyRetry(ctx context.Context, attempt, maxRetries int) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	delay := c.effectiveEmptyReplyDelay()
 	c.emit(Event{Kind: EventNotice, Text: fmt.Sprintf("Model returned an empty response; retrying (%d/%d) in %s.", attempt, maxRetries, delay)})
 	return c.sleep(ctx, delay)

@@ -124,3 +124,30 @@ func TestUnavailableImagesAreExplicitInEveryWireFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestChatWireMessagesDropEmptyAssistantTurns(t *testing.T) {
+	history := []Message{
+		{Role: "user", Content: "task"},
+		{Role: "assistant", Content: ""},
+		{Role: "assistant", Content: "  \n"},
+		{Role: "user", Content: "Your previous response was empty."},
+		{Role: "assistant", Content: "", ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: FunctionCall{Name: "read", Arguments: `{"path":"a.go"}`}}}},
+		{Role: "tool", ToolCallID: "c1", Content: "ok"},
+		{Role: "assistant", Content: "done"},
+	}
+	wire := toChatWireMessages(history)
+	if len(wire) != 5 {
+		t.Fatalf("wire messages = %d, want 5 (empty assistant turns dropped): %+v", len(wire), wire)
+	}
+	for _, m := range wire {
+		if m.Role == "assistant" && len(m.ToolCalls) == 0 {
+			if s, ok := m.Content.(string); ok && strings.TrimSpace(s) == "" {
+				t.Fatalf("empty assistant turn on wire: %+v", wire)
+			}
+		}
+	}
+	// Tool-call pairing survives: the call and its result stay adjacent.
+	if len(wire[2].ToolCalls) != 1 || wire[3].ToolCallID != "c1" {
+		t.Fatalf("tool pairing broken: %+v", wire)
+	}
+}

@@ -294,3 +294,33 @@ func TestPruneCompactionDoesNotPersistEmptyReplyRetry(t *testing.T) {
 		}
 	}
 }
+
+// Retried empty replies stay in history, but the Chat wire must not carry
+// consecutive empty assistant turns to strict OpenAI-compatible endpoints.
+func TestEmptyReplyRetryWireHasNoEmptyAssistantTurns(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		if len(bodies) < 3 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, APIKey: "fake", Model: "test"}, Exec: &tools.Executor{Root: t.TempDir()}, MaxSteps: 10}
+	cfg.Sleep = func(context.Context, time.Duration) bool { return true }
+	answer, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "task"}})
+	if err != nil || answer != "done" || len(bodies) != 3 {
+		t.Fatalf("answer=%q err=%v calls=%d", answer, err, len(bodies))
+	}
+	for i, body := range bodies {
+		if strings.Contains(body, `"role":"assistant","content":""`) {
+			t.Fatalf("request %d carries an empty assistant turn: %s", i+1, body)
+		}
+	}
+	if !strings.Contains(bodies[2], "Your previous response was empty") {
+		t.Fatalf("retry request lost the re-prompt: %s", bodies[2])
+	}
+}

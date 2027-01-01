@@ -110,10 +110,21 @@ func unavailableImageText(m Message) string {
 	return strings.Join(parts, "\n")
 }
 
-// toChatWireMessages converts a whole history.
+// toChatWireMessages converts a whole history. Empty text-only assistant
+// turns are dropped, matching the Anthropic/Gemini/Responses conversions:
+// an empty reply that is being re-prompted stays in the persisted history,
+// but strict OpenAI-compatible endpoints reject or degrade on consecutive
+// empty assistant messages, and the turn carries no information on this
+// wire (thinking blocks and refusal text are not sent here either).
+// Assistant turns with tool calls, images or files are always kept, so
+// tool-call pairing is unaffected.
 func toChatWireMessages(messages []Message) []chatWireMessage {
 	out := make([]chatWireMessage, 0, len(messages))
 	for _, m := range messages {
+		if m.Role == "assistant" && strings.TrimSpace(m.Content) == "" &&
+			len(m.ToolCalls) == 0 && len(m.Images) == 0 && len(m.Files) == 0 {
+			continue
+		}
 		out = append(out, toChatWireMessage(m))
 	}
 	return out
