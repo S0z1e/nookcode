@@ -68,9 +68,9 @@ func TestEmptyReplyRetryHonoursStepCap(t *testing.T) {
 		{"retry allowed then hard cap", 2, 2, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
+			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+				calls.Add(1)
 				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 			}))
 			defer srv.Close()
@@ -91,8 +91,8 @@ func TestEmptyReplyRetryHonoursStepCap(t *testing.T) {
 			if strings.Contains(strings.ToLower(err.Error()), "step") || cfg.LastTerminalReason != TerminalError {
 				t.Fatalf("empty reply at hard cap reported as %q/%s, want TerminalError empty answer", err, cfg.LastTerminalReason)
 			}
-			if calls != tc.calls || len(delays) != tc.waits {
-				t.Fatalf("calls=%d waits=%d, want calls=%d waits=%d", calls, len(delays), tc.calls, tc.waits)
+			if int(calls.Load()) != tc.calls || len(delays) != tc.waits {
+				t.Fatalf("calls=%d waits=%d, want calls=%d waits=%d", calls.Load(), len(delays), tc.calls, tc.waits)
 			}
 		})
 	}
