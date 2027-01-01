@@ -11,6 +11,7 @@ import (
 
 	"nook/internal/agent"
 	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 type documentZipEntry struct {
@@ -311,5 +312,38 @@ func TestAttachDocumentTruncationLimits(t *testing.T) {
 	}
 	if third.Kind != "binary" || third.Text != "" {
 		t.Fatalf("document beyond message text budget = %+v, want binary fallback", third)
+	}
+}
+
+func TestAttachDocumentEmptyPath(t *testing.T) {
+	a := &App{Root: t.TempDir()}
+	if _, err := a.AttachDocument(""); err == nil || err.Error() != "attach_document path is required" {
+		t.Fatalf("empty path error = %v", err)
+	}
+}
+
+func TestAttachFileBudgetIncludesPendingDocuments(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "note.log")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", tools.MaxTextAttachmentBytes)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{
+		Root: root,
+		Cfg: &agent.Config{
+			ContextLimit: 100000,
+			Client:       &llm.Client{API: "chat", Model: "m"},
+			Exec:         &tools.Executor{Root: root},
+		},
+		PendingDocuments: []llm.DocumentAttachment{{
+			Path: filepath.Join(root, "large.txt"), MediaType: "text/plain",
+			Kind: "text", Text: strings.Repeat("d", 160*1024),
+		}},
+	}
+	if _, err := a.AttachFile(path); err == nil || !strings.Contains(err.Error(), "input budget") {
+		t.Fatalf("AttachFile with pending document error = %v, want input budget", err)
+	}
+	if len(a.PendingFilesSnapshot()) != 0 {
+		t.Fatal("over-budget file was queued")
 	}
 }

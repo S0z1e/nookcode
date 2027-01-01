@@ -245,9 +245,10 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 		r.Print("[error] %v", r.LastErr)
 		return
 	}
+	pending := r.App.snapshotPendingAttachments()
 	userMsg := llm.Message{
 		Role: "user", Kind: "task", Content: task,
-		Images: r.App.PendingImages, Files: r.App.PendingFiles, Documents: r.App.pendingDocumentsSnapshot(),
+		Images: pending.images, Files: pending.files, Documents: pending.documents,
 	}
 	if err := r.App.checkAttachmentContext(userMsg); err != nil {
 		r.LastErr = err
@@ -260,9 +261,7 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 		r.Print("[error] %v", r.LastErr)
 		return
 	}
-	r.App.PendingImages = nil
-	r.App.PendingFiles = nil
-	r.App.clearPendingDocuments()
+	r.App.clearPendingAttachments()
 	r.App.History = append(r.App.History, userMsg)
 	if err := r.App.Store.Append(turnContext); err != nil {
 		r.LastErr = fmt.Errorf("save turn context: %w", err)

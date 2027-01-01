@@ -420,8 +420,9 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 			Bytes: img.Bytes, Width: img.Width, Height: img.Height,
 		}, false, nil
 	case "list_pending_images":
-		images := make([]imageAttachmentRow, 0, len(s.app.PendingImages))
-		for _, img := range s.app.PendingImages {
+		pendingImages := s.app.PendingImagesSnapshot()
+		images := make([]imageAttachmentRow, 0, len(pendingImages))
+		for _, img := range pendingImages {
 			images = append(images, imageAttachmentRow{
 				Path: img.Path, MediaType: img.MediaType,
 				Bytes: img.Bytes, Width: img.Width, Height: img.Height,
@@ -437,8 +438,9 @@ func (s *Server) execControl(ctx context.Context, req Request) (data any, refres
 		}
 		return textAttachmentRow{Attached: true, Path: file.Path, MediaType: "text/plain", Bytes: len(file.Content)}, false, nil
 	case "list_pending_files":
-		files := make([]textAttachmentRow, 0, len(s.app.PendingFiles))
-		for _, file := range s.app.PendingFiles {
+		pendingFiles := s.app.PendingFilesSnapshot()
+		files := make([]textAttachmentRow, 0, len(pendingFiles))
+		for _, file := range pendingFiles {
 			files = append(files, textAttachmentRow{Path: file.Path, MediaType: "text/plain", Bytes: len(file.Content)})
 		}
 		return struct {

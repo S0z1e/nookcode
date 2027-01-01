@@ -26,6 +26,8 @@ const (
 	maxDocumentArchiveBytes            = 64 << 20
 	maxDocumentArchiveEntries          = 4096
 	maxDocumentArchiveEntryBytes       = 32 << 20
+	maxSharedStringEntries             = 262144
+	maxSharedStringBytes               = 8 << 20
 	documentTruncationMarker           = "\n[truncated]"
 )
 
@@ -415,6 +417,17 @@ func extractParagraphXML(r io.Reader, out *documentTextCollector) error {
 }
 
 func (a *documentArchive) extractSpreadsheetText(out *documentTextCollector) error {
+	files := make([]*zip.File, 0)
+	for name, file := range a.files {
+		if strings.HasPrefix(name, "xl/worksheets/") && strings.HasSuffix(name, ".xml") {
+			files = append(files, file)
+		}
+	}
+	if len(files) == 0 {
+		// Shared strings are only reachable through worksheet cells. Do not
+		// spend archive budget or memory parsing an unreferenced table.
+		return nil
+	}
 	var shared []string
 	if a.files["xl/sharedStrings.xml"] != nil {
 		var err error
@@ -424,12 +437,6 @@ func (a *documentArchive) extractSpreadsheetText(out *documentTextCollector) err
 			return serr
 		}); err != nil {
 			return err
-		}
-	}
-	files := make([]*zip.File, 0)
-	for name, file := range a.files {
-		if strings.HasPrefix(name, "xl/worksheets/") && strings.HasSuffix(name, ".xml") {
-			files = append(files, file)
 		}
 	}
 	sortDocumentEntries(files)
@@ -450,6 +457,7 @@ func extractSharedStrings(r io.Reader) ([]string, error) {
 	decoder := xml.NewDecoder(r)
 	var values []string
 	var current strings.Builder
+	retainedBytes := 0
 	inItem, inText := false, false
 	for {
 		token, err := decoder.Token()
@@ -479,7 +487,18 @@ func extractSharedStrings(r io.Reader) ([]string, error) {
 			case "t":
 				inText = false
 			case "si":
-				values = append(values, current.String())
+				if !inItem {
+					continue
+				}
+				if len(values) >= maxSharedStringEntries {
+					return nil, fmt.Errorf("shared strings exceed %d entries", maxSharedStringEntries)
+				}
+				value := current.String()
+				if len(value) > maxSharedStringBytes-retainedBytes {
+					return nil, fmt.Errorf("shared strings exceed %d retained bytes", maxSharedStringBytes)
+				}
+				values = append(values, value)
+				retainedBytes += len(value)
 				inItem = false
 			}
 		}
@@ -568,7 +587,12 @@ func sortDocumentEntries(files []*zip.File) {
 	sort.Slice(files, func(i, j int) bool {
 		left, right := files[i].Name, files[j].Name
 		leftNumber, rightNumber := documentEntryNumber(left), documentEntryNumber(right)
-		if leftNumber >= 0 && rightNumber >= 0 {
+		if (leftNumber >= 0) != (rightNumber >= 0) {
+			// Numbered parts (sheet2.xml, slide10.xml) sort before unnumbered
+			// parts; mixing the two comparisons by name alone is not transitive.
+			return leftNumber >= 0
+		}
+		if leftNumber >= 0 && leftNumber != rightNumber {
 			return leftNumber < rightNumber
 		}
 		return left < right

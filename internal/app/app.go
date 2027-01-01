@@ -54,6 +54,10 @@ type App struct {
 	PendingFiles     []llm.TextAttachment
 	PendingDocuments []llm.DocumentAttachment
 	pendingMu        sync.Mutex
+	// pendingGeneration changes whenever an attach path commits or a queue
+	// clear runs. Attach operations load/check outside pendingMu against a
+	// snapshot, then commit only if the generation is still current.
+	pendingGeneration uint64
 	// Plugins is the loaded plugin registry (nil = none loaded).
 	Plugins *plugins.Registry
 	// Hooks runs optional declarative shell hooks configured in config.json.
@@ -205,8 +209,8 @@ func (a *App) switchModel(provider, model string, check func(config.Model) error
 		return "", "", "", err
 	}
 	imageInput := slices.Contains(mdl.Input, "image")
-	if !imageInput && len(a.PendingImages) > 0 {
-		return "", "", "", fmt.Errorf("cannot switch to text-only model %q while %d image(s) are pending", mdl.ID, len(a.PendingImages))
+	if pendingImages := len(a.PendingImagesSnapshot()); !imageInput && pendingImages > 0 {
+		return "", "", "", fmt.Errorf("cannot switch to text-only model %q while %d image(s) are pending", mdl.ID, pendingImages)
 	}
 	if check != nil {
 		if err := check(mdl); err != nil {
@@ -393,9 +397,7 @@ func (a *App) activateSession(old, store *session.Store, history []llm.Message, 
 	a.clearImageCache()
 	a.hydrateImages(history)
 	a.History = history
-	a.PendingImages = nil
-	a.PendingFiles = nil
-	a.clearPendingDocuments()
+	a.clearPendingAttachments()
 	a.ResumedMessage = resumedMsg
 	a.resetToolMode()
 	if a.Cfg != nil {

@@ -26,42 +26,121 @@ type cachedImage struct {
 	bytes int
 }
 
+type pendingAttachmentSnapshot struct {
+	images     []llm.Image
+	files      []llm.TextAttachment
+	documents  []llm.DocumentAttachment
+	generation uint64
+}
+
+// snapshotPendingAttachments clones every pending queue under pendingMu.
+// pendingMu is a leaf lock and is only held for these slice clones and for
+// narrow commit/clear steps; file loading, extraction, and context checks
+// all run against the snapshot after the lock is released.
+func (a *App) snapshotPendingAttachments() pendingAttachmentSnapshot {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	return pendingAttachmentSnapshot{
+		images:     slices.Clone(a.PendingImages),
+		files:      slices.Clone(a.PendingFiles),
+		documents:  slices.Clone(a.PendingDocuments),
+		generation: a.pendingGeneration,
+	}
+}
+
+// commitPendingAttachments installs mutate's queue changes only if no attach
+// or clear has committed since snapshot was taken. It reports whether the
+// commit landed; callers retry against a fresh snapshot when it did not.
+func (a *App) commitPendingAttachments(snapshot pendingAttachmentSnapshot, mutate func()) bool {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if a.pendingGeneration != snapshot.generation {
+		return false
+	}
+	mutate()
+	a.pendingGeneration++
+	return true
+}
+
+// pendingGenerationCurrent reports whether snapshot still describes the
+// pending queues, without mutating them.
+func (a *App) pendingGenerationCurrent(snapshot pendingAttachmentSnapshot) bool {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	return a.pendingGeneration == snapshot.generation
+}
+
 // AttachImage loads one image file and queues it for the next turn.
 // At most MaxImagesPerMessage wait for a turn.
 func (a *App) AttachImage(path string) (llm.Image, error) {
-	if len(a.PendingImages) >= tools.MaxImagesPerMessage {
+	if len(a.snapshotPendingAttachments().images) >= tools.MaxImagesPerMessage {
 		return llm.Image{}, fmt.Errorf("at most %d images per message", tools.MaxImagesPerMessage)
 	}
 	img, err := a.Cfg.Exec.LoadImage(path)
 	if err != nil {
 		return llm.Image{}, err
 	}
-	a.PendingImages = append(a.PendingImages, img)
-	return img, nil
+	for {
+		snapshot := a.snapshotPendingAttachments()
+		if len(snapshot.images) >= tools.MaxImagesPerMessage {
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.Image{}, fmt.Errorf("at most %d images per message", tools.MaxImagesPerMessage)
+			}
+			continue
+		}
+		candidate := append(snapshot.images, img)
+		if a.commitPendingAttachments(snapshot, func() { a.PendingImages = candidate }) {
+			return img, nil
+		}
+	}
 }
 
 // AttachFile queues a snapshot of a text file for the next task.
 func (a *App) AttachFile(path string) (llm.TextAttachment, error) {
-	if len(a.PendingFiles) >= maxFilesPerMessage {
+	if len(a.snapshotPendingAttachments().files) >= maxFilesPerMessage {
 		return llm.TextAttachment{}, fmt.Errorf("at most %d text attachments per message", maxFilesPerMessage)
 	}
 	file, err := a.Cfg.Exec.LoadTextAttachment(path)
 	if err != nil {
 		return llm.TextAttachment{}, err
 	}
-	total := len(file.Content)
-	for _, pending := range a.PendingFiles {
-		total += len(pending.Content)
+	for {
+		snapshot := a.snapshotPendingAttachments()
+		if len(snapshot.files) >= maxFilesPerMessage {
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.TextAttachment{}, fmt.Errorf("at most %d text attachments per message", maxFilesPerMessage)
+			}
+			continue
+		}
+		total := len(file.Content)
+		for _, pending := range snapshot.files {
+			total += len(pending.Content)
+		}
+		if total > tools.MaxTextAttachmentBytes {
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.TextAttachment{}, fmt.Errorf("text attachments may total at most %d bytes per message", tools.MaxTextAttachmentBytes)
+			}
+			continue
+		}
+		pending := slices.Concat(snapshot.files, []llm.TextAttachment{file})
+		checkErr := a.checkAttachmentContext(llm.Message{
+			Role: "user", Kind: "task",
+			Images: snapshot.images, Files: pending, Documents: snapshot.documents,
+		})
+		committed := false
+		if checkErr == nil {
+			committed = a.commitPendingAttachments(snapshot, func() { a.PendingFiles = pending })
+		} else {
+			// A stale snapshot must not turn into a spurious budget rejection:
+			// only surface the error if the queues are still as snapshotted.
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.TextAttachment{}, checkErr
+			}
+		}
+		if committed {
+			return file, nil
+		}
 	}
-	if total > tools.MaxTextAttachmentBytes {
-		return llm.TextAttachment{}, fmt.Errorf("text attachments may total at most %d bytes per message", tools.MaxTextAttachmentBytes)
-	}
-	pending := slices.Concat(a.PendingFiles, []llm.TextAttachment{file})
-	if err := a.checkAttachmentContext(llm.Message{Role: "user", Kind: "task", Images: a.PendingImages, Files: pending}); err != nil {
-		return llm.TextAttachment{}, err
-	}
-	a.PendingFiles = pending
-	return file, nil
 }
 
 func (a *App) checkAttachmentContext(task llm.Message) error {
@@ -105,36 +184,56 @@ type PendingDocumentInfo struct {
 }
 
 // AttachDocument extracts text when possible and appends one pending document.
+// Extraction (disk I/O and up to 30s of pdftotext) and the context-budget
+// check run outside pendingMu against a queue snapshot; the commit is a
+// narrow generation-checked append, retried if another attach or a clear
+// landed meanwhile. Pending order is therefore commit order, and duplicate
+// documents remain allowed exactly as before.
 func (a *App) AttachDocument(path string) (llm.DocumentAttachment, error) {
-	a.pendingMu.Lock()
-	defer a.pendingMu.Unlock()
-	if len(a.PendingDocuments) >= llm.MaxDocumentsPerMessage {
+	if path == "" {
+		return llm.DocumentAttachment{}, fmt.Errorf("attach_document path is required")
+	}
+	if len(a.snapshotPendingAttachments().documents) >= llm.MaxDocumentsPerMessage {
 		return llm.DocumentAttachment{}, fmt.Errorf("at most %d documents per message", llm.MaxDocumentsPerMessage)
 	}
 	if a.Root != "" && !filepath.IsAbs(path) {
 		path = filepath.Join(a.Root, path)
 	}
-	doc, err := llm.LoadDocument(path)
+	loaded, err := llm.LoadDocument(path)
 	if err != nil {
 		return llm.DocumentAttachment{}, err
 	}
-	used := 0
-	for _, pending := range a.PendingDocuments {
-		used += len(pending.Text)
+	for {
+		snapshot := a.snapshotPendingAttachments()
+		if len(snapshot.documents) >= llm.MaxDocumentsPerMessage {
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.DocumentAttachment{}, fmt.Errorf("at most %d documents per message", llm.MaxDocumentsPerMessage)
+			}
+			continue
+		}
+		used := 0
+		for _, pending := range snapshot.documents {
+			used += len(pending.Text)
+		}
+		doc := llm.FitDocumentText(loaded, llm.MaxMessageDocumentTextBytes-used)
+		candidate := make([]llm.DocumentAttachment, 0, len(snapshot.documents)+1)
+		candidate = append(candidate, snapshot.documents...)
+		candidate = append(candidate, doc)
+		checkErr := a.checkAttachmentContext(llm.Message{
+			Role: "user", Kind: "task",
+			Images: snapshot.images, Files: snapshot.files,
+			Documents: candidate,
+		})
+		if checkErr != nil {
+			if a.pendingGenerationCurrent(snapshot) {
+				return llm.DocumentAttachment{}, checkErr
+			}
+			continue
+		}
+		if a.commitPendingAttachments(snapshot, func() { a.PendingDocuments = candidate }) {
+			return doc, nil
+		}
 	}
-	doc = llm.FitDocumentText(doc, llm.MaxMessageDocumentTextBytes-used)
-	candidate := make([]llm.DocumentAttachment, 0, len(a.PendingDocuments)+1)
-	candidate = append(candidate, a.PendingDocuments...)
-	candidate = append(candidate, doc)
-	if err := a.checkAttachmentContext(llm.Message{
-		Role: "user", Kind: "task",
-		Images: a.PendingImages, Files: a.PendingFiles,
-		Documents: candidate,
-	}); err != nil {
-		return llm.DocumentAttachment{}, err
-	}
-	a.PendingDocuments = candidate
-	return doc, nil
 }
 
 // PendingDocumentsInfo returns a snapshot without extracted document text.
@@ -160,10 +259,32 @@ func (a *App) pendingDocumentsSnapshot() []llm.DocumentAttachment {
 	return slices.Clone(a.PendingDocuments)
 }
 
+// PendingImagesSnapshot returns a copy of the pending image queue.
+func (a *App) PendingImagesSnapshot() []llm.Image {
+	return a.snapshotPendingAttachments().images
+}
+
+// PendingFilesSnapshot returns a copy of the pending text-file queue.
+func (a *App) PendingFilesSnapshot() []llm.TextAttachment {
+	return a.snapshotPendingAttachments().files
+}
+
 // clearPendingDocuments clears the pending document queue under pendingMu.
 func (a *App) clearPendingDocuments() {
 	a.pendingMu.Lock()
 	a.PendingDocuments = nil
+	a.pendingGeneration++
+	a.pendingMu.Unlock()
+}
+
+// clearPendingAttachments clears every pending queue atomically under
+// pendingMu and invalidates optimistic attach snapshots.
+func (a *App) clearPendingAttachments() {
+	a.pendingMu.Lock()
+	a.PendingImages = nil
+	a.PendingFiles = nil
+	a.PendingDocuments = nil
+	a.pendingGeneration++
 	a.pendingMu.Unlock()
 }
 
@@ -234,11 +355,12 @@ func (a *App) cacheImage(path, digest, data string, size int) {
 
 func (r *Runner) handleImage(arg string) {
 	if arg == "" {
-		if len(r.App.PendingImages) == 0 {
+		pending := r.App.PendingImagesSnapshot()
+		if len(pending) == 0 {
 			r.Print("No images attached. Usage: /image <path> (png, jpg, gif, webp).")
 			return
 		}
-		for _, img := range r.App.PendingImages {
+		for _, img := range pending {
 			r.Print("Attached: %s", img.Describe())
 		}
 		return
@@ -253,10 +375,11 @@ func (r *Runner) handleImage(arg string) {
 
 func (r *Runner) handleAttach(arg string) {
 	if arg == "" {
-		if len(r.App.PendingFiles) == 0 {
+		pending := r.App.PendingFilesSnapshot()
+		if len(pending) == 0 {
 			r.Print("No text files attached. Usage: /attach <path>.")
 		}
-		for _, file := range r.App.PendingFiles {
+		for _, file := range pending {
 			r.Print("Attached: %q (%d bytes)", file.Path, len(file.Content))
 		}
 		return

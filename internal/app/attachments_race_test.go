@@ -136,3 +136,40 @@ func TestPendingDocumentsConcurrentActivateSessionClear(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestAttachDocumentConcurrentAttachAndInfo(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(path, []byte("concurrent document"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{Root: root}
+	const attempts = 32
+	results := make(chan error, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err := a.AttachDocument(path)
+			results <- err
+		}()
+		go func() {
+			defer wg.Done()
+			_ = a.PendingDocumentsInfo()
+		}()
+	}
+	wg.Wait()
+	close(results)
+	succeeded := 0
+	for err := range results {
+		if err == nil {
+			succeeded++
+		} else if !strings.Contains(err.Error(), "at most 8 documents") {
+			t.Fatalf("concurrent attach error = %v", err)
+		}
+	}
+	if succeeded != llm.MaxDocumentsPerMessage || len(a.PendingDocumentsInfo()) != llm.MaxDocumentsPerMessage {
+		t.Fatalf("concurrent attach succeeded=%d pending=%d, want %d", succeeded, len(a.PendingDocumentsInfo()), llm.MaxDocumentsPerMessage)
+	}
+}

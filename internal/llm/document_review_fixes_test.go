@@ -87,3 +87,63 @@ func TestOpenDocumentArchiveEntryCap(t *testing.T) {
 		t.Fatal("archive over entry cap accepted")
 	}
 }
+
+func TestLoadDocumentSharedStringsEntryCapDegradesToBinary(t *testing.T) {
+	shared := "<sst>" + strings.Repeat("<si/>", maxSharedStringEntries+1) + "</sst>"
+	sheet := `<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>`
+	path := writeOOXMLTestArchive(t, ".xlsx", "many-shared", map[string]string{
+		"xl/sharedStrings.xml":     shared,
+		"xl/worksheets/sheet1.xml": sheet,
+	})
+	doc, err := LoadDocument(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Kind != "binary" || doc.Text != "" {
+		t.Fatalf("shared strings over entry cap = kind %q text len %d, want binary fallback", doc.Kind, len(doc.Text))
+	}
+}
+
+func TestExtractSharedStringsRetainedByteCap(t *testing.T) {
+	entry := "<si><t>" + strings.Repeat("x", officeTextCollectLimit) + "</t></si>"
+	shared := "<sst>" + strings.Repeat(entry, maxSharedStringBytes/officeTextCollectLimit+1) + "</sst>"
+	if _, err := extractSharedStrings(strings.NewReader(shared)); err == nil {
+		t.Fatal("shared strings over retained byte cap accepted")
+	}
+}
+
+func TestLoadDocumentSkipsSharedStringsWithoutWorksheets(t *testing.T) {
+	path := writeOOXMLTestArchive(t, ".xlsx", "no-sheets", map[string]string{
+		"xl/sharedStrings.xml": "<sst><si><t>unreferenced</t>",
+	})
+	doc, err := LoadDocument(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Kind != "text" || doc.Text != "" {
+		t.Fatalf("xlsx without worksheets = kind %q text %q, want empty text", doc.Kind, doc.Text)
+	}
+}
+
+func TestSortDocumentEntriesTotalOrder(t *testing.T) {
+	files := []*zip.File{
+		{FileHeader: zip.FileHeader{Name: "xl/worksheets/sheet10.xml"}},
+		{FileHeader: zip.FileHeader{Name: "xl/worksheets/sheetA.xml"}},
+		{FileHeader: zip.FileHeader{Name: "xl/worksheets/sheet2.xml"}},
+		{FileHeader: zip.FileHeader{Name: "xl/worksheets/sheet1.xml"}},
+	}
+	sortDocumentEntries(files)
+	got := make([]string, 0, len(files))
+	for _, file := range files {
+		got = append(got, file.Name)
+	}
+	want := []string{
+		"xl/worksheets/sheet1.xml",
+		"xl/worksheets/sheet2.xml",
+		"xl/worksheets/sheet10.xml",
+		"xl/worksheets/sheetA.xml",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("sorted entries = %v, want %v", got, want)
+	}
+}
