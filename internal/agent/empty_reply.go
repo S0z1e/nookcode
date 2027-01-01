@@ -41,6 +41,31 @@ func dropStaleEmptyReplyRetries(msgs []llm.Message) []llm.Message {
 	return out
 }
 
+// withoutEmptyReplyRetries returns msgs with every synthetic re-prompt
+// removed, for durable writes: a checkpoint replacement built from the live
+// history (prune compaction, or guidance appended after the re-prompt) must
+// not carry it into the session marker. The in-memory history keeps it, so
+// the retry request still sees the instruction.
+func withoutEmptyReplyRetries(msgs []llm.Message) []llm.Message {
+	found := false
+	for _, m := range msgs {
+		if m.Kind == emptyReplyRetryKind {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return msgs
+	}
+	out := make([]llm.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Kind != emptyReplyRetryKind {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // settleRefusalOrEmpty settles a no-tool-call reply that is a refusal or
 // empty. Refusals fail immediately; an empty non-refusal reply is
 // re-prompted up to the configured empty-reply retry bound while the turn

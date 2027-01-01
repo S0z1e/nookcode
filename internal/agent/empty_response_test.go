@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"nook/internal/checkpoint"
 	"nook/internal/llm"
 	"nook/internal/session"
 	"nook/internal/tools"
@@ -228,5 +229,68 @@ func TestPromptViewDropsStaleEmptyReplyRetry(t *testing.T) {
 	})
 	if len(live) == 0 || live[len(live)-1].Kind != emptyReplyRetryKind {
 		t.Fatalf("trailing synthetic instruction dropped: %v", live)
+	}
+}
+
+// Prune compaction commits the repaired live history as the session marker;
+// a trailing synthetic re-prompt in that history must be stripped from the
+// durable copy while staying in memory for the retry request.
+func TestPruneCompactionDoesNotPersistEmptyReplyRetry(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	store, err := session.New("empty-reply-prune")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	exitZero := 0
+	persisted := []llm.Message{
+		{Role: "user", Kind: "task", Content: "monitor background builds"},
+		{
+			Role:    "user",
+			Kind:    "job",
+			Content: "Background job bg-1 finished (exit 0).\n" + strings.Repeat("build log line\n", 3000),
+			Observation: &llm.ToolObservation{
+				Tool:       "bash",
+				OutputFile: "/tmp/session/bash-output/bg-1.log",
+				Jobs: []checkpoint.Job{{
+					ID: "bg-1", Started: time.Now().UTC(), Command: "make", OutputFile: "/tmp/session/bash-output/bg-1.log",
+					Status: checkpoint.Done, ExitCode: &exitZero, Delivered: true,
+				}},
+			},
+		},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "last", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "last", Content: "latest output"},
+		{Role: "assistant", Content: ""},
+	}
+	for _, m := range persisted {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	synthetic := llm.Message{Role: "user", Kind: emptyReplyRetryKind, Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."}
+	msgs := append(append([]llm.Message(nil), persisted...), synthetic)
+	cfg := &Config{Session: store, ContextLimit: 20000}
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, _, err := cfg.compactInLoop(context.Background(), msgs, nil)
+	if err != nil {
+		t.Fatalf("compactInLoop failed: %v", err)
+	}
+	if cfg.LastCompactStats == nil || cfg.LastCompactStats.Mode != "prune" {
+		t.Fatalf("expected prune compaction, got %+v", cfg.LastCompactStats)
+	}
+	if len(out) == 0 || out[len(out)-1].Kind != emptyReplyRetryKind {
+		t.Fatalf("in-memory history lost the synthetic re-prompt: %v", out)
+	}
+	saved, err := session.Load(store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range saved {
+		if m.Kind == emptyReplyRetryKind {
+			t.Fatalf("synthetic retry instruction persisted in compact marker: %+v in %v", m, saved)
+		}
 	}
 }
