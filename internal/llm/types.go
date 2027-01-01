@@ -23,8 +23,9 @@ type Message struct {
 	// Images are attached images (user messages only). The session
 	// file stores their path and media type, never the bytes; the
 	// bytes are re-read from disk on --resume.
-	Images []Image          `json:"images,omitempty"`
-	Files  []TextAttachment `json:"files,omitempty"`
+	Images    []Image              `json:"images,omitempty"`
+	Files     []TextAttachment     `json:"files,omitempty"`
+	Documents []DocumentAttachment `json:"documents,omitempty"`
 	// AnthropicContent preserves provider blocks and signatures for exact replay.
 	AnthropicContent []AnthropicContentBlock `json:"anthropic_content,omitempty"`
 	// GeminiThoughtSignatures preserves opaque Gemini 2.5/3.0 thoughtSignature

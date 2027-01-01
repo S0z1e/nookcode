@@ -106,6 +106,7 @@ func messageBaseBytes(m *llm.Message, contentLen int) (int, int) {
 	for i := range m.Files {
 		total += len(m.Files[i].Content) + len(m.Files[i].Path) + 64
 	}
+	total += llm.DocumentsPromptBytes(m.Documents)
 	for i := range m.AnthropicContent {
 		block := &m.AnthropicContent[i]
 		total += len(block.Thinking) + len(block.Signature) + len(block.Data) + 24

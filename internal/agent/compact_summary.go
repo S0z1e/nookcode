@@ -194,6 +194,14 @@ func summaryEntry(m llm.Message, limit, toolBytes int, preserveText bool) (strin
 		b.WriteString(truncateForSummary(file.PromptText(), min(2048, remaining-1)))
 		b.WriteByte('\n')
 	}
+	for _, doc := range m.Documents {
+		remaining := limit - b.Len()
+		if remaining < 128 {
+			break
+		}
+		b.WriteString(truncateForSummary(doc.PromptText(), min(2048, remaining-1)))
+		b.WriteByte('\n')
+	}
 	if preserveText && m.Role != "tool" && b.Len() > limit {
 		return "", fmt.Errorf("summary source message exceeds input budget")
 	}
