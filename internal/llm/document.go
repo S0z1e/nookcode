@@ -61,7 +61,13 @@ func (d DocumentAttachment) PromptText() string {
 		return header + "\n[Text extraction unavailable: the document content could not be extracted and is not included. " +
 			"The file is at the path above; available tools may not be able to read this binary format.]"
 	}
-	return header + "\n" + d.Text
+	text := d.Text
+	// PDF extraction caps at the byte limit without embedding the marker
+	// (unlike truncateDocumentText), so render it from the flag here.
+	if d.Truncated && !strings.HasSuffix(text, documentTruncationMarker) {
+		text += documentTruncationMarker
+	}
+	return header + "\n" + text
 }
 
 // FitDocumentText applies the remaining per-message extracted-text budget.

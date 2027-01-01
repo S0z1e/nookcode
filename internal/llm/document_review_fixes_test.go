@@ -23,6 +23,24 @@ func TestDocumentPromptTextBinaryFullPath(t *testing.T) {
 	}
 }
 
+func TestDocumentPromptTextTruncatedMarker(t *testing.T) {
+	// PDF path: Truncated set, marker not embedded in Text.
+	pdf := DocumentAttachment{Path: "/tmp/big.pdf", MediaType: "application/pdf", Size: 1 << 20, Kind: "text", Text: "page one", Truncated: true}
+	if got := pdf.PromptText(); !strings.HasSuffix(got, "page one"+documentTruncationMarker) {
+		t.Errorf("truncated PDF PromptText = %q, want trailing marker", got)
+	}
+	// Other formats embed the marker via truncateDocumentText; no doubling.
+	embedded := DocumentAttachment{Path: "/tmp/big.txt", MediaType: "text/plain", Size: 1 << 20, Kind: "text", Text: "page one" + documentTruncationMarker, Truncated: true}
+	if got := embedded.PromptText(); strings.Count(got, documentTruncationMarker) != 1 {
+		t.Errorf("embedded-marker PromptText = %q, want exactly one marker", got)
+	}
+	// Untruncated text gets no marker.
+	whole := DocumentAttachment{Path: "/tmp/small.txt", MediaType: "text/plain", Size: 8, Kind: "text", Text: "page one"}
+	if got := whole.PromptText(); strings.Contains(got, documentTruncationMarker) {
+		t.Errorf("untruncated PromptText = %q, want no marker", got)
+	}
+}
+
 func TestValidateExtractedPDFText(t *testing.T) {
 	if _, err := validateExtractedPDFText("bad \xff text", false); err == nil {
 		t.Error("invalid UTF-8 accepted")
