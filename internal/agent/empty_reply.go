@@ -8,6 +8,39 @@ import (
 	"nook/internal/llm"
 )
 
+// emptyReplyRetryKind marks the synthetic re-prompt appended after an empty
+// reply. It is transient harness state, like the grace instruction: it lives
+// only in the running turn's in-memory messages and is never persisted, so an
+// abort during the retry pause cannot leave a dangling "continue" instruction
+// to be replayed on resume. Prompt rendering drops it once it is no longer
+// the trailing message (which also neutralises copies persisted by older
+// builds), and compaction treats it as scaffolding.
+const emptyReplyRetryKind = "empty_reply_retry"
+
+// dropStaleEmptyReplyRetries removes empty-reply re-prompts that are no
+// longer the trailing message: the model has already seen and acted on them,
+// or they dangle ahead of a newer user turn after an abort/resume.
+func dropStaleEmptyReplyRetries(msgs []llm.Message) []llm.Message {
+	stale := false
+	for i := 0; i+1 < len(msgs); i++ {
+		if msgs[i].Kind == emptyReplyRetryKind {
+			stale = true
+			break
+		}
+	}
+	if !stale {
+		return msgs
+	}
+	out := msgs[:0]
+	for i, m := range msgs {
+		if m.Kind == emptyReplyRetryKind && i+1 < len(msgs) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
 // settleRefusalOrEmpty settles a no-tool-call reply that is a refusal or
 // empty. Refusals fail immediately; an empty non-refusal reply is
 // re-prompted up to the configured empty-reply retry bound while the turn
@@ -28,12 +61,8 @@ func (t *taskRun) settleRefusalOrEmpty(assistant llm.Message, canContinue bool) 
 	maxRetries := t.c.effectiveEmptyReplyRetries()
 	if canContinue && t.emptyReplyRetries < maxRetries {
 		t.emptyReplyRetries++
-		msg := llm.Message{Role: "user", Kind: "empty_reply_retry", Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."}
-		t.msgs = append(t.msgs, msg)
-		t.c.persist(msg)
-		if t.c.persistErr != nil {
-			return true, true, false, t.c.persistErr
-		}
+		// In-memory only: never persisted (see emptyReplyRetryKind).
+		t.msgs = append(t.msgs, llm.Message{Role: "user", Kind: emptyReplyRetryKind, Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."})
 		if !t.c.waitEmptyReplyRetry(t.ctx, t.emptyReplyRetries, maxRetries) {
 			_, _, err := t.fail(TerminalAbort, t.ctx.Err())
 			return true, true, false, err

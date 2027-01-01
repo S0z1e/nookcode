@@ -166,7 +166,7 @@ func renderCompaction(kind string, view compactionView, body llm.CompactionBody)
 // rather than record a step.
 func isCompactionScaffold(m llm.Message) bool {
 	switch m.Kind {
-	case "checkpoint", ledgerKind, summaryKind, retainedNoticeKind, "turn_context", guidanceMessageKind:
+	case "checkpoint", ledgerKind, summaryKind, retainedNoticeKind, "turn_context", guidanceMessageKind, emptyReplyRetryKind:
 		return true
 	}
 	return m.Role == "system" || session.IsTurnStart(m)

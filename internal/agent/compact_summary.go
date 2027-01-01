@@ -120,7 +120,7 @@ func buildCompactPromptForState(history []llm.Message, extras []string, maxBytes
 			m.Content = subtaskContextText(m, i == newestReceipt)
 		}
 		switch {
-		case m.Role == "system", m.Kind == "checkpoint", m.Kind == ledgerKind, m.Kind == summaryKind, m.Kind == retainedNoticeKind:
+		case m.Role == "system", m.Kind == "checkpoint", m.Kind == ledgerKind, m.Kind == summaryKind, m.Kind == retainedNoticeKind, m.Kind == emptyReplyRetryKind:
 			continue
 		}
 		entryLimit := min(summaryEntryBytes(maxBytes), remaining)

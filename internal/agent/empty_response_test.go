@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"nook/internal/llm"
+	"nook/internal/session"
 	"nook/internal/tools"
 	"strings"
 	"sync/atomic"
@@ -125,5 +127,106 @@ func TestEmptyReplyRecoversBeforeRetryBudget(t *testing.T) {
 	}
 	if len(delays) != 2 || delays[0] != 500*time.Millisecond || delays[1] != 500*time.Millisecond {
 		t.Fatalf("empty-reply delays = %v, want [500ms 500ms]", delays)
+	}
+}
+
+// The synthetic empty-reply re-prompt is transient: visible to the model on
+// the retry request, but never written to the session transcript, so an
+// abort during the retry pause leaves nothing dangling to replay on resume.
+func TestEmptyReplyRetryInstructionNotPersisted(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		abort bool
+	}{
+		{"abort during retry pause", true},
+		{"successful retry", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("USERPROFILE", t.TempDir())
+			store, err := session.New("empty-reply-transient")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			task := llm.Message{Role: "user", Kind: "task", Content: "task"}
+			if err := store.Append(task); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			var retryBody atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if calls.Add(1) == 1 {
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+					return
+				}
+				retryBody.Store(string(body))
+				fmt.Fprint(w, textSSE("recovered final answer"))
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg := &Config{
+				Client:  &llm.Client{BaseURL: srv.URL, APIKey: "fake", Model: "test"},
+				Exec:    &tools.Executor{Root: t.TempDir()},
+				Session: store, MaxSteps: 10,
+				Sleep: func(context.Context, time.Duration) bool {
+					if tc.abort {
+						cancel()
+						return false
+					}
+					return true
+				},
+			}
+			text, _, err := cfg.Run(ctx, []llm.Message{task})
+			if tc.abort {
+				if err == nil || cfg.LastTerminalReason != TerminalAbort || calls.Load() != 1 {
+					t.Fatalf("err=%v reason=%s calls=%d, want abort after 1 call", err, cfg.LastTerminalReason, calls.Load())
+				}
+			} else {
+				if err != nil || text != "recovered final answer" || calls.Load() != 2 {
+					t.Fatalf("text=%q err=%v calls=%d", text, err, calls.Load())
+				}
+				if body, _ := retryBody.Load().(string); !strings.Contains(body, "Your previous response was empty") {
+					t.Fatalf("retry request missing synthetic instruction: %s", body)
+				}
+			}
+			saved, err := session.Load(store.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range saved {
+				if m.Kind == emptyReplyRetryKind {
+					t.Fatalf("synthetic retry instruction persisted: %+v in %v", m, saved)
+				}
+			}
+		})
+	}
+}
+
+// A synthetic re-prompt persisted by an older build must not be replayed
+// ahead of a newer user turn; only a trailing one (the live retry) is sent.
+func TestPromptViewDropsStaleEmptyReplyRetry(t *testing.T) {
+	cfg := &Config{}
+	synthetic := llm.Message{Role: "user", Kind: emptyReplyRetryKind, Content: "continue"}
+	dangling := cfg.promptView([]llm.Message{
+		{Role: "user", Kind: "task", Content: "old task"},
+		{Role: "assistant", Content: ""},
+		synthetic,
+		{Role: "user", Kind: "task", Content: "new task"},
+	})
+	for _, m := range dangling {
+		if m.Kind == emptyReplyRetryKind {
+			t.Fatalf("dangling synthetic instruction replayed: %v", dangling)
+		}
+	}
+	live := cfg.promptView([]llm.Message{
+		{Role: "user", Kind: "task", Content: "task"},
+		{Role: "assistant", Content: ""},
+		synthetic,
+	})
+	if len(live) == 0 || live[len(live)-1].Kind != emptyReplyRetryKind {
+		t.Fatalf("trailing synthetic instruction dropped: %v", live)
 	}
 }

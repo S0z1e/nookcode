@@ -233,10 +233,13 @@ default.
 disables; range `0`–`5`) bounds extra re-prompts when the model returns a
 completed non-refusal response with empty text and no tool calls. Retries
 wait a fixed 500ms, emit a `notice` event before each wait, and reset on
-tool progress and on a new user turn. A refusal (`refusal` /
-`content_filter` finish reason or refusal text) still fails immediately
-without retry, and at the hard step cap an empty reply fails as an empty
-answer instead of retrying.
+tool progress and on a new user turn. A structured refusal (a `refusal`
+payload, or a `refusal` / `content_filter` finish reason) still fails
+immediately without retry — plain refusal text is a normal answer — and at
+the hard step cap an empty reply fails as an empty answer instead of
+retrying. The synthetic re-prompt is transient: it is never written to the
+session transcript, so aborting during the wait leaves no dangling
+instruction to replay on resume.
 
 ## Bash output limits
 

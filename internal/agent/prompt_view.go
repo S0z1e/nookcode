@@ -187,13 +187,13 @@ func hasAnchoredJob(msgs []llm.Message) bool {
 }
 
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
-	out := stoppedResultsView(session.RepairToolBatches(msgs))
+	out := dropStaleEmptyReplyRetries(stoppedResultsView(session.RepairToolBatches(msgs)))
 	truncateToolResultsInPlace(out, toolResultMaxChars)
 	return c.decoratePromptView(out)
 }
 
 func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
-	out := truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars)
+	out := dropStaleEmptyReplyRetries(truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars))
 	return c.decoratePromptView(out)
 }
 
@@ -312,7 +312,7 @@ func (p *promptViewCache) render(c *Config, msgs []llm.Message) []llm.Message {
 	added := msgs[p.srcLen:]
 	for i := range added {
 		m := &added[i]
-		if (m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "") || m.Role == "__subtask_start__" || m.Kind == "checkpoint" {
+		if (m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "") || m.Role == "__subtask_start__" || m.Kind == "checkpoint" || (p.srcLen > 0 && msgs[p.srcLen-1].Kind == emptyReplyRetryKind) {
 			return p.rebuild(c, msgs, guidanceEnabled)
 		}
 	}
@@ -355,7 +355,7 @@ func skipPersistedComparison(m *llm.Message, skipSystem bool) bool {
 	if skipSystem && m.Role == "system" {
 		return true
 	}
-	return m.Kind == guidanceMessageKind || (m.Kind == guidanceChunkKind && m.Role != "tool")
+	return m.Kind == emptyReplyRetryKind || m.Kind == guidanceMessageKind || (m.Kind == guidanceChunkKind && m.Role != "tool")
 }
 
 func persistedContent(m *llm.Message) string {
