@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"nook/internal/approvalmode"
@@ -287,32 +286,8 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 		_, _, err := t.finishBlocked()
 		return true, false, err
 	}
-	if assistant.Refusal != "" || assistant.FinishReason == "refusal" || assistant.FinishReason == "content_filter" {
-		message := "model refused the request"
-		if assistant.Refusal != "" {
-			message += ": " + assistant.Refusal
-		}
-		_, _, err := t.fail(TerminalError, fmt.Errorf("%s", message))
-		return true, false, err
-	}
-	if strings.TrimSpace(t.lastText) == "" {
-		maxRetries := t.c.effectiveEmptyReplyRetries()
-		if canContinue && t.emptyReplyRetries < maxRetries {
-			t.emptyReplyRetries++
-			msg := llm.Message{Role: "user", Kind: "empty_reply_retry", Content: "Your previous response was empty. Please continue the task and give your answer or call the next tool now."}
-			t.msgs = append(t.msgs, msg)
-			t.c.persist(msg)
-			if t.c.persistErr != nil {
-				return true, false, t.c.persistErr
-			}
-			if !t.c.waitEmptyReplyRetry(t.ctx, t.emptyReplyRetries, maxRetries) {
-				_, _, err := t.fail(TerminalAbort, t.ctx.Err())
-				return true, false, err
-			}
-			return false, false, nil
-		}
-		_, _, err := t.fail(TerminalError, errors.New("model returned an empty answer without tool calls"))
-		return true, false, err
+	if handled, finished, breakToCap, err := t.settleRefusalOrEmpty(assistant, canContinue); handled {
+		return finished, breakToCap, err
 	}
 
 	if vetoed, err := t.checkStopHooks(); err != nil {
