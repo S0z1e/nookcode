@@ -316,7 +316,9 @@ func (s *binaryScanner) Write(p []byte) (int, error) {
 	}
 	for len(data) > 0 {
 		r, size := utf8.DecodeRune(data)
-		if r == utf8.RuneError {
+		// RuneError with size 3 is a literal U+FFFD, valid text
+		// checkReadText accepts; only size 1 is an invalid byte.
+		if r == utf8.RuneError && size == 1 {
 			if size == 1 && !utf8.FullRune(data) {
 				// Incomplete sequence at the chunk boundary;
 				// validate it with the next chunk.

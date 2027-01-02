@@ -327,3 +327,26 @@ func TestReadHugeFileDeepOffsetEstablishesNoVersion(t *testing.T) {
 		t.Fatalf("line edit after huge-file read = %v, want known-version rejection", err)
 	}
 }
+
+func TestReadHugeFileLiteralReplacementCharNoBinaryWarning(t *testing.T) {
+	e := &Executor{Root: t.TempDir()}
+	// >8 MiB so the streaming binaryScanner validates the head; a
+	// literal U+FFFD is valid UTF-8 text, not binary content.
+	line := strings.Repeat("x", 99) + "\n"
+	var b strings.Builder
+	for b.Len() < 9<<20 {
+		b.WriteString(line)
+	}
+	data := []byte(b.String())
+	copy(data[1<<20:], []byte("\uFFFD"))
+	if err := os.WriteFile(filepath.Join(e.Root, "huge.txt"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.Read(ReadArgs{Path: "huge.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "binary/non-UTF-8") {
+		t.Fatalf("literal U+FFFD in huge file got a binary warning: tail %q", out[len(out)-300:])
+	}
+}
