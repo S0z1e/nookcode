@@ -52,6 +52,13 @@ func (e *Executor) snapshotPath(path string) string {
 	return filepath.Clean(path)
 }
 
+// resetSnapshots clears all known versions on session switch.
+func (e *Executor) resetSnapshots() {
+	e.snapshotsMu.Lock()
+	e.snapshots = nil
+	e.snapshotsMu.Unlock()
+}
+
 func (e *Executor) lookupSnapshot(path string) (readSnapshot, bool) {
 	e.snapshotsMu.Lock()
 	defer e.snapshotsMu.Unlock()
