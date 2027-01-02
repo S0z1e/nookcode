@@ -182,8 +182,10 @@
   to pass; a partial read is not the whole file. An explicit large
   `limit` raises the line count but not the byte cap. A single line
   longer than the window is clipped and the footer says to inspect the
-  rest with `grep` or `bash`. Directory reads are unchanged (default
-  100 entries, max 500).
+  rest with `grep` or `bash`. Directory reads page the same way
+  (default 100 entries, max 500, within the same 30 KiB rendered
+  budget; when the budget cuts a page, a footer names the shown
+  entry range and the next `offset` to pass).
 - Editing: `edit` takes either `oldText` (must match exactly once —
   a failed match names the closest lines, so the call can be fixed
   instead of re-reading the file) or `startLine`/`endLine` (1-based,

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"nook/internal/fileguard"
+	"nook/internal/textutil"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -34,7 +35,7 @@ func (e *Executor) Read(a ReadArgs) (string, error) { return e.ReadContext(conte
 
 // Reads have bounded scan and snapshot costs, independent of an enormous file
 // or directory. Large-file reads never authorize an edit against an unseen hash.
-func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) {
+func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -49,6 +50,16 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 	if dir, ok := e.outputDirBase(a.Path); ok {
 		base = dir
 	}
+	// A snapshot recorded before the content is validated must not
+	// survive any failed read — binary content, an I/O error, or
+	// cancellation in the scan or the limit peek — or the failed
+	// read would authorise line edits to unseen content.
+	snapshotRecorded := false
+	defer func() {
+		if snapshotRecorded && err != nil {
+			e.invalidateReadSnapshot(base, a.Path)
+		}
+	}()
 	f, err := fileguard.Open(base, a.Path)
 	if err != nil {
 		return "", err
@@ -74,6 +85,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 				}
 				if int64(len(buf)) <= 256*1024 {
 					e.rememberSnapshot(a.Path, sha256.Sum256(buf))
+					snapshotRecorded = true
 					readerSrc = bytes.NewReader(buf)
 				} else {
 					if _, err := f.Seek(0, 0); err != nil {
@@ -88,6 +100,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 						var digest [32]byte
 						copy(digest[:], h.Sum(nil))
 						e.rememberSnapshot(a.Path, digest)
+						snapshotRecorded = true
 					}
 					if _, err := f.Seek(0, 0); err != nil {
 						return "", err
@@ -103,6 +116,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 					var digest [32]byte
 					copy(digest[:], h.Sum(nil))
 					e.rememberSnapshot(a.Path, digest)
+					snapshotRecorded = true
 				}
 				if _, err := f.Seek(0, 0); err != nil {
 					return "", err
@@ -186,6 +200,14 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 		content := strings.TrimSuffix(string(data), "\n")
 		rendered := fmt.Sprintf("%d\t%s\n", line+1, content)
 		if shown > 0 && out.Len()+len(rendered) > budget {
+			if eof && len(data) == 0 {
+				// The trailing-newline phantom line carries no
+				// content and no real lines follow it, so a
+				// continuation footer would point at an offset
+				// that returns empty. The window already holds
+				// every real line; end without a footer.
+				return out.String(), nil
+			}
 			// This line starts the next window; it is not shown,
 			// so it is not binary-checked here either. Paging to
 			// it with the footer offset checks it then.
@@ -206,7 +228,6 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 				clippedContent = clippedContent[:len(clippedContent)-1]
 			}
 			if err := checkReadText(clippedContent); err != nil {
-				e.invalidateReadSnapshot(base, a.Path)
 				return "", err
 			}
 			fmt.Fprintf(&out, "%d\t%s\n", line+1, clippedContent)
@@ -215,7 +236,6 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 			return out.String(), nil
 		}
 		if err := checkReadText(data); err != nil {
-			e.invalidateReadSnapshot(base, a.Path)
 			return "", err
 		}
 		out.WriteString(rendered)
@@ -244,9 +264,12 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 
 // invalidateReadSnapshot drops any edit version a failed read may
 // have recorded before its content was validated, so a read that
-// errors (binary, non-UTF-8, control bytes) establishes no version
-// and cannot authorise line edits. Snapshots are only recorded for
-// workspace-root reads, so other bases leave them untouched.
+// errors (binary, non-UTF-8, control bytes, I/O failure, or
+// cancellation) establishes no version and cannot authorise line
+// edits. ReadContext calls it from a deferred cleanup covering
+// every error return after a snapshot is recorded. Snapshots are
+// only recorded for workspace-root reads, so other bases leave
+// them untouched.
 func (e *Executor) invalidateReadSnapshot(base, path string) {
 	if base == e.Root {
 		e.invalidateSnapshot(path)
@@ -311,6 +334,15 @@ func readDirectory(ctx context.Context, f *os.File, a ReadArgs) (string, error) 
 	// cap and the renderer silently drops the middle entries.
 	const footerReserve = 256
 	budget := MaxReadBytes - footerReserve
+	// A pathological path can make the header alone fill the
+	// budget, leaving no room for even one entry and producing an
+	// inverted, self-looping footer range. Clip the header
+	// (UTF-8-safe) so at least a clipped first entry always fits
+	// and paging advances.
+	const minEntryRoom = 128
+	if len(header) > budget-minEntryRoom {
+		header = textutil.Prefix(header, budget-minEntryRoom-4) + "...:\n"
+	}
 	var out strings.Builder
 	out.WriteString(header)
 	shown := 0
@@ -326,21 +358,17 @@ func readDirectory(ctx context.Context, f *os.File, a ReadArgs) (string, error) 
 		shown++
 	}
 	if shown == 0 && len(paths) > 0 {
-		// A single entry (or the header path) longer than the
-		// whole budget: show a clipped form so paging still
-		// advances past it instead of looping on this offset.
+		// A single entry longer than the remaining budget: show a
+		// clipped form so paging still advances past it instead
+		// of looping on this offset. The header clip above
+		// guarantees room for it, so shown reaches 1 and the
+		// footer range below is never inverted.
 		entry := paths[0]
-		if room := budget - out.Len(); room > 3 && len(entry) > room {
-			entry = entry[:room-3]
-			for len(entry) > 0 && !utf8.ValidString(entry) {
-				entry = entry[:len(entry)-1]
-			}
-			entry += "..."
+		if room := budget - out.Len(); len(entry) > room {
+			entry = textutil.Prefix(entry, room-3) + "..."
 		}
-		if out.Len()+len(entry) <= budget {
-			out.WriteString(entry)
-			shown = 1
-		}
+		out.WriteString(entry)
+		shown = 1
 	}
 	if shown < len(paths) {
 		// Byte budget cut the page: name the shown range and the
@@ -351,10 +379,11 @@ func readDirectory(ctx context.Context, f *os.File, a ReadArgs) (string, error) 
 		}
 		footer += "]"
 		if out.Len()+len(footer) > MaxReadBytes {
-			// Only reachable when the header alone nearly fills
-			// the budget; clip the header, never the footer.
+			// Defensive only: the header clip and footer reserve
+			// keep this unreachable. Clip UTF-8-safe, never the
+			// footer.
 			keep := max(0, MaxReadBytes-len(footer))
-			return out.String()[:keep] + footer, nil
+			return textutil.Prefix(out.String(), keep) + footer, nil
 		}
 		out.WriteString(footer)
 		return out.String(), nil

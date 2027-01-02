@@ -1125,6 +1125,15 @@ func TestReadResultIsPartialWithHookDecoration(t *testing.T) {
 	if !readResultIsPartial("1\tfirst\n... [truncated: showing entries 1-9; more entries follow, use offset=10 to continue]\n[hook]\n\n[hook2]\n") {
 		t.Fatal("directory truncation hidden by hook lines not detected")
 	}
+	// Pre-window sessions emitted the single-line truncation
+	// marker without a [showing lines ...] footer; a resumed
+	// legacy result carrying only that marker is still partial.
+	if !readResultIsPartial("1\t" + strings.Repeat("y", 100) + "\n... [line truncated at read byte limit]\n") {
+		t.Fatal("legacy single-line truncation marker not detected as partial")
+	}
+	if !readResultIsPartial("1\tfirst\n... [line truncated at read byte limit]\n[hook]\n") {
+		t.Fatal("legacy marker hidden by a hook line not detected")
+	}
 	if readResultIsPartial("1\tfirst\n2\tsecond\n3\t\n") {
 		t.Fatal("full read misdetected as partial")
 	}
@@ -1141,7 +1150,8 @@ func TestReadResultIsPartialWithHookDecoration(t *testing.T) {
 	// (even at line starts) must stay full.
 	quoted := "1\t[showing lines 1-2000; more lines follow, use offset=2001 to continue]\n" +
 		"2\t... [truncated: showing entries 1-9; more entries follow, use offset=10 to continue]\n" +
-		"3\t... [read scan limit reached before line 3000; offset paging cannot reach it]\n"
+		"3\t... [read scan limit reached before line 3000; offset paging cannot reach it]\n" +
+		"4\t... [line truncated at read byte limit]\n"
 	if readResultIsPartial(quoted) {
 		t.Fatal("full read with footer-like content lines misdetected as partial")
 	}

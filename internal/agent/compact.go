@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -216,50 +215,6 @@ func isPrunableCompletedJob(m llm.Message) bool {
 		}
 	}
 	return true
-}
-
-func normalizeCompactPath(exec *tools.Executor, p string) string {
-	clean := filepath.Clean(p)
-	if exec != nil && exec.Root != "" && filepath.IsAbs(clean) {
-		if rel, err := filepath.Rel(exec.Root, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return filepath.ToSlash(clean)
-}
-
-// readResultIsPartial reports whether a stored read result carries a
-// partial-read footer or marker (continuation footer, long-line footer,
-// scan-limit marker, or a truncated directory listing), meaning the read
-// did not reach EOF and must not supersede earlier reads of the file.
-func readResultIsPartial(content string) bool {
-	// Scan the whole stored result, not just the tail: a result
-	// hook may append any number of decoration lines after the
-	// footer, and a partial read mistaken for a full one would
-	// supersede (and prune) earlier reads it never covered.
-	// False-partial is the safe direction. The scan stays cheap
-	// because stored results are already capped (~32KiB), and
-	// exact line-prefix matching does not false-trigger on file
-	// content: content lines carry an "N\t" prefix, so a footer
-	// quoted inside the file never starts a stored line.
-	for _, raw := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "[showing lines ") ||
-			strings.HasPrefix(line, "... [read scan limit reached") ||
-			strings.HasPrefix(line, "... [truncated:") {
-			return true
-		}
-	}
-	return false
-}
-
-func supersededReadPlaceholder(path, reason string) string {
-	s := fmt.Sprintf("[earlier read of %s superseded by later %s]", path, reason)
-	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
-	if len(s) > prunedPlaceholderMaxBytes {
-		return "[earlier read output superseded by later " + reason + "]"
-	}
-	return s
 }
 
 // pruneCheckpoint is attempted only at the context-budget boundary, never

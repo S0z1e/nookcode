@@ -17,7 +17,7 @@ cmd/nook-package/             // reproducible cross-platform release archive bui
 internal/agent/               // agent loop, task runner, compaction, approvals, deferred tools, delegation & team
   loop.go, task_run.go        // single loop (LLM -> tool -> observe) & cohesive per-turn runner
   compact.go, checkpoint_state.go, prompt_view.go, guidance.go  // context budget, pruning & prompt caching
-  compact_{plan,ledger,retain,body,summary,prompt,threshold}.go // mechanical ledger, retention, summaries
+  compact_{plan,ledger,retain,body,summary,prompt,threshold,read}.go // mechanical ledger, retention, summaries
   deferred.go                 // deferred tool registry, tool_search & tool_call proxy (unwrapToolCallProxy)
   approval.go, approval_review.go, doomloop.go, breaker.go, active_deadline.go  // safety & loop guards
   subtask.go, subtask_context.go, background_subtask.go, worktree.go  // delegation & worktree snapshots

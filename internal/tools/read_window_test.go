@@ -2,12 +2,14 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func writeNumberedFile(t *testing.T, root, name string, lines int, markerLine int) {
@@ -393,5 +395,144 @@ func TestReadOffsetOnPhantomLineEmpty(t *testing.T) {
 	}
 	if !strings.HasPrefix(out, "100\t") || !strings.HasSuffix(out, "101\t\n") {
 		t.Fatalf("last-line window rendering changed: %q", out)
+	}
+}
+
+func TestReadPhantomLineAtBudgetBoundaryNoFooter(t *testing.T) {
+	e := &Executor{Root: t.TempDir()}
+	// One real line whose rendered form ends within the phantom
+	// line's rendered width ("2\t\n", 3 bytes) of the window
+	// budget, followed by the trailing newline. The phantom
+	// carries no content and no real lines follow, so the read
+	// must end without a continuation footer pointing at an
+	// offset that returns empty.
+	for shrink := 0; shrink <= 2; shrink++ {
+		content := strings.Repeat("z", MaxReadBytes-256-3-shrink) + "\n"
+		if err := os.WriteFile(filepath.Join(e.Root, "phantom.txt"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := e.Read(ReadArgs{Path: "phantom.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "more lines follow") || strings.Contains(out, "use offset=") {
+			t.Fatalf("shrink %d: phantom boundary got a continuation footer: tail %q", shrink, out[len(out)-200:])
+		}
+		if len(out) != MaxReadBytes-256-shrink || !strings.HasSuffix(out, "z\n") {
+			t.Fatalf("shrink %d: rendered %d bytes suffix %q, want %d ending in the real line",
+				shrink, len(out), out[len(out)-10:], MaxReadBytes-256-shrink)
+		}
+	}
+	// One byte shorter and the phantom rendering fits exactly:
+	// the pinned full-read rendering is preserved.
+	content := strings.Repeat("z", MaxReadBytes-256-6) + "\n"
+	if err := os.WriteFile(filepath.Join(e.Root, "phantom.txt"), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.Read(ReadArgs{Path: "phantom.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != MaxReadBytes-256 || !strings.HasSuffix(out, "2\t\n") {
+		t.Fatalf("exact-fit phantom rendering changed: %d bytes, tail %q", len(out), out[len(out)-10:])
+	}
+}
+
+func TestReadDirectoryHugeMultibyteHeaderClipsAndPages(t *testing.T) {
+	e := &Executor{Root: t.TempDir()}
+	names := []string{
+		strings.Repeat("界", 40) + "a",
+		strings.Repeat("界", 40) + "b",
+		strings.Repeat("界", 40) + "c",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(e.Root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A pathological multibyte path makes the header alone exceed
+	// the budget many times over. The header must clip UTF-8-safe
+	// so at least one entry fits, the footer range is never
+	// inverted, and paging by the footer offset advances.
+	hugePath := strings.Repeat("界", 20000)
+	readPage := func(offset int) string {
+		f, err := os.Open(e.Root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		out, err := readDirectory(context.Background(), f, ReadArgs{Path: hugePath, Offset: offset, Limit: 500})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("offset %d: output is not valid UTF-8", offset)
+		}
+		if len(out) > MaxReadBytes {
+			t.Fatalf("offset %d: rendered %d bytes exceeds cap %d", offset, len(out), MaxReadBytes)
+		}
+		if strings.Contains(out, "entries 1-0") || strings.Contains(out, "use offset=1 ") {
+			t.Fatalf("offset %d: inverted/self-looping footer: tail %q", offset, out[len(out)-200:])
+		}
+		return out
+	}
+	out := readPage(1)
+	if !strings.Contains(out, "showing entries 1-1;") || !strings.Contains(out, names[0]) {
+		t.Fatalf("first page range/entry wrong: tail %q", out[len(out)-300:])
+	}
+	if next := footerNextOffset(t, out); next != 2 {
+		t.Fatalf("first page next offset = %d, want 2", next)
+	}
+	out = readPage(2)
+	if !strings.Contains(out, "showing entries 2-2;") || !strings.Contains(out, names[1]) {
+		t.Fatalf("second page range/entry wrong: tail %q", out[len(out)-300:])
+	}
+	if next := footerNextOffset(t, out); next != 3 {
+		t.Fatalf("second page next offset = %d, want 3", next)
+	}
+	out = readPage(3)
+	if !strings.Contains(out, names[2]) || strings.Contains(out, "truncated") {
+		t.Fatalf("last page should show the final entry with no footer: tail %q", out[len(out)-300:])
+	}
+}
+
+// cancelAfterContext reports cancellation once Err has been called
+// more than limit times, so a test can cancel at a deterministic
+// point inside a read without wall-clock timing.
+type cancelAfterContext struct {
+	context.Context
+	calls, limit int
+}
+
+func (c *cancelAfterContext) Err() error {
+	c.calls++
+	if c.calls > c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestReadCanceledAfterSnapshotEstablishesNoEditVersion(t *testing.T) {
+	e := &Executor{Root: t.TempDir()}
+	// 300 KiB: past the 256 KiB fast path, so the snapshot hash is
+	// recorded first and the line scan then re-reads through the
+	// context reader. Err calls before the scan: 2 in ReadContext,
+	// 2 in RLockContext, then 11 hash reads (10 data reads of
+	// 32 KiB plus the EOF read). Cancelling on the next call lands
+	// in the scan, after rememberSnapshot.
+	line := strings.Repeat("x", 1023) + "\n"
+	if err := os.WriteFile(filepath.Join(e.Root, "big.txt"), []byte(strings.Repeat(line, 300)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &cancelAfterContext{Context: context.Background(), limit: 15}
+	if _, err := e.ReadContext(ctx, ReadArgs{Path: "big.txt"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read error = %v, want context.Canceled (Err calls %d)", err, ctx.calls)
+	}
+	if _, known := e.snapshots[e.snapshotPath("big.txt")]; known {
+		t.Fatal("canceled read left a snapshot authorising line edits")
+	}
+	if _, err := e.Edit(EditArgs{Path: "big.txt", StartLine: 1, NewText: "changed"}); err == nil ||
+		!strings.Contains(err.Error(), "known version") {
+		t.Fatalf("line edit after canceled read = %v, want known-version rejection", err)
 	}
 }
