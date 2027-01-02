@@ -191,8 +191,13 @@
   instead of re-reading the file) or `startLine`/`endLine` (1-based,
   inclusive; `endLine` defaults to `startLine`) to replace those
   lines with `newText`. A `read` or successful full `write` establishes a known
-  version for line edits in the current session. Successful edits update it
-  without an extra read only if the original file still matched that version.
+  version for line edits in the current session, but a line edit may only
+  target lines a read window actually showed, or lines the
+  model authored; paging with `offset` accumulates shown coverage. Binary
+  content outside a clean read window is reported in the result and
+  establishes no version. Successful edits update the version
+  without an extra read only if the original file still matched that version,
+  shifting shown coverage across line-count changes.
   An `oldText` edit can match unread or externally changed content, but does
   not establish a known version in that case: read the target lines before
   a line edit. Stale line edits fail before writing. `write` takes

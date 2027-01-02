@@ -50,14 +50,13 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 	if dir, ok := e.outputDirBase(a.Path); ok {
 		base = dir
 	}
-	// A snapshot recorded before the content is validated must not
-	// survive any failed read — binary content, an I/O error, or
-	// cancellation in the scan or the limit peek — or the failed
-	// read would authorise line edits to unseen content.
-	snapshotRecorded := false
+	// A failed workspace-file read — binary content in the window,
+	// an I/O error, or cancellation in the scan or the limit peek —
+	// must not leave a version behind that authorises line edits.
+	rootFile := false
 	defer func() {
-		if snapshotRecorded && err != nil {
-			e.invalidateReadSnapshot(base, a.Path)
+		if rootFile && err != nil {
+			e.invalidateSnapshot(a.Path)
 		}
 	}()
 	f, err := fileguard.Open(base, a.Path)
@@ -72,56 +71,13 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 	if info.IsDir() {
 		return readDirectory(ctx, f, a)
 	}
+	rootFile = base == e.Root
 	var readerSrc io.Reader = readContextReader{ctx, f}
-	if base == e.Root {
-		e.invalidateSnapshot(a.Path)
-		if info.Size() <= maxReadSnapshotBytes {
-			if info.Size() <= 256*1024 {
-				// Fast path for typical source files: single read computes both
-				// snapshot digest and serves line scanning without Seek + reread.
-				buf, err := io.ReadAll(io.LimitReader(readContextReader{ctx, f}, 256*1024+1))
-				if err != nil {
-					return "", err
-				}
-				if int64(len(buf)) <= 256*1024 {
-					e.rememberSnapshot(a.Path, sha256.Sum256(buf))
-					snapshotRecorded = true
-					readerSrc = bytes.NewReader(buf)
-				} else {
-					if _, err := f.Seek(0, 0); err != nil {
-						return "", err
-					}
-					h := sha256.New()
-					n, err := io.Copy(h, io.LimitReader(readContextReader{ctx, f}, maxReadSnapshotBytes+1))
-					if err != nil {
-						return "", err
-					}
-					if n <= maxReadSnapshotBytes {
-						var digest [32]byte
-						copy(digest[:], h.Sum(nil))
-						e.rememberSnapshot(a.Path, digest)
-						snapshotRecorded = true
-					}
-					if _, err := f.Seek(0, 0); err != nil {
-						return "", err
-					}
-				}
-			} else {
-				h := sha256.New()
-				n, err := io.Copy(h, io.LimitReader(readContextReader{ctx, f}, maxReadSnapshotBytes+1))
-				if err != nil {
-					return "", err
-				}
-				if n <= maxReadSnapshotBytes {
-					var digest [32]byte
-					copy(digest[:], h.Sum(nil))
-					e.rememberSnapshot(a.Path, digest)
-					snapshotRecorded = true
-				}
-				if _, err := f.Seek(0, 0); err != nil {
-					return "", err
-				}
-			}
+	var scan readScan
+	if rootFile {
+		readerSrc, scan, err = scanReadSnapshot(ctx, f)
+		if err != nil {
+			return "", err
 		}
 	}
 	start := max(a.Offset-1, 0)
@@ -133,6 +89,38 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 	// result, footer included, never exceeds MaxReadBytes.
 	const footerReserve = 256
 	budget := MaxReadBytes - footerReserve
+	if scan.binary {
+		// Reserve room for the binary warning finish appends, so
+		// the total still fits the prompt cap.
+		budget -= len(binaryOutsideWarning)
+	}
+	// finish records the shown window against the scanned digest
+	// (or drops the version when the file is binary anywhere or too
+	// large to snapshot) and appends the binary warning when binary
+	// content sits outside the shown window. Binary inside the
+	// window fails earlier via checkReadText, as before.
+	finish := func(out string, shownCount int, full bool) string {
+		if rootFile {
+			switch {
+			case scan.binary, !scan.hasDigest:
+				e.invalidateSnapshot(a.Path)
+			default:
+				var shownRange *lineRange
+				if shownCount > 0 {
+					r := lineRange{start + 1, start + shownCount}
+					shownRange = &r
+				}
+				e.recordReadSnapshot(a.Path, scan.digest, shownRange, full)
+			}
+		}
+		if scan.binary {
+			if out != "" && !strings.HasSuffix(out, "\n") {
+				out += "\n"
+			}
+			out += binaryOutsideWarning
+		}
+		return out
+	}
 	remaining := e.readScanLimit
 	if remaining <= 0 {
 		remaining = maxReadScanBytes
@@ -164,7 +152,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 					// paging can never reach it.
 					fmt.Fprintf(&out, "... [read scan limit reached before line %d; offset paging cannot reach it, use grep to search the file]\n", start+1)
 				}
-				return out.String(), nil
+				return finish(out.String(), shown, false), nil
 			}
 			if line >= start {
 				take := min(len(part), max(0, MaxReadBytes-len(data)))
@@ -185,7 +173,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 		}
 		if line < start {
 			if eof {
-				return out.String(), nil
+				return finish(out.String(), 0, false), nil
 			}
 			continue
 		}
@@ -195,7 +183,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 			// offset-beyond-EOF, not a one-line window. A window
 			// that already showed real lines keeps the phantom
 			// rendering a full read has always produced.
-			return out.String(), nil
+			return finish(out.String(), 0, false), nil
 		}
 		content := strings.TrimSuffix(string(data), "\n")
 		rendered := fmt.Sprintf("%d\t%s\n", line+1, content)
@@ -206,13 +194,13 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 				// continuation footer would point at an offset
 				// that returns empty. The window already holds
 				// every real line; end without a footer.
-				return out.String(), nil
+				return finish(out.String(), shown, start == 0), nil
 			}
 			// This line starts the next window; it is not shown,
 			// so it is not binary-checked here either. Paging to
 			// it with the footer offset checks it then.
 			out.WriteString(footer(line + 1))
-			return out.String(), nil
+			return finish(out.String(), shown, false), nil
 		}
 		if len(rendered) > budget {
 			// A single line longer than the whole window: show a
@@ -233,7 +221,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 			fmt.Fprintf(&out, "%d\t%s\n", line+1, clippedContent)
 			out.WriteString("... [line truncated at read byte limit]\n")
 			fmt.Fprintf(&out, "[showing lines %d-%d; line %d is longer than the read window and was truncated; use grep or bash to inspect the rest of that line]\n", start+1, line+1, line+1)
-			return out.String(), nil
+			return finish(out.String(), shown, false), nil
 		}
 		if err := checkReadText(data); err != nil {
 			return "", err
@@ -241,7 +229,7 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 		out.WriteString(rendered)
 		shown++
 		if eof {
-			return out.String(), nil
+			return finish(out.String(), shown, start == 0), nil
 		}
 		if shown >= limit {
 			// Peek one slice to learn whether another line
@@ -252,28 +240,103 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (_ string, err e
 			remaining -= int64(len(part))
 			if remaining < 0 || len(part) > 0 {
 				out.WriteString(footer(line + 2))
-				return out.String(), nil
+				return finish(out.String(), shown, false), nil
 			}
 			if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
 				return "", err
 			}
-			return out.String(), nil
+			return finish(out.String(), shown, start == 0), nil
 		}
 	}
 }
 
-// invalidateReadSnapshot drops any edit version a failed read may
-// have recorded before its content was validated, so a read that
-// errors (binary, non-UTF-8, control bytes, I/O failure, or
-// cancellation) establishes no version and cannot authorise line
-// edits. ReadContext calls it from a deferred cleanup covering
-// every error return after a snapshot is recorded. Snapshots are
-// only recorded for workspace-root reads, so other bases leave
-// them untouched.
-func (e *Executor) invalidateReadSnapshot(base, path string) {
-	if base == e.Root {
-		e.invalidateSnapshot(path)
+// binaryOutsideWarning is appended when the whole-file scan finds
+// binary/non-UTF-8 content outside the shown window: the window
+// itself is clean text, but no edit version is established.
+const binaryOutsideWarning = "[harness: binary/non-UTF-8 content detected outside the shown window; no edit version established]\n"
+
+// readScan is the result of scanning a workspace file before
+// rendering a window: its snapshot digest (when it fits the
+// snapshot cap) and whether binary/non-UTF-8 content exists
+// anywhere in the scanned region.
+type readScan struct {
+	digest    [32]byte
+	hasDigest bool
+	binary    bool
+}
+
+// scanReadSnapshot reads the file once (up to
+// maxReadSnapshotBytes+1) and serves digest, binary validation,
+// and window rendering from that single buffer, so shown ranges
+// can never bind to a digest of different content than the model
+// saw (no scan/render TOCTOU). Files over the cap establish no
+// digest; only the first maxReadSnapshotBytes are binary-scanned
+// and a binary tail past the cap goes undetected, bounded by the
+// same cost cap as the snapshot hash. Rendering past the buffer
+// streams the remainder, but with no digest the shown-range gate
+// authorises nothing from it.
+func scanReadSnapshot(ctx context.Context, f *os.File) (io.Reader, readScan, error) {
+	buf, err := io.ReadAll(io.LimitReader(readContextReader{ctx, f}, maxReadSnapshotBytes+1))
+	if err != nil {
+		return nil, readScan{}, err
 	}
+	if len(buf) <= maxReadSnapshotBytes {
+		return bytes.NewReader(buf), readScan{
+			digest:    sha256.Sum256(buf),
+			hasDigest: true,
+			binary:    checkReadText(buf) != nil,
+		}, nil
+	}
+	bs := &binaryScanner{}
+	_, _ = bs.Write(buf[:maxReadSnapshotBytes])
+	scan := readScan{binary: bs.binary(false)}
+	return io.MultiReader(bytes.NewReader(buf), readContextReader{ctx, f}), scan, nil
+}
+
+// binaryScanner is an io.Writer validating streamed content with
+// the same criteria as checkReadText (NUL/control bytes, invalid
+// UTF-8), carrying a trailing incomplete UTF-8 sequence across
+// chunk boundaries.
+type binaryScanner struct {
+	carry []byte
+	bad   bool
+}
+
+func (s *binaryScanner) Write(p []byte) (int, error) {
+	if s.bad {
+		return len(p), nil
+	}
+	data := append(s.carry, p...)
+	s.carry = nil
+	for _, b := range data {
+		if b == 0 || (b < 0x20 && b != '\n' && b != '\r' && b != '\t') {
+			s.bad = true
+			return len(p), nil
+		}
+	}
+	for len(data) > 0 {
+		r, size := utf8.DecodeRune(data)
+		if r == utf8.RuneError {
+			if size == 1 && !utf8.FullRune(data) {
+				// Incomplete sequence at the chunk boundary;
+				// validate it with the next chunk.
+				s.carry = append([]byte(nil), data...)
+				break
+			}
+			s.bad = true
+			break
+		}
+		data = data[size:]
+	}
+	return len(p), nil
+}
+
+// binary reports whether scanned content was binary. eof says the
+// scan reached the real end of file, making a carried incomplete
+// UTF-8 sequence genuinely truncated; at the scan cap it may just
+// be a rune straddling the boundary.
+func (s *binaryScanner) binary(eof bool) bool {
+	return s.bad || (eof && len(s.carry) > 0)
 }
 
 func checkReadText(data []byte) error {

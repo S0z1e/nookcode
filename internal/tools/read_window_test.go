@@ -147,7 +147,7 @@ func TestReadSmallFileUnchangedNoFooter(t *testing.T) {
 	}
 }
 
-func TestReadWindowedReadStillAuthorizesLineEdit(t *testing.T) {
+func TestReadWindowedReadGatesLineEditToShownLines(t *testing.T) {
 	e := &Executor{Root: t.TempDir()}
 	writeNumberedFile(t, e.Root, "big.go", 6000, 3000)
 	out, err := e.Read(ReadArgs{Path: "big.go"})
@@ -157,15 +157,21 @@ func TestReadWindowedReadStillAuthorizesLineEdit(t *testing.T) {
 	if strings.Contains(out, "violet-7319-quasar") {
 		t.Fatal("precondition: marker should be outside the first window")
 	}
-	// The full-file snapshot hash was recorded, so a line edit
-	// beyond the visible window is authorized exactly as after a
-	// full read today.
-	if _, err := e.Edit(EditArgs{Path: "big.go", StartLine: 3000, NewText: "const middleMarker = \"changed\""}); err != nil {
-		t.Fatalf("line edit after windowed read rejected: %v", err)
+	// The full-file snapshot hash was recorded, but line 3000 was
+	// never shown, so a line edit there is a blind edit and fails
+	// without mutating the file.
+	if _, err := e.Edit(EditArgs{Path: "big.go", StartLine: 3000, NewText: "const middleMarker = \"changed\""}); err == nil ||
+		!strings.Contains(err.Error(), "were not shown by a read") ||
+		!strings.Contains(err.Error(), "read offset=3000") {
+		t.Fatalf("blind line edit = %v, want shown-range rejection with offset hint", err)
 	}
 	got, err := e.Read(ReadArgs{Path: "big.go", Offset: 3000, Limit: 1})
-	if err != nil || !strings.Contains(got, "changed") {
-		t.Fatalf("edit not applied: %q, %v", got, err)
+	if err != nil || !strings.Contains(got, "violet-7319-quasar") {
+		t.Fatalf("rejected edit mutated the file or paging failed: %q, %v", got, err)
+	}
+	// Paging to the line shows it; the same edit now succeeds.
+	if _, err := e.Edit(EditArgs{Path: "big.go", StartLine: 3000, NewText: "const middleMarker = \"changed\""}); err != nil {
+		t.Fatalf("line edit after paging to the line rejected: %v", err)
 	}
 }
 

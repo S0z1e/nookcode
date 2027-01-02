@@ -16,8 +16,10 @@ type EditArgs struct {
 	NewText string `json:"newText"`
 	// StartLine/EndLine are the line-range form (1-based, inclusive):
 	// when StartLine > 0 the edit replaces exactly those lines with
-	// NewText after validating the last known version. EndLine 0 means StartLine
-	// (one line). A read or full write establishes that version; edits can update it.
+	// NewText after validating the last known version and that the
+	// target lines were shown by a read (or authored). EndLine 0 means
+	// StartLine (one line). A read or full write establishes that
+	// version; edits can update it.
 	StartLine int `json:"startLine,omitempty"`
 	EndLine   int `json:"endLine,omitempty"`
 }
@@ -89,22 +91,38 @@ func (e *Executor) edit(a EditArgs, target *fileguard.Target) (string, string, e
 	normOld := strings.ReplaceAll(a.OldText, "\r\n", "\n")
 	normNew := strings.ReplaceAll(a.NewText, "\r\n", "\n")
 	if a.StartLine > 0 {
-		expected, ok := e.snapshots[p]
+		snap, ok := e.lookupSnapshot(p)
 		if !ok {
 			return "", "", fmt.Errorf("line edit requires a known version of %s; read the target lines before editing", a.Path)
 		}
-		if sha256.Sum256(data) != expected {
+		if sha256.Sum256(data) != snap.digest {
 			return "", "", fmt.Errorf("file changed since last read or write: %s; read the target lines again before editing", a.Path)
 		}
-		return e.editLines(target, p, raw, s, a, normNew)
+		return e.editLines(target, p, raw, s, a, normNew, snap)
 	}
 	if n := strings.Count(s, normOld); n != 1 {
 		return "", "", editMatchError(a.Path, s, normOld, n)
 	}
-	expected, known := e.snapshots[p]
-	known = known && sha256.Sum256(data) == expected && strings.Count(normOld, "\n") == strings.Count(normNew, "\n")
+	// oldText edits are exempt from the shown-range gate: the exact
+	// unique match is its own verification. When the file still
+	// matches the known version, shown coverage is carried across
+	// the edit with line numbers shifted by the newline delta.
+	snap, known := e.lookupSnapshot(p)
+	known = known && sha256.Sum256(data) == snap.digest
 	start := strings.Index(s, normOld)
-	if err := e.writeExisting(target, p, replaceNormalizedRange(raw, start, start+len(normOld), normNew), known); err != nil {
+	newData := replaceNormalizedRange(raw, start, start+len(normOld), normNew)
+	var updateSnapshot func()
+	if known {
+		oldStart := strings.Count(s[:start], "\n") + 1
+		oldEnd := oldStart + strings.Count(normOld, "\n")
+		delta := strings.Count(normNew, "\n") - strings.Count(normOld, "\n")
+		authored := authoredOldTextRange(oldStart, normNew)
+		digest := sha256.Sum256(newData)
+		updateSnapshot = func() {
+			e.rememberSnapshotEdited(p, digest, snap, oldStart, oldEnd, delta, authored)
+		}
+	}
+	if err := e.writeExisting(target, p, newData, updateSnapshot); err != nil {
 		return "", "", err
 	}
 	return "edited " + a.Path, normOld, nil
@@ -113,7 +131,7 @@ func (e *Executor) edit(a EditArgs, target *fileguard.Target) (string, string, e
 // editLines replaces lines StartLine..EndLine (1-based, inclusive)
 // with normNew. The normalized range excludes the final line separator,
 // preserving the file's original separators outside the replacement.
-func (e *Executor) editLines(target *fileguard.Target, p, raw, s string, a EditArgs, normNew string) (string, string, error) {
+func (e *Executor) editLines(target *fileguard.Target, p, raw, s string, a EditArgs, normNew string, snap readSnapshot) (string, string, error) {
 	parts, n := splitFileLines(s)
 	end := a.EndLine
 	if end == 0 {
@@ -121,6 +139,9 @@ func (e *Executor) editLines(target *fileguard.Target, p, raw, s string, a EditA
 	}
 	if end > n {
 		return "", "", fmt.Errorf("endLine %d is beyond the last line (%d) in %s", end, n, a.Path)
+	}
+	if !snap.covers(a.StartLine, end) {
+		return "", "", fmt.Errorf("line edit target lines %d-%d in %s were not shown by a read; read them first (read offset=%d) before editing", a.StartLine, end, a.Path, a.StartLine)
 	}
 	start := 0
 	for _, part := range parts[:a.StartLine-1] {
@@ -131,11 +152,34 @@ func (e *Executor) editLines(target *fileguard.Target, p, raw, s string, a EditA
 		endOffset += len(part)
 	}
 	removed := s[start:endOffset]
-	keepSnapshot := strings.Count(normNew, "\n") == end-a.StartLine
-	if err := e.writeExisting(target, p, replaceNormalizedRange(raw, start, endOffset, normNew), keepSnapshot); err != nil {
+	newData := replaceNormalizedRange(raw, start, endOffset, normNew)
+	newLines := strings.Count(normNew, "\n") + 1
+	delta := newLines - (end - a.StartLine + 1)
+	authored := &lineRange{a.StartLine, a.StartLine + newLines - 1}
+	digest := sha256.Sum256(newData)
+	updateSnapshot := func() {
+		e.rememberSnapshotEdited(p, digest, snap, a.StartLine, end, delta, authored)
+	}
+	if err := e.writeExisting(target, p, newData, updateSnapshot); err != nil {
 		return "", "", err
 	}
 	return "edited " + a.Path, removed, nil
+}
+
+// authoredOldTextRange returns the lines an oldText replacement
+// fully authors: interior lines of normNew. The first line may
+// share its line with text before the match and the last with text
+// after it, so neither counts as fully shown.
+func authoredOldTextRange(oldStart int, normNew string) *lineRange {
+	lines := strings.Count(normNew, "\n")
+	if lines == 0 {
+		return nil
+	}
+	end := oldStart + lines - 1
+	if end < oldStart+1 {
+		return nil
+	}
+	return &lineRange{oldStart + 1, end}
 }
 
 // editMatchError is the oldText failure: the existing greppable
