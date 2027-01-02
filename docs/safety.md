@@ -94,6 +94,15 @@ What is enforced:
   so linked worktrees can read their Git metadata. With the Bash sandbox
   enabled, the approval gate covers this lookup except in `full-access`
   mode. The tool takes no caller-supplied arguments.
+- The persistent-memory index injected into the system prompt escapes stored
+  keys, tags and snippets (so memory content cannot forge prompt structure
+  such as a closing `</persistent_memory>` tag), labels project and global
+  memories in separate sections, and declares them historical data, not
+  instructions. In an untrusted workspace only global memories are injected;
+  that workspace's project memories are withheld until it is trusted.
+  Memory saves cap tags (32 per entry, 64 bytes each) and each scope file
+  is read under a 16 MiB cap; rendering bounds crafted oversized fields,
+  and one corrupt or oversized scope file does not suppress the other.
 
 What is NOT promised (residual risk — run on disposable copies or in
 a container):

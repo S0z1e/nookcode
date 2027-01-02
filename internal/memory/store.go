@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,13 @@ const (
 
 	maxKeyBytes     = 128
 	maxContentBytes = 16 * 1024
+	maxTags         = 32
+	maxTagBytes     = 64
+	// Generous relative to the per-entry caps above (a maxed entry is
+	// ~18 KiB before JSON escaping), so legitimate stores with hundreds
+	// of full-size entries still load, while a crafted or runaway file
+	// cannot force unbounded reads on every prompt render.
+	maxStoreFileBytes = 16 * 1024 * 1024
 )
 
 // Entry is one persisted memory record.
@@ -143,12 +151,23 @@ func readDiskLocked(path string) (diskFile, error) {
 }
 
 func readDisk(path string) (diskFile, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return diskFile{Entries: map[string]Entry{}}, nil
 	}
 	if err != nil {
 		return diskFile{}, err
+	}
+	defer f.Close()
+	// Bound the read itself, not just a prior Stat, so a file growing
+	// (or a special file reporting a small size) cannot force an
+	// unbounded allocation.
+	data, err := io.ReadAll(io.LimitReader(f, maxStoreFileBytes+1))
+	if err != nil {
+		return diskFile{}, err
+	}
+	if len(data) > maxStoreFileBytes {
+		return diskFile{}, fmt.Errorf("memory store %s exceeds %d bytes", path, maxStoreFileBytes)
 	}
 	var df diskFile
 	if err := json.Unmarshal(data, &df); err != nil {
@@ -170,6 +189,9 @@ func writeDisk(path string, df diskFile) error {
 		return err
 	}
 	data = append(data, '\n')
+	if len(data) > maxStoreFileBytes {
+		return fmt.Errorf("memory store %s would exceed %d bytes", path, maxStoreFileBytes)
+	}
 	tmp, err := os.CreateTemp(dir, "memories-*.tmp")
 	if err != nil {
 		return err
@@ -211,14 +233,20 @@ func normalizeKey(key string) (string, error) {
 	return k, nil
 }
 
-func normalizeTags(tags []string) []string {
+func normalizeTags(tags []string) ([]string, error) {
+	if len(tags) > maxTags {
+		return nil, fmt.Errorf("memory tags exceed %d tags", maxTags)
+	}
 	if len(tags) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]bool, len(tags))
 	out := make([]string, 0, len(tags))
 	for _, t := range tags {
 		t = strings.TrimSpace(strings.ToLower(t))
+		if len(t) > maxTagBytes {
+			return nil, fmt.Errorf("memory tag exceeds %d bytes", maxTagBytes)
+		}
 		if t == "" || seen[t] {
 			continue
 		}
@@ -226,7 +254,7 @@ func normalizeTags(tags []string) []string {
 		out = append(out, t)
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
 // Save creates or updates a memory entry in the given scope (default "project").
@@ -241,6 +269,10 @@ func (s *Store) Save(scope, key, content string, tags []string) (Entry, error) {
 	}
 	if len(content) > maxContentBytes {
 		return Entry{}, fmt.Errorf("memory content exceeds %d bytes", maxContentBytes)
+	}
+	normalizedTags, err := normalizeTags(tags)
+	if err != nil {
+		return Entry{}, err
 	}
 	path, normScope, err := s.pathFor(scope)
 	if err != nil {
@@ -264,7 +296,7 @@ func (s *Store) Save(scope, key, content string, tags []string) (Entry, error) {
 		entry = Entry{
 			Key:       k,
 			Content:   content,
-			Tags:      normalizeTags(tags),
+			Tags:      normalizedTags,
 			Scope:     normScope,
 			CreatedAt: created,
 			UpdatedAt: now,
@@ -289,17 +321,28 @@ func (s *Store) Get(scope, key string) (Entry, bool, error) {
 
 	sc := strings.ToLower(strings.TrimSpace(scope))
 	if sc == "" || sc == ScopeAll {
+		// One corrupt or oversized scope must not hide the healthy
+		// scope (same isolation as PromptIndex); only when both fail
+		// is the lookup an error. An explicit single-scope Get below
+		// still reports its own scope's error.
+		var errs []error
+		loaded := false
 		for _, pair := range []struct {
 			path, name string
 		}{{s.projectPath, ScopeProject}, {s.globalPath, ScopeGlobal}} {
 			df, err := readDiskLocked(pair.path)
 			if err != nil {
-				return Entry{}, false, err
+				errs = append(errs, err)
+				continue
 			}
+			loaded = true
 			if e, ok := df.Entries[k]; ok {
 				e.Scope = pair.name
 				return e, true, nil
 			}
+		}
+		if !loaded {
+			return Entry{}, false, errors.Join(errs...)
 		}
 		return Entry{}, false, nil
 	}
@@ -383,15 +426,25 @@ func (s *Store) listLocked(scope string) ([]Entry, error) {
 		return nil, fmt.Errorf("invalid memory scope %q (use %q, %q, or %q)", scope, ScopeProject, ScopeGlobal, ScopeAll)
 	}
 	var out []Entry
+	var errs []error
+	loaded := false
 	for _, t := range targets {
 		df, err := readDiskLocked(t.path)
 		if err != nil {
-			return nil, err
+			// Scope "all" isolates failures per scope, matching
+			// PromptIndex; an explicit single scope errors below
+			// because nothing loaded.
+			errs = append(errs, err)
+			continue
 		}
+		loaded = true
 		for _, e := range df.Entries {
 			e.Scope = t.name
 			out = append(out, e)
 		}
+	}
+	if !loaded {
+		return nil, errors.Join(errs...)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
@@ -432,71 +485,10 @@ func (s *Store) Search(scope, query string) ([]Entry, error) {
 	return matches, nil
 }
 
-func scopeRank(scope string) int {
-	switch scope {
-	case ScopeProject:
-		return 0
-	case ScopeGlobal:
-		return 1
-	default:
-		return 2
-	}
-}
-
-// PromptIndex renders a compact, bounded memory index suitable for automatic
-// system prompt injection. Returns "" when no memories are stored.
-// Entries are sorted deterministically by (Scope, Key) ascending (project
-// before global, then key lexicographically) rather than recency so updating
-// an entry's UpdatedAt does not reshuffle the system prompt prefix across
-// turns or resumed sessions.
-func (s *Store) PromptIndex(maxBytes int) string {
-	if s == nil || maxBytes <= 0 {
-		return ""
-	}
-	entries, err := s.List(ScopeAll)
-	if err != nil || len(entries) == 0 {
-		return ""
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Scope != entries[j].Scope {
-			ri, rj := scopeRank(entries[i].Scope), scopeRank(entries[j].Scope)
-			if ri != rj {
-				return ri < rj
-			}
-			return entries[i].Scope < entries[j].Scope
-		}
-		if entries[i].Key != entries[j].Key {
-			return entries[i].Key < entries[j].Key
-		}
-		return entries[i].Content < entries[j].Content
-	})
-	var b strings.Builder
-	b.WriteString("<persistent_memory>\n")
-	b.WriteString("Saved cross-session memories (call the memory tool with action=\"get\" or \"search\" for full text, or \"save\" to remember durable preferences, conventions, or architecture facts):\n")
-	omitted := 0
-	for i, e := range entries {
-		snippet := oneLineSnippet(e.Content, 120)
-		tagStr := ""
-		if len(e.Tags) > 0 {
-			tags := append([]string(nil), e.Tags...)
-			sort.Strings(tags)
-			tagStr = " [" + strings.Join(tags, ", ") + "]"
-		}
-		line := fmt.Sprintf("- (%s) %s%s: %s\n", e.Scope, e.Key, tagStr, snippet)
-		if b.Len()+len(line)+64 > maxBytes {
-			omitted = len(entries) - i
-			break
-		}
-		b.WriteString(line)
-	}
-	if omitted > 0 {
-		fmt.Fprintf(&b, "- ... (%d more memories; use memory search/list)\n", omitted)
-	}
-	b.WriteString("</persistent_memory>")
-	return b.String()
-}
-
 func oneLineSnippet(s string, maxChars int) string {
+	// Bound the scan for crafted on-disk content. Legitimate content is
+	// capped at maxContentBytes on Save, so in-cap snippets are unchanged.
+	s = textutil.Prefix(s, maxContentBytes)
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) <= maxChars {
 		return s
@@ -559,11 +551,32 @@ func (s *Store) Execute(action, scope, key, content, query string, tags []string
 	}
 }
 
+// displayKey/displayTags collapse stored fields for tool-result
+// rendering so a crafted key or tag cannot forge extra result lines
+// (e.g. a fake "[system] ..." line). Content stays verbatim: the
+// caller explicitly asked for it, and it follows the header lines.
+func displayKey(key string) string {
+	if k := collapseField(key); k != "" {
+		return k
+	}
+	return "(unnamed)"
+}
+
+func displayTags(tags []string) []string {
+	var out []string
+	for _, tag := range tags {
+		if t := collapseField(tag); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func formatEntryFull(e Entry) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[%s] %s", e.Scope, e.Key)
-	if len(e.Tags) > 0 {
-		fmt.Fprintf(&b, " (tags: %s)", strings.Join(e.Tags, ", "))
+	fmt.Fprintf(&b, "[%s] %s", e.Scope, displayKey(e.Key))
+	if tags := displayTags(e.Tags); len(tags) > 0 {
+		fmt.Fprintf(&b, " (tags: %s)", strings.Join(tags, ", "))
 	}
 	fmt.Fprintf(&b, "\nUpdated: %s\n\n%s", e.UpdatedAt.Format(time.RFC3339), e.Content)
 	return b.String()
@@ -573,10 +586,10 @@ func formatEntryList(entries []Entry) string {
 	var b strings.Builder
 	for _, e := range entries {
 		tagStr := ""
-		if len(e.Tags) > 0 {
-			tagStr = " [" + strings.Join(e.Tags, ", ") + "]"
+		if tags := displayTags(e.Tags); len(tags) > 0 {
+			tagStr = " [" + strings.Join(tags, ", ") + "]"
 		}
-		fmt.Fprintf(&b, "- (%s) %s%s: %s\n", e.Scope, e.Key, tagStr, oneLineSnippet(e.Content, 160))
+		fmt.Fprintf(&b, "- (%s) %s%s: %s\n", e.Scope, displayKey(e.Key), tagStr, collapseField(oneLineSnippet(e.Content, 160)))
 	}
 	return strings.TrimSpace(b.String())
 }

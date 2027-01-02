@@ -322,7 +322,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		defer wg.Done()
 		memStore = memory.Open(absRoot)
 		if wantMemoryIdx {
-			memIdx = memStore.PromptIndex(4096)
+			memIdx = memStore.PromptIndexForTrust(4096, trusted)
 		}
 	}()
 	go func() {

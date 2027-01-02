@@ -43,7 +43,11 @@ func TestPropertyMemoryStoreMatchesModel(t *testing.T) {
 			if e.Scope != sc || e.Key != k || e.Content != content {
 				t.Fatalf("step %d Save mismatch: %+v", step, e)
 			}
-			model[sc][k] = modelEntry{content: content, tags: normalizeTags(tags)}
+			normalized, err := normalizeTags(tags)
+			if err != nil {
+				t.Fatalf("step %d normalizeTags: %v", step, err)
+			}
+			model[sc][k] = modelEntry{content: content, tags: normalized}
 		case 2: // Delete
 			deleted, err := store.Delete(sc, k)
 			if err != nil {
@@ -94,7 +98,7 @@ func TestPropertyMemoryStoreMatchesModel(t *testing.T) {
 				if !strings.HasPrefix(idx, "<persistent_memory>\n") || !strings.HasSuffix(idx, "</persistent_memory>") {
 					t.Fatalf("step %d PromptIndex(%d) missing wrapper tags", step, budget)
 				}
-				if len(idx) > budget+64 {
+				if len(idx) > budget {
 					t.Fatalf("step %d PromptIndex(%d) exceeded budget: len=%d", step, budget, len(idx))
 				}
 			}
