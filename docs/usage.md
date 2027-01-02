@@ -379,10 +379,12 @@
   boundary, the harness first tries replacing older successful tool
   outputs with a compact placeholder (preserving the tool name and
   `bash-output` log path when available) and stubbing large
-  `write`/`edit`/`apply_patch` argument bodies of older successful calls
+  `write`/`edit`/`apply_patch` argument bodies of older calls
   (keeping the path, target paths, and original byte count, with a marker
-  telling the model to re-read the file or use `git diff`), keeping failed
-  observations, failed calls' arguments, and the latest tool batch. If
+  telling the model to re-read the file or use `git diff`; a failed call's
+  bodies are stubbed only once a later successful write/edit/patch touched
+  the same path, or when they are huge), keeping failed observations,
+  small unresolved failed calls' arguments, and the latest tool batch. If
   that is still not enough, it also
   prunes older failed tool outputs that were later resolved by a
   confirmed success for the same invocation. It commits that view only

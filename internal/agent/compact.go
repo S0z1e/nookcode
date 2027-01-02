@@ -432,9 +432,10 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 		}
 	}
 	// Pass 1: prune large write/edit/apply_patch argument bodies of older
-	// successful calls, before unique tool outputs: the file on disk (and
-	// git diff) is the source of truth for what was written, so the verbatim
-	// body in history is pure duplication.
+	// calls (successful, resolved-failed, or huge failed; see
+	// pruneArgumentBodies), before unique tool outputs: the file on disk
+	// (and git diff) is the source of truth for what was written, so the
+	// verbatim body in history is pure duplication.
 	if !reclaimed && newestBatch > 0 {
 		acct := &argPruneAccounting{
 			totalBytes: &totalBytes, lastTokens: &lastTokens, prunedCount: &prunedCount,

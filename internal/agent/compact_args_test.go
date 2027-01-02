@@ -89,7 +89,7 @@ func TestPruneCheckpointArgReclaimCredit(t *testing.T) {
 func TestPruneCheckpointKeepsSmallAndFailedWriteArguments(t *testing.T) {
 	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
 	history = append(history, writeBatch("small", "small.go", strings.Repeat("x", 500), false)...)
-	history = append(history, writeBatch("failed", "failed.go", strings.Repeat("y", 30000), true)...)
+	history = append(history, writeBatch("failed", "failed.go", strings.Repeat("y", 5000), true)...)
 	history = fillerBatches(history, 8, 16000)
 	smallArgs := history[1].ToolCalls[0].Function.Arguments
 	failedArgs := history[3].ToolCalls[0].Function.Arguments
@@ -112,7 +112,7 @@ func TestPruneCheckpointDuplicateIDKeepsFailedWriteArguments(t *testing.T) {
 	// must keep its diagnostic arguments; success belongs to the read
 	// instance, not to every call carrying that ID.
 	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
-	history = append(history, writeBatch("dup", "failed.go", strings.Repeat("y", 30000), true)...)
+	history = append(history, writeBatch("dup", "failed.go", strings.Repeat("y", 5000), true)...)
 	history = append(history,
 		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "dup", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"failed.go"}`}}}},
 		llm.Message{Role: "tool", ToolCallID: "dup", Content: "contents"},
@@ -147,7 +147,7 @@ func TestPruneCheckpointSameBatchDuplicateIDPairsInOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := func(path, fill string) string {
-				encoded, _ := json.Marshal(map[string]any{"path": path, "content": strings.Repeat(fill, 30000)})
+				encoded, _ := json.Marshal(map[string]any{"path": path, "content": strings.Repeat(fill, 5000)})
 				return string(encoded)
 			}
 			result := func(failed bool) llm.Message {
@@ -376,7 +376,7 @@ func TestPruneCheckpointDuplicateIDInvocationRecordsPairByCallIndex(t *testing.T
 	// embedded invocation record, which is matched by CallIndex, not by
 	// the shared ToolCallID alone.
 	args := func(path, fill string) string {
-		encoded, _ := json.Marshal(map[string]any{"path": path, "content": strings.Repeat(fill, 30000)})
+		encoded, _ := json.Marshal(map[string]any{"path": path, "content": strings.Repeat(fill, 5000)})
 		return string(encoded)
 	}
 	failedArgs, succeededArgs := args("first.go", "x"), args("second.go", "y")
@@ -388,8 +388,14 @@ func TestPruneCheckpointDuplicateIDInvocationRecordsPairByCallIndex(t *testing.T
 			{ID: "dup", Type: "function", Function: llm.FunctionCall{Name: "write", Arguments: succeededArgs}},
 		},
 		ToolInvocations: []llm.ToolInvocation{
-			{ID: "inv1", CallIndex: 0, ToolCallID: "dup", ToolName: "write", OriginalArguments: failedArgs, Arguments: failedArgs},
-			{ID: "inv2", CallIndex: 1, ToolCallID: "dup", ToolName: "write", OriginalArguments: succeededArgs, Arguments: succeededArgs},
+			{ID: "inv1", CallIndex: 0, ToolCallID: "dup", ToolName: "write", OriginalArguments: failedArgs, Arguments: failedArgs,
+				Rewrites: []llm.ArgumentRewrite{{Source: "plugin_hook", Arguments: failedArgs}}},
+			{ID: "inv2", CallIndex: 1, ToolCallID: "dup", ToolName: "write", OriginalArguments: succeededArgs, Arguments: succeededArgs,
+				Rewrites: []llm.ArgumentRewrite{{Source: "plugin_hook", Arguments: succeededArgs}}},
+		},
+		AnthropicContent: []llm.AnthropicContentBlock{
+			{Type: "tool_use", ID: "dup", Name: "write", Input: json.RawMessage(failedArgs)},
+			{Type: "tool_use", ID: "dup", Name: "write", Input: json.RawMessage(succeededArgs)},
 		},
 	})
 	history = append(history,
@@ -424,9 +430,27 @@ func TestPruneCheckpointDuplicateIDInvocationRecordsPairByCallIndex(t *testing.T
 			t.Fatalf("successful call's embedded %s not stubbed: %d bytes", field.name, len(field.args))
 		}
 	}
+	// Persisted copies pair the same way: the failed sibling's rewrite
+	// and AnthropicContent block (first occurrence of the shared ID)
+	// stay verbatim, the successful call's are stubbed.
+	if invs[0].Rewrites[0].Arguments != failedArgs {
+		t.Fatal("failed call's rewrite arguments stubbed; diagnostic record lost")
+	}
+	if got := invs[1].Rewrites[0].Arguments; len(got) > 512 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("successful call's rewrite arguments not stubbed: %d bytes", len(got))
+	}
+	blocks := out[1].AnthropicContent
+	if string(blocks[0].Input) != failedArgs {
+		t.Fatal("failed call's AnthropicContent Input stubbed via shared ID; diagnostic record lost")
+	}
+	if got := string(blocks[1].Input); len(got) > 512 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("successful call's AnthropicContent Input not stubbed: %d bytes", len(got))
+	}
 	if history[1].ToolInvocations[0].OriginalArguments != failedArgs ||
-		history[1].ToolInvocations[1].OriginalArguments != succeededArgs {
-		t.Fatal("pruning mutated the caller's embedded invocations")
+		history[1].ToolInvocations[1].OriginalArguments != succeededArgs ||
+		history[1].ToolInvocations[1].Rewrites[0].Arguments != succeededArgs ||
+		string(history[1].AnthropicContent[1].Input) != succeededArgs {
+		t.Fatal("pruning mutated the caller's embedded invocations or AnthropicContent")
 	}
 }
 
@@ -520,5 +544,302 @@ func TestBoundedPatchTargetsTruncatesSingleLongPath(t *testing.T) {
 	if len(got[0]) > prunedArgPatchTargetsMaxBytes || !strings.HasSuffix(got[0], "...") ||
 		!strings.HasPrefix(got[0], strings.Repeat("a", 100)) {
 		t.Fatalf("single long path not truncated sensibly: %q (%d bytes)", got[0], len(got[0]))
+	}
+}
+
+func TestPruneCheckpointStubsPersistedCopies(t *testing.T) {
+	// Rewrites and AnthropicContent Input retain full bodies in the
+	// persisted checkpoint unless stubbed with the call; a tiny rewrite
+	// that stubbing would grow stays verbatim.
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("w1", "big.go", strings.Repeat("x", 30000), false)...)
+	originalArgs := history[1].ToolCalls[0].Function.Arguments
+	smallArgs := `{"path":"big.go","content":"keep"}`
+	history[1].ToolInvocations = []llm.ToolInvocation{{
+		ID: "inv1", ToolCallID: "w1", ToolName: "write",
+		OriginalArguments: originalArgs, Arguments: originalArgs,
+		Rewrites: []llm.ArgumentRewrite{
+			{Source: "plugin_hook", Arguments: originalArgs},
+			{Source: "continuation", Arguments: smallArgs},
+		},
+	}}
+	history[1].AnthropicContent = []llm.AnthropicContentBlock{
+		{Type: "text", Text: "writing"},
+		{Type: "tool_use", ID: "w1", Name: "write", Input: json.RawMessage(originalArgs)},
+	}
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	rewrites := out[1].ToolInvocations[0].Rewrites
+	if got := rewrites[0].Arguments; len(got) > 512 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("large rewrite arguments not stubbed: %d bytes", len(got))
+	}
+	if rewrites[1].Arguments != smallArgs {
+		t.Fatal("tiny rewrite arguments stubbed despite stubbing growing them")
+	}
+	blocks := out[1].AnthropicContent
+	if blocks[0].Text != "writing" {
+		t.Fatal("AnthropicContent text block altered")
+	}
+	if got := string(blocks[1].Input); len(got) > 512 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("AnthropicContent Input not stubbed: %d bytes", len(got))
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(blocks[1].Input, &fields); err != nil || fields["path"] != "big.go" {
+		t.Fatalf("stubbed AnthropicContent Input not valid schema-shaped JSON: %v %v", err, fields)
+	}
+	if history[1].ToolInvocations[0].Rewrites[0].Arguments != originalArgs ||
+		string(history[1].AnthropicContent[1].Input) != originalArgs {
+		t.Fatal("pruning mutated the caller's persisted copies")
+	}
+}
+
+func TestPruneCheckpointAnthropicCountMismatchSkips(t *testing.T) {
+	// Two tool_use blocks share the call's ID but there is only one call:
+	// occurrence pairing is unprovable, so the persisted Inputs stay
+	// verbatim while the call itself still stubs.
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("w1", "big.go", strings.Repeat("x", 30000), false)...)
+	originalArgs := history[1].ToolCalls[0].Function.Arguments
+	history[1].AnthropicContent = []llm.AnthropicContentBlock{
+		{Type: "tool_use", ID: "w1", Name: "write", Input: json.RawMessage(originalArgs)},
+		{Type: "tool_use", ID: "w1", Name: "write", Input: json.RawMessage(originalArgs)},
+	}
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if got := len(out[1].ToolCalls[0].Function.Arguments); got > 512 {
+		t.Fatalf("successful write arguments not stubbed: %d bytes", got)
+	}
+	for i, block := range out[1].AnthropicContent {
+		if string(block.Input) != originalArgs {
+			t.Fatalf("AnthropicContent block %d stubbed despite count mismatch", i)
+		}
+	}
+}
+
+func TestPruneCheckpointStubsResolvedFailedArguments(t *testing.T) {
+	// A small failed write (below the huge-failure bar) stubs once a
+	// later successful mutation touches the same path: via edit for
+	// a.go, via apply_patch target for b.go. The stub says it failed.
+	editArgs, _ := json.Marshal(map[string]any{
+		"path": "a.go", "oldText": strings.Repeat("o", 5000), "newText": strings.Repeat("n", 5000),
+	})
+	patch := "*** Begin Patch\n*** Update File: b.go\n@@\n-" + strings.Repeat("o", 5000) +
+		"\n+" + strings.Repeat("n", 5000) + "\n*** End Patch"
+	patchArgs, _ := json.Marshal(map[string]any{"patch": patch})
+	call := func(id, name string, args []byte) []llm.Message {
+		return []llm.Message{
+			{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Type: "function", Function: llm.FunctionCall{Name: name, Arguments: string(args)}}}},
+			{Role: "tool", ToolCallID: id, Content: "ok"},
+		}
+	}
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("f1", "a.go", strings.Repeat("x", 5000), true)...)
+	history = append(history, writeBatch("f2", "b.go", strings.Repeat("y", 5000), true)...)
+	history = append(history, call("e1", "edit", editArgs)...)
+	history = append(history, call("p1", "apply_patch", patchArgs)...)
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	for _, i := range []int{1, 3} {
+		args := out[i].ToolCalls[0].Function.Arguments
+		if len(args) > 512 || !strings.Contains(args, "earlier failed write content pruned") {
+			t.Fatalf("resolved failed write at %d not stubbed as failed: %d bytes %s", i, len(args), args)
+		}
+	}
+}
+
+func TestPruneCheckpointStubsHugeUnresolvedFailedArguments(t *testing.T) {
+	// An unresolved failure stubs when the net saving clears 8 KiB,
+	// including an edit whose two fields clear it only combined.
+	editArgs, _ := json.Marshal(map[string]any{
+		"path": "c.go", "oldText": strings.Repeat("o", 5000), "newText": strings.Repeat("n", 5000),
+	})
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("f1", "a.go", strings.Repeat("x", 30000), true)...)
+	history = append(history,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "f2", Type: "function", Function: llm.FunctionCall{Name: "edit", Arguments: string(editArgs)}}}},
+		llm.Message{Role: "tool", ToolCallID: "f2", Content: "Error: edit failed", ToolError: true},
+	)
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if args := out[1].ToolCalls[0].Function.Arguments; len(args) > 512 ||
+		!strings.Contains(args, "earlier failed write content pruned") {
+		t.Fatalf("huge unresolved failed write not stubbed as failed: %d bytes", len(args))
+	}
+	args := out[3].ToolCalls[0].Function.Arguments
+	if len(args) > 1024 || !strings.Contains(args, "earlier failed edit oldText pruned") ||
+		!strings.Contains(args, "earlier failed edit newText pruned") {
+		t.Fatalf("huge unresolved failed edit not stubbed as failed: %d bytes %s", len(args), args)
+	}
+}
+
+func TestPruneCheckpointKeepsHugeFailedArgumentsInNewestBatch(t *testing.T) {
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = fillerBatches(history, 8, 16000)
+	history = append(history, writeBatch("f1", "a.go", strings.Repeat("x", 30000), true)...)
+	failedArgs := history[len(history)-2].ToolCalls[0].Function.Arguments
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if got := out[len(out)-2].ToolCalls[0].Function.Arguments; got != failedArgs {
+		t.Fatal("huge failed write in newest batch was stubbed")
+	}
+}
+
+func TestPruneCheckpointMultiTargetPatchResolutionNeedsAllTargets(t *testing.T) {
+	// A failed multi-target apply_patch is resolved only when every
+	// target has a later success. One unresolved target keeps the whole
+	// (small) body as that target's diagnostic record.
+	patchCall := func(id string, targets ...string) []llm.Message {
+		patch := "*** Begin Patch\n"
+		for _, target := range targets {
+			patch += "*** Update File: " + target + "\n@@\n-" + strings.Repeat("o", 1000) +
+				"\n+" + strings.Repeat("n", 1000) + "\n"
+		}
+		patch += "*** End Patch"
+		args, _ := json.Marshal(map[string]any{"patch": patch})
+		return []llm.Message{
+			{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Type: "function", Function: llm.FunctionCall{Name: "apply_patch", Arguments: string(args)}}}},
+			{Role: "tool", ToolCallID: id, Content: "Error: patch failed", ToolError: true},
+		}
+	}
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, patchCall("p1", "a.go", "b.go")...)
+	history = append(history, patchCall("p2", "c.go", "d.go")...)
+	partialArgs := history[1].ToolCalls[0].Function.Arguments
+	// a.go resolved, b.go not; c.go and d.go both resolved.
+	history = append(history, writeBatch("w1", "a.go", "small", false)...)
+	history = append(history, writeBatch("w2", "c.go", "small", false)...)
+	history = append(history, writeBatch("w3", "d.go", "small", false)...)
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if got := out[1].ToolCalls[0].Function.Arguments; got != partialArgs {
+		t.Fatalf("partially resolved multi-target patch was stubbed: %d bytes", len(got))
+	}
+	if args := out[3].ToolCalls[0].Function.Arguments; len(args) > 1024 ||
+		!strings.Contains(args, "earlier failed apply_patch patch") {
+		t.Fatalf("fully resolved multi-target patch not stubbed as failed: %d bytes %s", len(args), args)
+	}
+}
+
+func TestPruneCheckpointResolutionPathsCompareVerbatim(t *testing.T) {
+	// A later success writing " a.go " does not resolve a failed a.go:
+	// path comparison is verbatim, whitespace included.
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("f1", "a.go", strings.Repeat("x", 5000), true)...)
+	history = append(history, writeBatch("w1", " a.go ", "small", false)...)
+	history = fillerBatches(history, 8, 16000)
+	failedArgs := history[1].ToolCalls[0].Function.Arguments
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if got := out[1].ToolCalls[0].Function.Arguments; got != failedArgs {
+		t.Fatal("failed write resolved by a whitespace-different path")
+	}
+}
+
+func TestPruneCheckpointSameBatchSuccessDoesNotResolve(t *testing.T) {
+	// A successful write in the same assistant message (higher call
+	// index) does not resolve the failure: same-batch calls ran in
+	// parallel, so their order is unknown.
+	failedArgs, _ := json.Marshal(map[string]any{"path": "a.go", "content": strings.Repeat("x", 5000), "overwrite": true})
+	okArgs, _ := json.Marshal(map[string]any{"path": "a.go", "content": "small", "overwrite": true})
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{
+			{ID: "f1", Type: "function", Function: llm.FunctionCall{Name: "write", Arguments: string(failedArgs)}},
+			{ID: "w1", Type: "function", Function: llm.FunctionCall{Name: "write", Arguments: string(okArgs)}},
+		}},
+		llm.Message{Role: "tool", ToolCallID: "f1", Content: "Error: write failed", ToolError: true},
+		llm.Message{Role: "tool", ToolCallID: "w1", Content: "wrote a.go"},
+	)
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if got := out[1].ToolCalls[0].Function.Arguments; got != string(failedArgs) {
+		t.Fatal("failed write resolved by a same-batch success")
+	}
+}
+
+func TestPruneCheckpointPersistedCopiesStubOnAnyShrink(t *testing.T) {
+	// Once the call itself is eligible and stubbed, its persisted copies
+	// stub whenever stubbing strictly shrinks them, without re-applying
+	// the call's thresholds to their own lengths. Here an unresolved
+	// huge failure clears the 8 KiB bar, while its copies (net saving
+	// below 8 KiB) would previously have been retained whole. A tiny
+	// copy that stubbing would grow stays verbatim.
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("f1", "a.go", strings.Repeat("x", 30000), true)...)
+	copyArgs, _ := json.Marshal(map[string]any{"path": "a.go", "content": strings.Repeat("y", 5000), "overwrite": true})
+	tinyArgs := `{"path":"a.go","content":"keep"}`
+	history[1].ToolInvocations = []llm.ToolInvocation{{
+		ID: "inv1", ToolCallID: "f1", ToolName: "write",
+		OriginalArguments: string(copyArgs), Arguments: tinyArgs,
+		Rewrites: []llm.ArgumentRewrite{{Source: "plugin_hook", Arguments: string(copyArgs)}},
+	}}
+	history[1].AnthropicContent = []llm.AnthropicContentBlock{
+		{Type: "tool_use", ID: "f1", Name: "write", Input: json.RawMessage(copyArgs)},
+	}
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if args := out[1].ToolCalls[0].Function.Arguments; len(args) > 512 ||
+		!strings.Contains(args, "earlier failed write content pruned") {
+		t.Fatalf("huge unresolved failed write not stubbed: %d bytes", len(args))
+	}
+	inv := out[1].ToolInvocations[0]
+	if got := inv.OriginalArguments; len(got) > 512 || !strings.Contains(got, "earlier failed write content pruned") {
+		t.Fatalf("OriginalArguments copy below the 8 KiB bar not stubbed: %d bytes", len(got))
+	}
+	if inv.Arguments != tinyArgs {
+		t.Fatal("tiny Arguments copy stubbed despite stubbing growing it")
+	}
+	if got := inv.Rewrites[0].Arguments; len(got) > 512 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("rewrite copy below the 8 KiB bar not stubbed: %d bytes", len(got))
+	}
+	if got := string(out[1].AnthropicContent[0].Input); len(got) > 512 ||
+		!strings.Contains(got, "pruned to save context") {
+		t.Fatalf("AnthropicContent Input copy below the 8 KiB bar not stubbed: %d bytes", len(got))
+	}
+	if history[1].ToolInvocations[0].OriginalArguments != string(copyArgs) {
+		t.Fatal("pruning mutated the caller's persisted copies")
 	}
 }
