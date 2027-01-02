@@ -111,11 +111,26 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 		}
 	}
 	start := max(a.Offset-1, 0)
-	remaining := int64(maxReadScanBytes)
+	limit := a.Limit
+	if limit <= 0 {
+		limit = DefaultReadLines
+	}
+	// Reserve room for the continuation footer so the rendered
+	// result, footer included, never exceeds MaxReadBytes.
+	const footerReserve = 256
+	budget := MaxReadBytes - footerReserve
+	remaining := e.readScanLimit
+	if remaining <= 0 {
+		remaining = maxReadScanBytes
+	}
 	lr := &io.LimitedReader{R: readerSrc, N: remaining + 1}
 	reader := bufio.NewReader(lr)
 	var out strings.Builder
 	var data []byte
+	shown := 0
+	footer := func(next int) string {
+		return fmt.Sprintf("[showing lines %d-%d; more lines follow, use offset=%d to continue]\n", start+1, start+shown, next)
+	}
 	for line := 0; ; line++ {
 		data = data[:0]
 		eof, clipped := false, false
@@ -123,11 +138,22 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 			part, err := reader.ReadSlice('\n')
 			remaining -= int64(len(part))
 			if remaining < 0 {
-				out.WriteString("... [read scan limit reached; narrow the file with a search or shell command]\n")
+				if shown > 0 {
+					// The next line starts inside the scan
+					// range, so paging to it works; it will
+					// be clipped there if it is huge.
+					out.WriteString(footer(start + shown + 1))
+				} else {
+					// Nothing shown: the requested offset
+					// sits beyond the scan range, and every
+					// read rescans from the file start, so
+					// paging can never reach it.
+					fmt.Fprintf(&out, "... [read scan limit reached before line %d; offset paging cannot reach it, use grep to search the file]\n", start+1)
+				}
 				return out.String(), nil
 			}
 			if line >= start {
-				take := min(len(part), max(0, MaxReadBytes-out.Len()-len(data)))
+				take := min(len(part), max(0, MaxReadBytes-len(data)))
 				clipped = clipped || take < len(part)
 				data = append(data, part[:take]...)
 			}
@@ -143,35 +169,100 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 			eof = err == io.EOF
 			break
 		}
-		if line >= start {
-			for i := 0; clipped && i < utf8.UTFMax-1 && !utf8.Valid(data) && len(data) > 0; i++ {
-				data = data[:len(data)-1]
-			}
-			if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-				return "", fmt.Errorf("read: binary or non-UTF-8 file; use a binary inspection command instead")
-			}
-			for _, b := range data {
-				if b < 0x20 && b != '\n' && b != '\r' && b != '\t' {
-					return "", fmt.Errorf("read: binary control bytes in file; use a binary inspection command instead")
-				}
-			}
-			fmt.Fprintf(&out, "%d\t%s\n", line+1, strings.TrimSuffix(string(data), "\n"))
-			if clipped {
-				out.WriteString("... [line truncated at read byte limit]\n")
+		if line < start {
+			if eof {
 				return out.String(), nil
 			}
-			if (a.Limit > 0 && line-start+1 >= a.Limit) || eof {
-				return out.String(), nil
-			}
-			if out.Len() >= MaxReadBytes {
-				out.WriteString("... [truncated: use offset to continue]\n")
-				return out.String(), nil
-			}
+			continue
 		}
+		if eof && len(data) == 0 && shown == 0 && start > 0 {
+			// The offset lands exactly on the trailing-newline
+			// phantom line: no real line starts here, so this is
+			// offset-beyond-EOF, not a one-line window. A window
+			// that already showed real lines keeps the phantom
+			// rendering a full read has always produced.
+			return out.String(), nil
+		}
+		content := strings.TrimSuffix(string(data), "\n")
+		rendered := fmt.Sprintf("%d\t%s\n", line+1, content)
+		if shown > 0 && out.Len()+len(rendered) > budget {
+			// This line starts the next window; it is not shown,
+			// so it is not binary-checked here either. Paging to
+			// it with the footer offset checks it then.
+			out.WriteString(footer(line + 1))
+			return out.String(), nil
+		}
+		if len(rendered) > budget {
+			// A single line longer than the whole window: show a
+			// clipped prefix. Paging by offset cannot reach the
+			// rest of this line, so the footer says so instead of
+			// pointing at the next line.
+			keep := budget - len(fmt.Sprintf("%d\t\n", line+1))
+			clippedContent := []byte(content)
+			if len(clippedContent) > keep {
+				clippedContent = clippedContent[:keep]
+			}
+			for i := 0; i < utf8.UTFMax-1 && !utf8.Valid(clippedContent) && len(clippedContent) > 0; i++ {
+				clippedContent = clippedContent[:len(clippedContent)-1]
+			}
+			if err := checkReadText(clippedContent); err != nil {
+				e.invalidateReadSnapshot(base, a.Path)
+				return "", err
+			}
+			fmt.Fprintf(&out, "%d\t%s\n", line+1, clippedContent)
+			out.WriteString("... [line truncated at read byte limit]\n")
+			fmt.Fprintf(&out, "[showing lines %d-%d; line %d is longer than the read window and was truncated; use grep or bash to inspect the rest of that line]\n", start+1, line+1, line+1)
+			return out.String(), nil
+		}
+		if err := checkReadText(data); err != nil {
+			e.invalidateReadSnapshot(base, a.Path)
+			return "", err
+		}
+		out.WriteString(rendered)
+		shown++
 		if eof {
 			return out.String(), nil
 		}
+		if shown >= limit {
+			// Peek one slice to learn whether another line
+			// follows, without scanning or counting the rest of
+			// the file. An empty EOF is the trailing-newline
+			// phantom line, which carries no content.
+			part, err := reader.ReadSlice('\n')
+			remaining -= int64(len(part))
+			if remaining < 0 || len(part) > 0 {
+				out.WriteString(footer(line + 2))
+				return out.String(), nil
+			}
+			if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+				return "", err
+			}
+			return out.String(), nil
+		}
 	}
+}
+
+// invalidateReadSnapshot drops any edit version a failed read may
+// have recorded before its content was validated, so a read that
+// errors (binary, non-UTF-8, control bytes) establishes no version
+// and cannot authorise line edits. Snapshots are only recorded for
+// workspace-root reads, so other bases leave them untouched.
+func (e *Executor) invalidateReadSnapshot(base, path string) {
+	if base == e.Root {
+		e.invalidateSnapshot(path)
+	}
+}
+
+func checkReadText(data []byte) error {
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return fmt.Errorf("read: binary or non-UTF-8 file; use a binary inspection command instead")
+	}
+	for _, b := range data {
+		if b < 0x20 && b != '\n' && b != '\r' && b != '\t' {
+			return fmt.Errorf("read: binary control bytes in file; use a binary inspection command instead")
+		}
+	}
+	return nil
 }
 
 func readDirectory(ctx context.Context, f *os.File, a ReadArgs) (string, error) {
@@ -214,11 +305,64 @@ func readDirectory(ctx context.Context, f *os.File, a ReadArgs) (string, error) 
 	for i := range paths {
 		paths[i] = displayPath(paths[i])
 	}
-	out := "directory " + displayPath(a.Path) + ":\n" + strings.Join(paths, "\n")
-	if incomplete {
-		out += "\n... [truncated: directory scan limit reached; narrow the path]"
-	} else if window.total > offset+len(paths) {
-		out += "\n... [truncated: use offset to continue]"
+	header := "directory " + displayPath(a.Path) + ":\n"
+	// Directory listings get the same rendered byte budget as file
+	// windows: without it, a page of long names exceeds the prompt
+	// cap and the renderer silently drops the middle entries.
+	const footerReserve = 256
+	budget := MaxReadBytes - footerReserve
+	var out strings.Builder
+	out.WriteString(header)
+	shown := 0
+	for _, p := range paths {
+		entry := p
+		if shown > 0 {
+			entry = "\n" + p
+		}
+		if out.Len()+len(entry) > budget {
+			break
+		}
+		out.WriteString(entry)
+		shown++
 	}
-	return out, nil
+	if shown == 0 && len(paths) > 0 {
+		// A single entry (or the header path) longer than the
+		// whole budget: show a clipped form so paging still
+		// advances past it instead of looping on this offset.
+		entry := paths[0]
+		if room := budget - out.Len(); room > 3 && len(entry) > room {
+			entry = entry[:room-3]
+			for len(entry) > 0 && !utf8.ValidString(entry) {
+				entry = entry[:len(entry)-1]
+			}
+			entry += "..."
+		}
+		if out.Len()+len(entry) <= budget {
+			out.WriteString(entry)
+			shown = 1
+		}
+	}
+	if shown < len(paths) {
+		// Byte budget cut the page: name the shown range and the
+		// next offset, like the file window footer.
+		footer := fmt.Sprintf("\n... [truncated: showing entries %d-%d; more entries follow, use offset=%d to continue", offset+1, offset+shown, offset+shown+1)
+		if incomplete {
+			footer += "; directory scan limit reached, narrow the path"
+		}
+		footer += "]"
+		if out.Len()+len(footer) > MaxReadBytes {
+			// Only reachable when the header alone nearly fills
+			// the budget; clip the header, never the footer.
+			keep := max(0, MaxReadBytes-len(footer))
+			return out.String()[:keep] + footer, nil
+		}
+		out.WriteString(footer)
+		return out.String(), nil
+	}
+	if incomplete {
+		out.WriteString("\n... [truncated: directory scan limit reached; narrow the path]")
+	} else if window.total > offset+len(paths) {
+		out.WriteString("\n... [truncated: use offset to continue]")
+	}
+	return out.String(), nil
 }

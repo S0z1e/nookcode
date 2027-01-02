@@ -23,7 +23,13 @@ import (
 )
 
 const (
-	MaxReadBytes       = 1 << 20 // 1 MiB per read
+	// MaxReadBytes caps one read's rendered output (line-number
+	// prefixes and the continuation footer included) so a result
+	// always fits the agent's 32 KiB prompt cap without the prompt
+	// renderer silently dropping the middle of the file.
+	MaxReadBytes = 30 << 10
+	// DefaultReadLines is the read window when no limit is given.
+	DefaultReadLines   = 2000
 	MaxOutBytes        = 64 << 10
 	DefaultBashTimeout = 120 * time.Second
 	MaxBashTimeout     = 600 * time.Second
@@ -51,9 +57,11 @@ type Executor struct {
 	UntrustedWorkspace bool
 	Guidance           *guidance.Resolver
 	Root               string
-	editMu             editMutex
-	snapshotsMu        sync.Mutex
-	snapshots          map[string][32]byte
+	// readScanLimit overrides the read scan cap in tests (0 = default).
+	readScanLimit int64
+	editMu        editMutex
+	snapshotsMu   sync.Mutex
+	snapshots     map[string][32]byte
 	// BashTimeout overrides the default 120s bash timeout (0 = default).
 	// Both BashTimeout and the per-call timeout argument cap at 600s.
 	BashTimeout time.Duration

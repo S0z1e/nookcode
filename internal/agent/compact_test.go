@@ -1051,3 +1051,98 @@ func TestPruneCheckpointPrioritizesSupersededReads(t *testing.T) {
 		t.Fatalf("expected superseded read placeholder for target.go, got %q", pruned[5].Content)
 	}
 }
+
+func TestPruneCheckpointDefaultWindowReadDoesNotSupersedeOffsetWindow(t *testing.T) {
+	// Earlier unique offset-window read of big.go; a later default
+	// read returns only the first window (footer present), so it
+	// must not supersede the offset window. A separate stale read
+	// superseded by an edit provides the reclaim, as in
+	// TestPruneCheckpointPrioritizesSupersededReads.
+	windowContent := "WINDOW-BIG-" + strings.Repeat("w", 600)
+	defaultContent := "1\tfirst\n" + strings.Repeat("d", 500) + "\n[showing lines 1-2000; more lines follow, use offset=2001 to continue]\n"
+	staleContent := "STALE-TARGET-" + strings.Repeat("b", 9000)
+	msgs := []llm.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "inspect big.go"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"big.go","offset":3000,"limit":20}`}}}},
+		{Role: "tool", ToolCallID: "c1", Content: windowContent},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"big.go"}`}}}},
+		{Role: "tool", ToolCallID: "c2", Content: defaultContent},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c3", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"target.go"}`}}}},
+		{Role: "tool", ToolCallID: "c3", Content: staleContent},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c4", Type: "function", Function: llm.FunctionCall{Name: "edit", Arguments: `{"path":"target.go","old_text":"x","new_text":"y"}`}}}},
+		{Role: "tool", ToolCallID: "c4", Content: "edited target.go"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c5", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"go test"}`}}}},
+		{Role: "tool", ToolCallID: "c5", Content: "ok"},
+	}
+	cfg := &Config{ContextLimit: 5000}
+	pruned, count, ok := cfg.pruneCheckpointWithStats(msgs, nil)
+	if !ok {
+		t.Fatal("expected pruneCheckpointWithStats to succeed")
+	}
+	if pruned[3].Content != windowContent {
+		t.Fatalf("offset-window read was pruned as superseded by a default window read: %q", pruned[3].Content)
+	}
+	if count != 1 || !strings.Contains(pruned[7].Content, "superseded by later edit") {
+		t.Fatalf("expected only the stale target.go read pruned, count=%d content=%q", count, pruned[7].Content)
+	}
+}
+
+func TestPruneCheckpointSmallFileDefaultReadStillSupersedes(t *testing.T) {
+	// A later default read whose result has no footer reached EOF
+	// (small file), so it still supersedes an earlier read.
+	earlierContent := "EARLIER-SMALL-" + strings.Repeat("s", 9000)
+	msgs := []llm.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "inspect small.txt"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"small.txt","offset":5,"limit":10}`}}}},
+		{Role: "tool", ToolCallID: "c1", Content: earlierContent},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c2", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"small.txt"}`}}}},
+		{Role: "tool", ToolCallID: "c2", Content: "1\thello\n2\tworld\n3\t\n"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c3", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"go test"}`}}}},
+		{Role: "tool", ToolCallID: "c3", Content: "ok"},
+	}
+	cfg := &Config{ContextLimit: 5000}
+	pruned, count, ok := cfg.pruneCheckpointWithStats(msgs, nil)
+	if !ok {
+		t.Fatal("expected pruneCheckpointWithStats to succeed")
+	}
+	if count != 1 || !strings.Contains(pruned[3].Content, "superseded by later read") {
+		t.Fatalf("expected earlier read pruned as superseded by later full read, count=%d content=%q", count, pruned[3].Content)
+	}
+}
+
+func TestReadResultIsPartialWithHookDecoration(t *testing.T) {
+	footer := "[showing lines 1-2000; more lines follow, use offset=2001 to continue]\n"
+	if !readResultIsPartial("1\tfirst\n" + footer) {
+		t.Fatal("plain partial footer not detected")
+	}
+	// A result hook appending decoration after the footer must
+	// not turn a partial read into a full one.
+	if !readResultIsPartial("1\tfirst\n" + footer + "[hook note]\n") {
+		t.Fatal("partial footer hidden by one hook line not detected")
+	}
+	if !readResultIsPartial("1\tfirst\n... [truncated: showing entries 1-9; more entries follow, use offset=10 to continue]\n[hook]\n\n[hook2]\n") {
+		t.Fatal("directory truncation hidden by hook lines not detected")
+	}
+	if readResultIsPartial("1\tfirst\n2\tsecond\n3\t\n") {
+		t.Fatal("full read misdetected as partial")
+	}
+	// Any number of hook decoration lines after the footer must
+	// not defeat detection (pen-test round 2: a bounded tail
+	// scan let >=4 hook lines turn a windowed read "full", so
+	// compaction pruned an earlier unique offset read).
+	deep := "1\tfirst\n" + footer + strings.Repeat("[hook]\n", 6)
+	if !readResultIsPartial(deep) {
+		t.Fatal("partial footer hidden by six hook lines not detected")
+	}
+	// Footer-like text inside file content carries the "N\t"
+	// line prefix, so a full read quoting the footer verbatim
+	// (even at line starts) must stay full.
+	quoted := "1\t[showing lines 1-2000; more lines follow, use offset=2001 to continue]\n" +
+		"2\t... [truncated: showing entries 1-9; more entries follow, use offset=10 to continue]\n" +
+		"3\t... [read scan limit reached before line 3000; offset paging cannot reach it]\n"
+	if readResultIsPartial(quoted) {
+		t.Fatal("full read with footer-like content lines misdetected as partial")
+	}
+}

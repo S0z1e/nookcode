@@ -228,6 +228,31 @@ func normalizeCompactPath(exec *tools.Executor, p string) string {
 	return filepath.ToSlash(clean)
 }
 
+// readResultIsPartial reports whether a stored read result carries a
+// partial-read footer or marker (continuation footer, long-line footer,
+// scan-limit marker, or a truncated directory listing), meaning the read
+// did not reach EOF and must not supersede earlier reads of the file.
+func readResultIsPartial(content string) bool {
+	// Scan the whole stored result, not just the tail: a result
+	// hook may append any number of decoration lines after the
+	// footer, and a partial read mistaken for a full one would
+	// supersede (and prune) earlier reads it never covered.
+	// False-partial is the safe direction. The scan stays cheap
+	// because stored results are already capped (~32KiB), and
+	// exact line-prefix matching does not false-trigger on file
+	// content: content lines carry an "N\t" prefix, so a footer
+	// quoted inside the file never starts a stored line.
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "[showing lines ") ||
+			strings.HasPrefix(line, "... [read scan limit reached") ||
+			strings.HasPrefix(line, "... [truncated:") {
+			return true
+		}
+	}
+	return false
+}
+
 func supersededReadPlaceholder(path, reason string) string {
 	s := fmt.Sprintf("[earlier read of %s superseded by later %s]", path, reason)
 	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
@@ -345,10 +370,17 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 					Limit  int    `json:"limit"`
 				}
 				if json.Unmarshal([]byte(call.Function.Arguments), &a) == nil && a.Path != "" {
+					limit := a.Limit
+					if limit <= 0 {
+						// A default read is a bounded window,
+						// not a whole-file read; normalise so
+						// it only matches an identical window.
+						limit = tools.DefaultReadLines
+					}
 					readCalls[call.ID] = readMeta{
 						path:   normalizeCompactPath(c.Exec, a.Path),
 						offset: a.Offset,
-						limit:  a.Limit,
+						limit:  limit,
 					}
 				}
 			} else if name == "write" || name == "edit" {
@@ -393,7 +425,13 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 			}
 			if rm, ok := readCalls[m.ToolCallID]; ok {
 				latestRead[rm] = max(latestRead[rm], i)
-				if rm.offset == 0 && rm.limit == 0 {
+				// A read from the file start counts as full only
+				// when its result carries no continuation,
+				// long-line, or scan-limit footer: under the
+				// window caps, no footer implies EOF. A file
+				// whose last line mimics a footer merely misses
+				// a prune optimisation, never loses data.
+				if rm.offset <= 1 && !readResultIsPartial(m.Content) {
 					latestFullRead[rm.path] = max(latestFullRead[rm.path], i)
 				}
 			}
