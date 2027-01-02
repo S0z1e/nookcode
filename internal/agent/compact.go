@@ -240,9 +240,10 @@ func supersededReadPlaceholder(path, reason string) string {
 // pruneCheckpoint is attempted only at the context-budget boundary, never
 // while rendering a normal request. Bound delegate receipts and preserve the
 // latest batch's other tool outputs. Once a prefix rewrite is triggered, prune
-// eligible older tool outputs down to 35% of the trigger budget to buy a longer
-// append-only cache runway; still accept raw pruning (avoiding summary
-// compaction) whenever the result fits within 60% of the trigger budget.
+// eligible older tool outputs and large write/edit/apply_patch argument
+// bodies down to 35% of the trigger budget to buy a longer append-only cache
+// runway; still accept raw pruning (avoiding summary compaction) whenever
+// the result fits within 60% of the trigger budget.
 func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, bool) {
 	out, _, ok := c.pruneCheckpointWithStats(msgs, defs)
 	return out, ok
@@ -430,7 +431,21 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 			pruneAt(i, placeholder)
 		}
 	}
-	// Pass 1: prune eligible older successful tool outputs and completed
+	// Pass 1: prune large write/edit/apply_patch argument bodies of older
+	// successful calls, before unique tool outputs: the file on disk (and
+	// git diff) is the source of truth for what was written, so the verbatim
+	// body in history is pure duplication.
+	if !reclaimed && newestBatch > 0 {
+		acct := &argPruneAccounting{
+			totalBytes: &totalBytes, lastTokens: &lastTokens, prunedCount: &prunedCount,
+			reclaimed: &reclaimed, prunedAny: &prunedAny, pvValid: &pvValid, pv: &pv,
+			anchored: anchored, reclaimTarget: reclaimTarget, tokensFor: tokensFor,
+			contextTokens:      func(msgs []llm.Message) int { return c.contextTokens(msgs, defs) },
+			promptViewRepaired: c.promptViewRepaired,
+		}
+		pruneArgumentBodies(out, msgs, newestBatch, func() bool { return reclaimed }, acct.pruneArgsAt)
+	}
+	// Pass 1b: prune eligible older successful tool outputs and completed
 	// successful background job outputs.
 	for i := 0; !reclaimed && i < newestBatch; i++ {
 		if isPrunableCompletedJob(out[i]) {
