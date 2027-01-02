@@ -97,12 +97,29 @@ func boundedPatchTargets(patch string) []string {
 	return out
 }
 
+// marshalJSONNoHTMLEscape marshals v without HTML-escaping <, > and &.
+// The default json.Marshal escapes them as \u003c etc. (6x expansion),
+// including inside untouched json.RawMessage fields, which could make
+// stubbed arguments larger than the originals they replace.
+func marshalJSONNoHTMLEscape(v any) (string, error) {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(b.String(), "\n"), nil
+}
+
 // stubArgumentFields replaces large body fields of one tool's arguments with
 // explicit stubs, preserving every other field verbatim. It returns the new
 // arguments JSON and whether anything was stubbed. Arguments that do not
 // parse as a JSON object, or whose bodies are all below the saving
-// threshold, are returned unchanged.
-func stubArgumentFields(tool string, fields map[string]json.RawMessage) (string, bool) {
+// threshold, are returned unchanged. originalLen is the byte length of the
+// serialized arguments the fields came from; the stubbed result is only
+// accepted when it is at least prunedArgMinSaving bytes smaller, so
+// re-serialization can never make pruning grow the arguments.
+func stubArgumentFields(tool string, fields map[string]json.RawMessage, originalLen int) (string, bool) {
 	var bodies []string
 	switch tool {
 	case "write":
@@ -132,21 +149,21 @@ func stubArgumentFields(tool string, fields map[string]json.RawMessage) (string,
 		if len(body)-len(stub) < prunedArgMinSaving {
 			continue
 		}
-		encoded, err := json.Marshal(stub)
+		encoded, err := marshalJSONNoHTMLEscape(stub)
 		if err != nil {
 			continue
 		}
-		fields[field] = encoded
+		fields[field] = json.RawMessage(encoded)
 		changed = true
 	}
 	if !changed {
 		return "", false
 	}
-	out, err := json.Marshal(fields)
-	if err != nil {
+	out, err := marshalJSONNoHTMLEscape(fields)
+	if err != nil || originalLen-len(out) < prunedArgMinSaving {
 		return "", false
 	}
-	return string(out), true
+	return out, true
 }
 
 // stubToolCallArguments returns checkpoint-pruned arguments for a write,
@@ -155,29 +172,35 @@ func stubArgumentFields(tool string, fields map[string]json.RawMessage) (string,
 // JSON and schema-valid: stub bodies are non-empty (satisfying minLength),
 // and path/overwrite/startLine/endLine and any other fields are preserved.
 func stubToolCallArguments(name, arguments string) (string, bool) {
+	if name == tools.ToolCallTool {
+		innerName, innerArguments, err := unwrapToolCallProxy(arguments)
+		if err != nil {
+			return "", false
+		}
+		var innerArgs map[string]json.RawMessage
+		if json.Unmarshal([]byte(innerArguments), &innerArgs) != nil || innerArgs == nil {
+			return "", false
+		}
+		stubbed, ok := stubArgumentFields(innerName, innerArgs, len(innerArguments))
+		if !ok {
+			return "", false
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal([]byte(arguments), &fields) != nil || fields == nil {
+			return "", false
+		}
+		fields["arguments"] = json.RawMessage(stubbed)
+		out, err := marshalJSONNoHTMLEscape(fields)
+		if err != nil || len(arguments)-len(out) < prunedArgMinSaving {
+			return "", false
+		}
+		return out, true
+	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal([]byte(arguments), &fields) != nil || fields == nil {
 		return "", false
 	}
-	if name == tools.ToolCallTool {
-		var innerName string
-		var innerArgs map[string]json.RawMessage
-		if json.Unmarshal(fields["name"], &innerName) != nil ||
-			json.Unmarshal(fields["arguments"], &innerArgs) != nil || innerArgs == nil {
-			return "", false
-		}
-		stubbed, ok := stubArgumentFields(innerName, innerArgs)
-		if !ok {
-			return "", false
-		}
-		fields["arguments"] = json.RawMessage(stubbed)
-		out, err := json.Marshal(fields)
-		if err != nil {
-			return "", false
-		}
-		return string(out), true
-	}
-	return stubArgumentFields(name, fields)
+	return stubArgumentFields(name, fields, len(arguments))
 }
 
 // argPruneAccounting carries pruneCheckpointWithStats' reclaim accounting
@@ -198,9 +221,11 @@ type argPruneAccounting struct {
 // pruneArgsAt replaces one older tool call's argument bodies with stubs.
 // ToolCalls and ToolInvocations slices are copied before mutating because
 // RepairToolBatches shares them with the caller's history, which must stay
-// untouched if pruning is not committed. Matching embedded invocation
-// records (OriginalArguments and Arguments) are stubbed too, so the copies
-// that can reach the model do not retain the full bodies. Two persisted
+// untouched if pruning is not committed. The embedded invocation record
+// for this call instance (matched by CallIndex as well as ToolCallID, so a
+// same-ID sibling call's record is never stubbed) has its
+// OriginalArguments and Arguments stubbed too, so the copies that can
+// reach the model do not retain the full bodies. Two persisted
 // copies are deliberately not rewritten: ToolInvocations[].Rewrites[].
 // Arguments and AnthropicContent[].Input may still retain full bodies in
 // the persisted checkpoint. Those are never sent to the model, so the only
@@ -213,7 +238,13 @@ func (a *argPruneAccounting) pruneArgsAt(out []llm.Message, i, callIndex int, st
 	if len(out[i].ToolInvocations) > 0 {
 		invs := append([]llm.ToolInvocation(nil), out[i].ToolInvocations...)
 		for j := range invs {
-			if invs[j].ToolCallID != call.ID {
+			// CallIndex is the index into this message's ToolCalls
+			// (task_run.go records it that way and session validation
+			// enforces ToolCalls[CallIndex].ID == ToolCallID), so it
+			// identifies the call instance even when two calls share
+			// a ToolCallID. Matching on the ID alone would stub a
+			// failed sibling's invocation record too.
+			if invs[j].CallIndex != callIndex || invs[j].ToolCallID != call.ID {
 				continue
 			}
 			if s, ok := stubToolCallArguments(invs[j].ToolName, invs[j].OriginalArguments); ok {

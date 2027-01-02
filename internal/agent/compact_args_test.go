@@ -370,6 +370,117 @@ func TestPruneCheckpointStubsEmbeddedInvocationArguments(t *testing.T) {
 	}
 }
 
+func TestPruneCheckpointDuplicateIDInvocationRecordsPairByCallIndex(t *testing.T) {
+	// Two writes in one batch sharing a tool-call ID, the first failed:
+	// stubbing the successful call must not stub the failed call's
+	// embedded invocation record, which is matched by CallIndex, not by
+	// the shared ToolCallID alone.
+	args := func(path, fill string) string {
+		encoded, _ := json.Marshal(map[string]any{"path": path, "content": strings.Repeat(fill, 30000)})
+		return string(encoded)
+	}
+	failedArgs, succeededArgs := args("first.go", "x"), args("second.go", "y")
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, llm.Message{
+		Role: "assistant",
+		ToolCalls: []llm.ToolCall{
+			{ID: "dup", Type: "function", Function: llm.FunctionCall{Name: "write", Arguments: failedArgs}},
+			{ID: "dup", Type: "function", Function: llm.FunctionCall{Name: "write", Arguments: succeededArgs}},
+		},
+		ToolInvocations: []llm.ToolInvocation{
+			{ID: "inv1", CallIndex: 0, ToolCallID: "dup", ToolName: "write", OriginalArguments: failedArgs, Arguments: failedArgs},
+			{ID: "inv2", CallIndex: 1, ToolCallID: "dup", ToolName: "write", OriginalArguments: succeededArgs, Arguments: succeededArgs},
+		},
+	})
+	history = append(history,
+		llm.Message{Role: "tool", ToolCallID: "dup", Content: "Error: write failed", ToolError: true},
+		llm.Message{Role: "tool", ToolCallID: "dup", Content: "wrote"},
+	)
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if out[1].ToolCalls[0].Function.Arguments != failedArgs {
+		t.Fatal("failed duplicate-ID write arguments stubbed; diagnostic record lost")
+	}
+	if got := len(out[1].ToolCalls[1].Function.Arguments); got > 512 {
+		t.Fatalf("successful duplicate-ID write arguments not stubbed: %d bytes", got)
+	}
+	invs := out[1].ToolInvocations
+	if len(invs) != 2 {
+		t.Fatalf("embedded invocations lost: %+v", invs)
+	}
+	if invs[0].OriginalArguments != failedArgs || invs[0].Arguments != failedArgs {
+		t.Fatal("failed call's invocation record stubbed via shared ToolCallID; diagnostic record lost")
+	}
+	for _, field := range []struct{ name, args string }{
+		{"OriginalArguments", invs[1].OriginalArguments},
+		{"Arguments", invs[1].Arguments},
+	} {
+		if len(field.args) > 512 || !strings.Contains(field.args, "pruned to save context") {
+			t.Fatalf("successful call's embedded %s not stubbed: %d bytes", field.name, len(field.args))
+		}
+	}
+	if history[1].ToolInvocations[0].OriginalArguments != failedArgs ||
+		history[1].ToolInvocations[1].OriginalArguments != succeededArgs {
+		t.Fatal("pruning mutated the caller's embedded invocations")
+	}
+}
+
+func TestStubToolCallArgumentsDoesNotHTMLEscapeUntouchedFields(t *testing.T) {
+	// An untouched field full of <, > and & must survive stubbing
+	// verbatim: default json.Marshal would expand each to a 6-byte
+	// \uXXXX escape, potentially making the stubbed arguments larger
+	// than the original. Build the original by hand so it carries the
+	// characters literally, as the model sent them.
+	oldText := strings.Repeat("<>&", 300) // 900 bytes, below the stub threshold
+	newText := strings.Repeat("n", 1200)
+	args := `{"path":"a.go","oldText":"` + oldText + `","newText":"` + newText + `"}`
+	stubbed, ok := stubToolCallArguments("edit", args)
+	if !ok {
+		t.Fatal("edit arguments not stubbed")
+	}
+	if len(args)-len(stubbed) < prunedArgMinSaving {
+		t.Fatalf("stubbed arguments saved only %d bytes, want >= %d (original %d, stubbed %d)",
+			len(args)-len(stubbed), prunedArgMinSaving, len(args), len(stubbed))
+	}
+	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if strings.Contains(stubbed, escaped) {
+			t.Fatalf("stubbed arguments HTML-escaped untouched field: %s", stubbed)
+		}
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(stubbed), &fields); err != nil {
+		t.Fatalf("stubbed arguments are not valid JSON: %v", err)
+	}
+	if fields["oldText"] != oldText {
+		t.Fatal("untouched oldText altered by stubbing")
+	}
+	if !strings.Contains(fmt.Sprint(fields["newText"]), "original 1200 bytes") {
+		t.Fatalf("newText not stubbed as expected: %v", fields["newText"])
+	}
+
+	// Deferred unwrapping goes through unwrapToolCallProxy, which trims
+	// the proxied name; a padded name still stubs, outer fields intact.
+	deferred := `{"name":" write ","arguments":{"path":"e.go","content":"` + strings.Repeat("x", 8000) + `"}}`
+	stubbed, ok = stubToolCallArguments("tool_call", deferred)
+	if !ok {
+		t.Fatal("deferred write with padded name not stubbed")
+	}
+	var outer map[string]any
+	if err := json.Unmarshal([]byte(stubbed), &outer); err != nil {
+		t.Fatalf("stubbed deferred arguments are not valid JSON: %v", err)
+	}
+	inner, _ := outer["arguments"].(map[string]any)
+	if outer["name"] != " write " || inner["path"] != "e.go" ||
+		!strings.Contains(fmt.Sprint(inner["content"]), "original 8000 bytes") {
+		t.Fatalf("deferred write arguments not stubbed as expected: %v", outer)
+	}
+}
+
 func TestBoundedPatchTargetsCountsOnlyOmittedUniquePaths(t *testing.T) {
 	patch := "*** Begin Patch\n"
 	for i := 0; i < 10; i++ {
