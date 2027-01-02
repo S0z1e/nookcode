@@ -359,7 +359,7 @@ func TestEditPreservesCRLF(t *testing.T) {
 	}
 }
 
-func TestEditLineRangeInvalidatesSnapshotOnLineCountChange(t *testing.T) {
+func TestEditLineRangeShiftsShownCoverageOnLineCountChange(t *testing.T) {
 	root := t.TempDir()
 	e := &Executor{Root: root}
 	writeEditFile(t, root, "lines.txt", "a\nb\nc\n")
@@ -369,8 +369,13 @@ func TestEditLineRangeInvalidatesSnapshotOnLineCountChange(t *testing.T) {
 	if _, err := e.Edit(EditArgs{Path: "lines.txt", StartLine: 2, NewText: "b1\nb2"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Edit(EditArgs{Path: "lines.txt", StartLine: 3, NewText: "C"}); err == nil {
-		t.Fatal("line edit after line-count change should require re-read")
+	// Shown coverage shifts with the edit: the old line 3 is now
+	// line 4 and stays editable without a re-read.
+	if _, err := e.Edit(EditArgs{Path: "lines.txt", StartLine: 4, NewText: "C"}); err != nil {
+		t.Fatalf("line edit after line-count change rejected: %v", err)
+	}
+	if got := readEditFile(t, root, "lines.txt"); got != "a\nb1\nb2\nC\n" {
+		t.Fatalf("file = %q", got)
 	}
 }
 

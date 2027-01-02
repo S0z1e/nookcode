@@ -47,6 +47,18 @@ func displayPath(path string) string {
 		if unicode.IsControl(r) {
 			return strconv.Quote(path)
 		}
+		// Bidi controls, zero-width/format characters and other
+		// invisible runes (the classes sanitizeApprovalDisplay
+		// collapses for approval prompts) must not pass through
+		// raw: they can visually spoof an entry name. Quote with
+		// ASCII escapes so the exact name stays recoverable and
+		// distinct names never render identically.
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+			(unicode.Is(unicode.Zs, r) && r != ' ') ||
+			(r >= '\uFE00' && r <= '\uFE0F') || (r >= '\U000E0100' && r <= '\U000E01EF') ||
+			r == '\u034F' || r == '\u2065' || r == '\u2800' || r == '\u3164' || r == '\uFFA0' {
+			return strconv.QuoteToASCII(path)
+		}
 	}
 	return path
 }

@@ -5,7 +5,6 @@ package tools
 
 import (
 	"context"
-	"crypto/sha256"
 	"net"
 	"net/http"
 	"os"
@@ -23,7 +22,13 @@ import (
 )
 
 const (
-	MaxReadBytes       = 1 << 20 // 1 MiB per read
+	// MaxReadBytes caps one read's rendered output (line-number
+	// prefixes and the continuation footer included) so a result
+	// always fits the agent's 32 KiB prompt cap without the prompt
+	// renderer silently dropping the middle of the file.
+	MaxReadBytes = 30 << 10
+	// DefaultReadLines is the read window when no limit is given.
+	DefaultReadLines   = 2000
 	MaxOutBytes        = 64 << 10
 	DefaultBashTimeout = 120 * time.Second
 	MaxBashTimeout     = 600 * time.Second
@@ -51,9 +56,11 @@ type Executor struct {
 	UntrustedWorkspace bool
 	Guidance           *guidance.Resolver
 	Root               string
-	editMu             editMutex
-	snapshotsMu        sync.Mutex
-	snapshots          map[string][32]byte
+	// readScanLimit overrides the read scan cap in tests (0 = default).
+	readScanLimit int64
+	editMu        editMutex
+	snapshotsMu   sync.Mutex
+	snapshots     map[string]readSnapshot
 	// BashTimeout overrides the default 120s bash timeout (0 = default).
 	// Both BashTimeout and the per-call timeout argument cap at 600s.
 	BashTimeout time.Duration
@@ -367,8 +374,8 @@ func (e *Executor) targetAbsPath(target *fileguard.Target) string {
 
 // commitFileMutation checks target, stages undo against the already-verified
 // target.Path (zero symlink TOCTOU), runs mutate, commits undo ONLY on success,
-// and updates or invalidates the snapshot digest.
-func (e *Executor) commitFileMutation(target *fileguard.Target, path string, data []byte, keepSnapshot bool, mutate func() error) error {
+// and applies the caller's snapshot update (nil invalidates the version).
+func (e *Executor) commitFileMutation(target *fileguard.Target, path string, updateSnapshot func(), mutate func() error) error {
 	if err := target.Check(); err != nil {
 		return err
 	}
@@ -383,32 +390,10 @@ func (e *Executor) commitFileMutation(target *fileguard.Target, path string, dat
 	if commitUndo != nil {
 		commitUndo()
 	}
-	if keepSnapshot {
-		e.rememberSnapshot(path, sha256.Sum256(data))
+	if updateSnapshot != nil {
+		updateSnapshot()
 	} else {
 		e.invalidateSnapshot(path)
 	}
 	return nil
-}
-
-func (e *Executor) snapshotPath(path string) string {
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(e.Root, filepath.Clean(path))
-	}
-	return filepath.Clean(path)
-}
-
-func (e *Executor) rememberSnapshot(path string, digest [32]byte) {
-	e.snapshotsMu.Lock()
-	if e.snapshots == nil {
-		e.snapshots = map[string][32]byte{}
-	}
-	e.snapshots[e.snapshotPath(path)] = digest
-	e.snapshotsMu.Unlock()
-}
-
-func (e *Executor) invalidateSnapshot(path string) {
-	e.snapshotsMu.Lock()
-	delete(e.snapshots, e.snapshotPath(path))
-	e.snapshotsMu.Unlock()
 }
