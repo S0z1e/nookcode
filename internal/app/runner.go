@@ -453,7 +453,7 @@ func (r *Runner) configureCompaction(compacted *bool) {
 		mode := stats.Mode
 		switch mode {
 		case "prune":
-			done = fmt.Sprintf("%d tool output(s) pruned", stats.PrunedOutputs)
+			done = fmt.Sprintf("%d tool output(s)/argument(s) pruned", stats.PrunedOutputs)
 		case "summary_fork":
 			mode = "fork"
 		case "summary_flat":

@@ -535,8 +535,10 @@ budget, in the step error.
   set when clipped. `before_breakdown` and `after_breakdown` estimate token
   counts by category (`system`, `tools`, `checkpoint`, `summary`, `retained`,
   `other`) using the same estimator as `after_tokens`. `retained_messages`
-  counts verbatim tool-batch messages kept across compaction, and `archive`
-  names the pre-compaction transcript file when written. The CLI and TUI print
+  counts verbatim tool-batch messages kept across compaction.
+  `pruned_outputs` counts pruned tool outputs and stubbed tool-call
+  argument bodies. `archive` names the pre-compaction transcript file
+  when written. The CLI and TUI print
   `[compact]`; the GUI should still re-fetch `history` when it needs the full
   untruncated session transcript.
 - `error` `{"error":"..."}` — protocol-level errors only (a malformed
