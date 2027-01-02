@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -218,25 +217,6 @@ func isPrunableCompletedJob(m llm.Message) bool {
 	return true
 }
 
-func normalizeCompactPath(exec *tools.Executor, p string) string {
-	clean := filepath.Clean(p)
-	if exec != nil && exec.Root != "" && filepath.IsAbs(clean) {
-		if rel, err := filepath.Rel(exec.Root, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return filepath.ToSlash(clean)
-}
-
-func supersededReadPlaceholder(path, reason string) string {
-	s := fmt.Sprintf("[earlier read of %s superseded by later %s]", path, reason)
-	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
-	if len(s) > prunedPlaceholderMaxBytes {
-		return "[earlier read output superseded by later " + reason + "]"
-	}
-	return s
-}
-
 // pruneCheckpoint is attempted only at the context-budget boundary, never
 // while rendering a normal request. Bound delegate receipts and preserve the
 // latest batch's other tool outputs. Once a prefix rewrite is triggered, prune
@@ -346,10 +326,17 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 					Limit  int    `json:"limit"`
 				}
 				if json.Unmarshal([]byte(call.Function.Arguments), &a) == nil && a.Path != "" {
+					limit := a.Limit
+					if limit <= 0 {
+						// A default read is a bounded window,
+						// not a whole-file read; normalise so
+						// it only matches an identical window.
+						limit = tools.DefaultReadLines
+					}
 					readCalls[call.ID] = readMeta{
 						path:   normalizeCompactPath(c.Exec, a.Path),
 						offset: a.Offset,
-						limit:  a.Limit,
+						limit:  limit,
 					}
 				}
 			} else if name == "write" || name == "edit" {
@@ -394,7 +381,13 @@ func (c *Config) pruneCheckpointWithStats(msgs []llm.Message, defs []llm.ToolDef
 			}
 			if rm, ok := readCalls[m.ToolCallID]; ok {
 				latestRead[rm] = max(latestRead[rm], i)
-				if rm.offset == 0 && rm.limit == 0 {
+				// A read from the file start counts as full only
+				// when its result carries no continuation,
+				// long-line, or scan-limit footer: under the
+				// window caps, no footer implies EOF. A file
+				// whose last line mimics a footer merely misses
+				// a prune optimisation, never loses data.
+				if rm.offset <= 1 && !readResultIsPartial(m.Content) {
 					latestFullRead[rm.path] = max(latestFullRead[rm.path], i)
 				}
 			}

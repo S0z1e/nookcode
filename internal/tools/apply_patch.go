@@ -474,7 +474,7 @@ func (e *Executor) ApplyPatch(ctx context.Context, a ApplyPatchArgs) (ToolResult
 			if commitUndo != nil {
 				commitUndo()
 			}
-			e.rememberSnapshot(st.op.path, sha256.Sum256(st.newBytes))
+			e.rememberSnapshotAuthored(st.op.path, sha256.Sum256(st.newBytes))
 			summary = append(summary, "A "+st.op.path)
 
 		case patchOpDelete:
@@ -525,10 +525,12 @@ func (e *Executor) ApplyPatch(ctx context.Context, a ApplyPatchArgs) (ToolResult
 					commitSrcUndo()
 				}
 				e.invalidateSnapshot(st.op.path)
-				e.rememberSnapshot(st.op.moveTo, sha256.Sum256(st.newBytes))
+				e.rememberSnapshotDigestOnly(st.op.moveTo, sha256.Sum256(st.newBytes))
 				summary = append(summary, "R "+st.op.path+" -> "+st.op.moveTo)
 			} else {
-				if err := e.writeExisting(st.src, st.op.path, st.newBytes, true); err != nil {
+				digest := sha256.Sum256(st.newBytes)
+				updateSnapshot := func() { e.rememberSnapshotDigestOnly(st.op.path, digest) }
+				if err := e.writeExisting(st.src, st.op.path, st.newBytes, updateSnapshot); err != nil {
 					return ToolResult{}, fmt.Errorf("apply_patch update %s: %w", st.op.path, err)
 				}
 				summary = append(summary, "M "+st.op.path)

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 
@@ -37,13 +38,14 @@ func (e *Executor) write(a WriteArgs, target *fileguard.Target) (string, error) 
 		return "", fmt.Errorf("file exists, use edit instead: %s", a.Path)
 	}
 	data := []byte(a.Content)
+	authored := func() { e.rememberSnapshotAuthored(a.Path, sha256.Sum256(data)) }
 	if a.Overwrite && target.Info != nil {
-		if err := e.writeExisting(target, a.Path, data, true); err != nil {
+		if err := e.writeExisting(target, a.Path, data, authored); err != nil {
 			return "", err
 		}
 		return "overwrote " + a.Path, nil
 	}
-	err := e.commitFileMutation(target, a.Path, data, true, func() error {
+	err := e.commitFileMutation(target, a.Path, authored, func() error {
 		if err := target.CreateParents(); err != nil {
 			return err
 		}
@@ -70,10 +72,11 @@ func (e *Executor) write(a WriteArgs, target *fileguard.Target) (string, error) 
 }
 
 // writeExisting atomically replaces an existing file while preserving its mode.
-// keepSnapshot requires the caller to have validated the original bytes against
-// a known version and preserved line numbers.
-func (e *Executor) writeExisting(target *fileguard.Target, path string, data []byte, keepSnapshot bool) error {
-	return e.commitFileMutation(target, path, data, keepSnapshot, func() error {
+// updateSnapshot runs only after a successful write; nil invalidates the
+// known version. Callers that preserve shown-line coverage must have
+// validated the original bytes against that version first.
+func (e *Executor) writeExisting(target *fileguard.Target, path string, data []byte, updateSnapshot func()) error {
+	return e.commitFileMutation(target, path, updateSnapshot, func() error {
 		return atomicWriteTarget(target, data)
 	})
 }

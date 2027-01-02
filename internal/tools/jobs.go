@@ -390,7 +390,7 @@ func (e *Executor) currentSessionID() string {
 // transient state (read snapshots, todos, and file undo history when changing sessions).
 func (e *Executor) SwitchSession(id string) {
 	e.editMu.Lock()
-	e.snapshots = nil
+	e.resetSnapshots()
 	e.editMu.Unlock()
 
 	e.jobsMu.Lock()
