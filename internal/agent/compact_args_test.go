@@ -843,3 +843,72 @@ func TestPruneCheckpointPersistedCopiesStubOnAnyShrink(t *testing.T) {
 		t.Fatal("pruning mutated the caller's persisted copies")
 	}
 }
+
+func TestPruneCheckpointKeepsInterruptedAndRecoveryArguments(t *testing.T) {
+	// Interrupted/recovery outcomes are unknown, not failed: even a
+	// huge body with a later success on the same path keeps its
+	// arguments as the record of what was attempted.
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history, writeBatch("i1", "a.go", strings.Repeat("x", 12000), true)...)
+	history[2].Kind = "interrupted"
+	history = append(history, writeBatch("r1", "b.go", strings.Repeat("y", 12000), true)...)
+	history[4].Observation = &llm.ToolObservation{Recovery: true}
+	history = append(history, writeBatch("w1", "a.go", strings.Repeat("z", 5000), false)...)
+	history = append(history, writeBatch("w2", "b.go", strings.Repeat("z", 5000), false)...)
+	interruptedArgs := history[1].ToolCalls[0].Function.Arguments
+	recoveryArgs := history[3].ToolCalls[0].Function.Arguments
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	if got := out[1].ToolCalls[0].Function.Arguments; got != interruptedArgs {
+		t.Fatal("interrupted write arguments were stubbed")
+	}
+	if got := out[3].ToolCalls[0].Function.Arguments; got != recoveryArgs {
+		t.Fatal("recovery write arguments were stubbed")
+	}
+}
+
+func TestPruneCheckpointStubsDeferredRewriteCopies(t *testing.T) {
+	// Deferred tool_call invocations store the wrapped envelope in
+	// OriginalArguments/Arguments but unwrapped target arguments in
+	// Rewrites; both forms must stub.
+	innerArgs, _ := json.Marshal(map[string]any{
+		"path": "big.go", "content": strings.Repeat("x", 30000), "overwrite": true,
+	})
+	envelope, _ := json.Marshal(map[string]any{
+		"name": "write", "arguments": json.RawMessage(innerArgs),
+	})
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	history = append(history,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "d1", Type: "function", Function: llm.FunctionCall{Name: "tool_call", Arguments: string(envelope)}}}},
+		llm.Message{Role: "tool", ToolCallID: "d1", Content: "wrote big.go"},
+	)
+	history[1].ToolInvocations = []llm.ToolInvocation{{
+		ID: "inv1", ToolCallID: "d1", ToolName: "tool_call",
+		OriginalArguments: string(envelope), Arguments: string(envelope),
+		Rewrites: []llm.ArgumentRewrite{
+			{Source: "plugin_hook", Arguments: string(innerArgs)},
+		},
+	}}
+	history = fillerBatches(history, 8, 16000)
+
+	cfg := &Config{ContextLimit: 40000}
+	out, ok := cfg.pruneCheckpoint(history, cfg.Tools)
+	if !ok {
+		t.Fatal("prune checkpoint did not apply")
+	}
+	inv := out[1].ToolInvocations[0]
+	if got := inv.Rewrites[0].Arguments; len(got) > 512 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("deferred unwrapped rewrite not stubbed: %d bytes", len(got))
+	}
+	if got := inv.OriginalArguments; len(got) > 1024 || !strings.Contains(got, "pruned to save context") {
+		t.Fatalf("deferred envelope copy not stubbed: %d bytes", len(got))
+	}
+	if history[1].ToolInvocations[0].Rewrites[0].Arguments != string(innerArgs) {
+		t.Fatal("pruning mutated the caller's rewrite copy")
+	}
+}

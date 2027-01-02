@@ -212,6 +212,26 @@ func stubPersistedCopyArguments(name, arguments string, failed bool) (string, bo
 	return stubToolCallArgumentsThresholds(name, arguments, failed, 1, 1)
 }
 
+// stubRewriteArguments stubs one invocation rewrite copy. Deferred
+// tool_call invocations store the wrapped proxy envelope in
+// OriginalArguments/Arguments but the unwrapped target arguments in
+// Rewrites (task_run appends the bound target args), so when the
+// envelope form does not stub, fall back to the inner tool name
+// unwrapped from OriginalArguments.
+func stubRewriteArguments(inv llm.ToolInvocation, arguments string, failed bool) (string, bool) {
+	if s, ok := stubPersistedCopyArguments(inv.ToolName, arguments, failed); ok {
+		return s, true
+	}
+	if inv.ToolName != tools.ToolCallTool {
+		return "", false
+	}
+	innerName, _, err := unwrapToolCallProxy(inv.OriginalArguments)
+	if err != nil {
+		return "", false
+	}
+	return stubPersistedCopyArguments(innerName, arguments, failed)
+}
+
 func stubToolCallArgumentsThresholds(name, arguments string, failed bool, minNetSaving, fieldMinSaving int) (string, bool) {
 	if name == tools.ToolCallTool {
 		innerName, innerArguments, err := unwrapToolCallProxy(arguments)
@@ -302,7 +322,7 @@ func (a *argPruneAccounting) pruneArgsAt(out []llm.Message, i, callIndex int, st
 			if len(invs[j].Rewrites) > 0 {
 				rewrites := append([]llm.ArgumentRewrite(nil), invs[j].Rewrites...)
 				for k := range rewrites {
-					if s, ok := stubPersistedCopyArguments(invs[j].ToolName, rewrites[k].Arguments, failed); ok {
+					if s, ok := stubRewriteArguments(invs[j], rewrites[k].Arguments, failed); ok {
 						rewrites[k].Arguments = s
 					}
 				}
@@ -501,7 +521,11 @@ func pruneArgumentBodies(out, source []llm.Message, newestBatch int, reclaimed f
 			}
 			m := queue[matched[call.ID]]
 			matched[call.ID]++
-			if m.Kind == session.SubtaskResultKind ||
+			// Interrupted/recovery outcomes are unknown (the call may
+			// or may not have written to disk), never failed: their
+			// arguments stay as the record of what was attempted.
+			if m.Kind == session.SubtaskResultKind || m.Kind == "interrupted" ||
+				(m.Observation != nil && m.Observation.Recovery) ||
 				m.Kind == guidanceDeferredKind || m.Kind == notExecutedKind || m.Kind == stopPendingKind {
 				continue
 			}
