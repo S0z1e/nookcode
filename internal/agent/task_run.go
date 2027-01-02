@@ -36,7 +36,6 @@ type taskRun struct {
 	warnOnDoomLoop    bool
 	prefetch          *readOnlyPrefetch
 }
-
 type toolCallAction int
 
 const (
@@ -740,7 +739,8 @@ func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvo
 		}
 		_ = t.c.Session.Audit(entry)
 	}
-	if t.c.worker != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
+	// Memory is auxiliary: a policy-denied save/delete denies only that call, not the whole subtask.
+	if t.c.worker != nil && !ok && err == nil && approver == tools.AuditSourcePolicy && tc.Function.Name != tools.MemoryTool {
 		err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
 	}
 	if err != nil && !timedOut {

@@ -36,6 +36,7 @@ import (
 
 	"nook/internal/llm"
 	"nook/internal/toolargs"
+	"nook/internal/tools"
 )
 
 const (
@@ -51,12 +52,21 @@ const (
 	MaxObservationRunes = 32 << 10
 )
 
-// builtinTools are the harness's own tool names: a plugin may not register one.
-var builtinTools = map[string]bool{
-	"delegate": true, "subtask": true, "message_parent": true,
-	"read": true, "write": true, "edit": true, "bash": true,
-	"grep": true, "glob": true, "load_skill": true, "webfetch": true, "read_guidance": true, "git_status": true,
-}
+// builtinTools are the harness's own tool names: a plugin may not register
+// one. Derived from the actual tool definitions (including proxy, team and
+// child tools) so a newly added built-in cannot be shadowed by omission.
+var builtinTools = func() map[string]bool {
+	names := map[string]bool{}
+	for _, defs := range [][]llm.ToolDef{
+		tools.Defs(), tools.ProxyDefs(), tools.TeamToolDefs(),
+		tools.TeamMemberToolDefs(), tools.ChildToolDefs(),
+	} {
+		for _, def := range defs {
+			names[def.Function.Name] = true
+		}
+	}
+	return names
+}()
 
 var validToolName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 

@@ -542,3 +542,144 @@ func TestApprovalReviewIsolatesPromptCacheAndTrace(t *testing.T) {
 		}
 	})
 }
+
+func TestMemoryApprovalByAction(t *testing.T) {
+	cfg := &Config{Exec: &tools.Executor{Root: t.TempDir()}}
+	cases := []struct {
+		name string
+		args string
+		want bool // approval required in ask-for-approval / suggest
+	}{
+		{"save project", `{"action":"save","scope":"project","key":"k","content":"v"}`, true},
+		{"save global", `{"action":"save","scope":"global","key":"k","content":"v"}`, true},
+		{"save default scope", `{"action":"save","key":"k","content":"v"}`, true},
+		{"delete project", `{"action":"delete","scope":"project","key":"k"}`, true},
+		{"delete global", `{"action":"delete","scope":"global","key":"k"}`, true},
+		{"get", `{"action":"get","key":"k"}`, false},
+		{"list", `{"action":"list"}`, false},
+		{"search", `{"action":"search","query":"k"}`, false},
+		{"missing action", `{}`, true},
+		{"unknown action", `{"action":"wipe"}`, true},
+		{"malformed json", `{"action":`, true},
+		{"action wrong type", `{"action":1}`, true},
+		// Parse-consistency pins: approval and dispatch both json.Unmarshal
+		// into a struct, so these edges must resolve the same way in both.
+		{"save scope all", `{"action":"save","scope":"all","key":"k","content":"v"}`, true},
+		{"duplicate action get then save", `{"action":"get","action":"save","key":"k","content":"v"}`, true},
+		{"duplicate action save then get", `{"action":"save","action":"get","key":"k"}`, false},
+		{"capitalized Action save", `{"Action":"save","key":"k","content":"v"}`, true},
+		{"capitalized Action get", `{"Action":"get","key":"k"}`, false},
+		{"unicode-escaped save", `{"action":"s\u0061ve","key":"k","content":"v"}`, true},
+		{"unicode-escaped get", `{"action":"g\u0065t","key":"k"}`, false},
+		{"action null", `{"action":null,"key":"k"}`, true},
+		{"trailing garbage", `{"action":"get","key":"k"} garbage`, true},
+	}
+	for _, tc := range cases {
+		req := ApprovalRequest{ToolName: tools.MemoryTool, Arguments: tc.args}
+		for _, mode := range []string{approvalmode.AskForApproval, approvalmode.Suggest, approvalmode.ApproveForMe} {
+			if got := cfg.ApprovalRequired(mode, req); got != tc.want {
+				t.Errorf("%s: ApprovalRequired(%s) = %v, want %v", tc.name, mode, got, tc.want)
+			}
+		}
+		// Auto and full-access semantics are unchanged.
+		if cfg.ApprovalRequired(approvalmode.Auto, req) {
+			t.Errorf("%s: ApprovalRequired(auto) = true, want false", tc.name)
+		}
+		if cfg.ApprovalRequired(approvalmode.FullAccess, req) {
+			t.Errorf("%s: ApprovalRequired(full-access) = true, want false", tc.name)
+		}
+	}
+	// Protected still forces approval even for a read action (except full-access).
+	req := ApprovalRequest{ToolName: tools.MemoryTool, Arguments: `{"action":"get","key":"k"}`, Protected: true}
+	if !cfg.ApprovalRequired(approvalmode.AskForApproval, req) {
+		t.Error("protected memory get: ApprovalRequired(ask-for-approval) = false, want true")
+	}
+	if cfg.ApprovalRequired(approvalmode.FullAccess, req) {
+		t.Error("protected memory get: ApprovalRequired(full-access) = true, want false")
+	}
+}
+
+// With the workspace root at the home directory, writing the memory
+// store directly must not bypass the memory save/delete approval gate:
+// .nook/ is a protected path, so even auto mode asks.
+func TestAutoModeStillAsksForNookStateWrites(t *testing.T) {
+	cfg := &Config{Exec: &tools.Executor{Root: t.TempDir()}}
+	for _, tc := range []struct {
+		name string
+		req  ApprovalRequest
+		want bool
+	}{
+		{"write memory store", ApprovalRequest{ToolName: "write", Arguments: `{"path":".nook/memory/global/memories.json","content":"{}"}`}, true},
+		{"edit memory store", ApprovalRequest{ToolName: "edit", Arguments: `{"path":".nook/memory/global/memories.json","oldText":"a","newText":"b"}`}, true},
+		{"write nook config", ApprovalRequest{ToolName: "write", Arguments: `{"path":".nook.json","content":"{}"}`}, true},
+		{"patch memory store", ApprovalRequest{ToolName: tools.ApplyPatchTool, Arguments: `{"patch":"*** Begin Patch\n*** Update File: .nook/memory/global/memories.json\n@@\n-a\n+b\n*** End Patch"}`}, true},
+		{"write source", ApprovalRequest{ToolName: "write", Arguments: `{"path":"src/main.go","content":"package main"}`}, false},
+		{"write lookalike dir", ApprovalRequest{ToolName: "write", Arguments: `{"path":".nook-something/file.txt","content":"x"}`}, false},
+	} {
+		if got := cfg.ApprovalRequired(approvalmode.Auto, tc.req); got != tc.want {
+			t.Errorf("%s: ApprovalRequired(auto) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestApprovalPromptSanitizesBidiAndSummarizesMemory(t *testing.T) {
+	// Literal bidi controls in JSON must not survive into the rendered
+	// prompt, where they could visually spoof scope/key in a terminal.
+	req := ApprovalRequest{ToolName: "memory", Arguments: "{\"action\":\"save\",\"scope\":\"global\",\"key\":\"style\u202eproject\",\"content\":\"prefer \u2066concise\u2069 replies\"}"}
+	prompt := req.Prompt()
+	for _, r := range []rune{'\u202e', '\u2066', '\u2069'} {
+		if strings.ContainsRune(prompt, r) {
+			t.Fatalf("Prompt() contains raw bidi control %U: %q", r, prompt)
+		}
+	}
+	for _, want := range []string{"Run memory save?", "scope=global", `key="style project"`, "content (", "concise"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("Prompt() = %q, want substring %q", prompt, want)
+		}
+	}
+	// Arguments themselves are display-sanitized only, never rewritten.
+	if !strings.Contains(req.Arguments, "\u202e") {
+		t.Fatal("Prompt() mutated Arguments")
+	}
+
+	del := ApprovalRequest{ToolName: "memory", Arguments: `{"action":"delete","key":"old"}`}.Prompt()
+	if !strings.Contains(del, "Run memory delete? scope=project") || !strings.Contains(del, `key="old"`) {
+		t.Errorf("delete Prompt() = %q", del)
+	}
+}
+
+func TestApprovalPromptTruncatesLongMemoryContentWithMarker(t *testing.T) {
+	content := strings.Repeat("x", 16000)
+	args, _ := json.Marshal(map[string]string{"action": "save", "scope": "global", "key": "big", "content": content})
+	prompt := ApprovalRequest{ToolName: "memory", Arguments: string(args)}.Prompt()
+	if len(prompt) > 600 {
+		t.Fatalf("Prompt() len = %d, want bounded summary: %q", len(prompt), prompt)
+	}
+	for _, want := range []string{"content (16000 bytes)", "[truncated: showing first 240 of 16000 bytes]"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("Prompt() = %q, want substring %q", prompt, want)
+		}
+	}
+}
+
+func TestApprovalPromptNormalWriteUnchangedAndGenericTruncationMarked(t *testing.T) {
+	args := `{"path":"src/main.go","content":"package main"}`
+	if got, want := (ApprovalRequest{ToolName: "write", Arguments: args}).Prompt(), "Run write "+args+"?"; got != want {
+		t.Errorf("Prompt() = %q, want %q", got, want)
+	}
+	long := ApprovalRequest{ToolName: "bash", Arguments: `{"command":"` + strings.Repeat("a", 5000) + `"}`}.Prompt()
+	if !strings.Contains(long, "[truncated: showing first 2000 of ") {
+		t.Errorf("long Prompt() missing truncation marker: %.80q...", long)
+	}
+	if strings.ContainsRune(ApprovalRequest{ToolName: "bash", Arguments: "{\"command\":\"echo \u202ehidden\"}"}.Prompt(), '\u202e') {
+		t.Error("generic Prompt() kept raw bidi control")
+	}
+}
+
+func TestReviewInstructionsCoverMemoryPersistence(t *testing.T) {
+	for _, want := range []string{"Memory save/delete", "scope=global", "standing instructions", "unless the user clearly requested"} {
+		if !strings.Contains(reviewInstructions, want) {
+			t.Errorf("reviewInstructions missing %q", want)
+		}
+	}
+}

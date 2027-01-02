@@ -1,18 +1,27 @@
 # Approval and tool safety
 
 In `ask-for-approval` mode, write, edit, Bash, webfetch and plugin calls
-ask first. Plain mode reads the answer from stdin, the TUI shows a dialog,
-and RPC waits for its client. Read, grep, glob and `load_skill` are
-exempt. Print mode (`-p`) refuses any call that would ask the user.
+ask first, as do memory `save`/`delete` calls (project and global scope
+alike, since they persist across sessions). Plain mode reads the answer
+from stdin, the TUI shows a dialog, and RPC waits for its client. Read,
+grep, glob, `load_skill` and memory `get`/`list`/`search` are exempt.
+Print mode (`-p`) refuses any call that would ask the user. Protected
+paths (`.nook.json`, the `.nook/` state directory — including memory
+files when the workspace root is the home directory — `.git/`, and
+`.agents/plugins|agents/`) ask even in `auto` mode.
 
-In `approve-for-me` mode, the configured model receives the original task,
+In `approve-for-me` mode, the same calls that ask above — including
+memory `save`/`delete` — go to a reviewer instead of the user: the
+configured model receives the original task,
 the user's answers to questions in the same turn, and the effective tool
 arguments in a separate, tool-free request. Bash reviews include the
 resolved working directory. The executor checks its identity before launch
 and refuses the command if the directory has changed. The reviewer has
 45 seconds per call. Failure, timeout or an invalid response refuses the
 call. Decisions use the same provider credentials, and their tokens
-count toward usage.
+count toward usage. A memory save the model initiates on its own may be
+reviewer-denied as outside the requested scope, and each save costs a
+reviewer call.
 
 In `full-access` mode, the approval gate is disabled, including for
 protected writes and host Git status. Tool validation, path restrictions,

@@ -309,7 +309,10 @@ func TestPropertyReadOnlyAndMutatingToolPolicyMatrix(t *testing.T) {
 	allDefs := append(tools.Defs(), tools.ProxyDefs()...)
 	readOnlyNoApproval := map[string]bool{
 		"read": true, "grep": true, "glob": true, "load_skill": true, "ask_user": true,
-		tools.GuidanceTool: true, tools.LSPTool: true, tools.MemoryTool: true, tools.ToolSearchTool: true,
+		tools.GuidanceTool: true, tools.LSPTool: true, tools.ToolSearchTool: true,
+		// MemoryTool is absent: with Arguments "{}" it has no action and
+		// fails closed. Its read actions (get/list/search) are exempt and
+		// save/delete require approval; see TestMemoryApprovalByAction.
 		tools.DelegateTool: true, // read-only delegate (writable=false)
 		tools.SubtaskTool:  true, // lists, steers or cancels this session's own children
 	}

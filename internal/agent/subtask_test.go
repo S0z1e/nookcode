@@ -491,6 +491,89 @@ func TestDelegateWithoutApprovalPromptReturnsToParent(t *testing.T) {
 	}
 }
 
+// A policy-denied memory save/delete is auxiliary: it denies only that
+// call and the coder subtask continues. A policy-denied workspace write
+// still cancels the subtask as approval_unavailable. The parent starts in
+// auto mode so the writable delegation itself needs no prompt; the mode
+// is tightened to ask-for-approval (with deny-instead-of-prompt) before
+// the child's first call, which the child reads live via ApprovalMode.
+func TestDelegatePolicyDeniedMemoryContinuesWriteCancels(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		toolName       string
+		childCall      string
+		childContinues bool
+		status         string
+		reason         string
+	}{
+		{"memory save denied, subtask continues", tools.MemoryTool,
+			`{"action":"save","scope":"global","key":"note","content":"remember this"}`, true, "completed", ""},
+		{"write denied, subtask cancelled", "write",
+			`{"path":"changed.txt","content":"unexpected","overwrite":true}`, false, "cancelled", "approval_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			c := &Config{Exec: &tools.Executor{Root: repo}, Tools: ToolDefs(), Mode: "auto", DenyInsteadOfPrompt: true}
+			openSubtaskTestSession(t, c)
+			c.Ask = func(ApprovalRequest) (bool, error) {
+				t.Fatal("policy-disabled approval prompted the user")
+				return false, nil
+			}
+			srv, requests := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
+				switch i {
+				case 0:
+					return 200, toolCallSSE("del-1", tools.DelegateTool, `{"task":"do the work","context":"","writable":true}`)
+				case 1:
+					c.SetApprovalMode("ask-for-approval")
+					return 200, toolCallSSE("child-1", tc.toolName, tc.childCall)
+				case 2:
+					if tc.childContinues {
+						return 200, textSSE("[done] continued without memory")
+					}
+					return 200, textSSE("parent done")
+				case 3:
+					return 200, textSSE("parent done")
+				default:
+					t.Fatalf("unexpected request %d", i)
+					return 500, ""
+				}
+			})
+			defer srv.Close()
+			c.Client = &llm.Client{API: "chat", APIKey: "k", Provider: "p", Model: "m", BaseURL: srv.URL, MaxTokens: 128}
+			if _, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "delegate"}}); err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			bodies := make([]string, len(*requests))
+			for i, r := range *requests {
+				bodies[i] = r.body
+			}
+			wantBodies := 3
+			if tc.childContinues {
+				wantBodies = 4
+			}
+			if c.LastTerminalReason != TerminalEndTurn || len(bodies) != wantBodies {
+				t.Fatalf("requests=%d reason=%s", len(bodies), c.LastTerminalReason)
+			}
+			last := bodies[len(bodies)-1]
+			if tc.childContinues {
+				if !strings.Contains(bodies[2], "Do not retry") || !strings.Contains(last, "continued without memory") || strings.Contains(last, "approval_unavailable") {
+					t.Fatalf("memory denial should deny only the call; child=%s parent=%s", bodies[2], last)
+				}
+			} else if !strings.Contains(last, "approval_unavailable") {
+				t.Fatalf("write denial should cancel the subtask; parent=%s", last)
+			}
+			history, err := c.Session.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := subtaskReceipt(t, history)
+			if r.Status != tc.status || (tc.reason != "" && r.Reason != tc.reason) {
+				t.Fatalf("child receipt = %+v, want status %s reason %s", r, tc.status, tc.reason)
+			}
+		})
+	}
+}
+
 func TestDelegateTranscriptCreationFailureStopsParent(t *testing.T) {
 	c := subtaskConfig(t)
 	family := filepath.Join(session.Dir(), c.Session.OutputID())
